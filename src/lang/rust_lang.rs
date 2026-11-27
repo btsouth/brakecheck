@@ -224,7 +224,10 @@ pub fn collect_mutants(
                         });
                     }
 
-                    if !is_let_cond && !cond_has_cfg && let Some(cond_node) = cond {
+                    if !is_let_cond
+                        && !cond_has_cfg
+                        && let Some(cond_node) = cond
+                    {
                         let cond_txt = node_text(cond_node, source).trim();
                         if !cond_txt.is_empty() && cond_txt != "true" && cond_txt != "false" {
                             if !is_guard {
@@ -349,23 +352,23 @@ pub fn collect_mutants(
                         if node_text(node, source).contains("cfg!(") {
                             // Platform-specific cfg!(...) checks cannot be tested on other operating systems
                         } else {
-                        let op = node_text(op_node, source);
-                        let mapped = match op {
-                            ">=" => Some((">", MutantKind::BoundaryFlip, Impact::High)),
-                            ">" => Some((">=", MutantKind::BoundaryFlip, Impact::High)),
-                            "<=" => Some(("<", MutantKind::BoundaryFlip, Impact::High)),
-                            "<" => Some(("<=", MutantKind::BoundaryFlip, Impact::High)),
-                            "==" => Some(("!=", MutantKind::EqualityFlip, Impact::High)),
-                            "!=" => Some(("==", MutantKind::EqualityFlip, Impact::High)),
-                            "&&" => Some(("||", MutantKind::LogicFlip, Impact::High)),
-                            "||" => Some(("&&", MutantKind::LogicFlip, Impact::High)),
-                            _ => None,
-                        };
-                        if let Some((new_op, kind, impact)) = mapped {
-                            let l = node_text(left, source);
-                            let r = node_text(right, source);
-                            let repl = format!("({l} {new_op} {r})");
-                            out.push(Mutant {
+                            let op = node_text(op_node, source);
+                            let mapped = match op {
+                                ">=" => Some((">", MutantKind::BoundaryFlip, Impact::High)),
+                                ">" => Some((">=", MutantKind::BoundaryFlip, Impact::High)),
+                                "<=" => Some(("<", MutantKind::BoundaryFlip, Impact::High)),
+                                "<" => Some(("<=", MutantKind::BoundaryFlip, Impact::High)),
+                                "==" => Some(("!=", MutantKind::EqualityFlip, Impact::High)),
+                                "!=" => Some(("==", MutantKind::EqualityFlip, Impact::High)),
+                                "&&" => Some(("||", MutantKind::LogicFlip, Impact::High)),
+                                "||" => Some(("&&", MutantKind::LogicFlip, Impact::High)),
+                                _ => None,
+                            };
+                            if let Some((new_op, kind, impact)) = mapped {
+                                let l = node_text(left, source);
+                                let r = node_text(right, source);
+                                let repl = format!("({l} {new_op} {r})");
+                                out.push(Mutant {
                                 id: 0,
                                 file: rel_path.to_string(),
                                 language: LanguageId::Rust,
@@ -384,7 +387,7 @@ pub fn collect_mutants(
                                     rel_path, line
                                 ),
                             });
-                        }
+                            }
                         }
                     }
                 }
