@@ -11,9 +11,9 @@ pub mod runner;
 pub mod schemata;
 
 use crate::config::RunOptions;
-use crate::git::{is_test_file, resolve_diff, DiffScope};
+use crate::git::{DiffScope, is_test_file, resolve_diff};
 use crate::hollow::HollowFinding;
-use crate::mutant::{select_mutants, LanguageId, Mutant, MutantOutcome, MutantStatus};
+use crate::mutant::{LanguageId, Mutant, MutantOutcome, MutantStatus, select_mutants};
 use crate::report::{ReportInput, RunReport};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,8 +79,8 @@ fn scope_from_explicit_files(repo_dir: &Path, files: &[String]) -> Result<DiffSc
             .unwrap_or(&full)
             .to_string_lossy()
             .replace('\\', "/");
-        let content = std::fs::read_to_string(&full)
-            .with_context(|| format!("read {}", full.display()))?;
+        let content =
+            std::fs::read_to_string(&full).with_context(|| format!("read {}", full.display()))?;
         let line_count = content.lines().count();
         let set = changed_lines.entry(rel).or_default();
         for ln in 1..=line_count {

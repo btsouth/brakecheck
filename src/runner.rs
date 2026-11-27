@@ -133,7 +133,7 @@ fn run_with_timeout(
                 MutantStatus::CompileError,
                 start.elapsed().as_millis() as u64,
                 format!("spawn error: {e}"),
-            )
+            );
         }
     };
 
@@ -194,10 +194,7 @@ pub fn execute_plan(
 ) -> (MutantStatus, u64, String) {
     match plan {
         ExecPlan::Shell {
-            program,
-            args,
-            cwd,
-            ..
+            program, args, cwd, ..
         } => run_with_timeout(Path::new(program), args, cwd, mutant_id, timeout),
         ExecPlan::PrebuiltBinaries { binaries, .. } => {
             let start = Instant::now();
@@ -331,7 +328,12 @@ fn rel_to_project(work_dir: &Path, project_root: &Path, changed_files: &[String]
 
 /// Probe `vitest list --related <files>` to check if Vitest finds specific related test files.
 /// Returns `Some(count)` when >= 1 related test is found so big suites (like merge-cafe) run 10x faster!
-fn probe_vitest_related(prog: &str, use_npx: bool, project_root: &Path, rel_files: &[String]) -> Option<usize> {
+fn probe_vitest_related(
+    prog: &str,
+    use_npx: bool,
+    project_root: &Path,
+    rel_files: &[String],
+) -> Option<usize> {
     if rel_files.is_empty() || rel_files.len() > 25 {
         return None;
     }
@@ -358,11 +360,7 @@ fn probe_vitest_related(prog: &str, use_npx: bool, project_root: &Path, rel_file
         .lines()
         .filter(|l| !l.trim().is_empty())
         .count();
-    if count > 0 {
-        Some(count)
-    } else {
-        None
-    }
+    if count > 0 { Some(count) } else { None }
 }
 
 fn detect_js_plan(
@@ -397,7 +395,8 @@ fn detect_js_plan(
 
         let mut label = "vitest".to_string();
         if !all_tests
-            && let Some(related_cnt) = probe_vitest_related(&prog, use_npx, project_root, &rel_files)
+            && let Some(related_cnt) =
+                probe_vitest_related(&prog, use_npx, project_root, &rel_files)
         {
             args.push("--related".into());
             for f in &rel_files {
@@ -521,10 +520,7 @@ fn find_related_python_tests(project_root: &Path, changed_files: &[String]) -> O
 
     let mut matched = Vec::new();
     for tf in &all_test_files {
-        let fname = tf
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
+        let fname = tf.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let name_hit = stems.iter().any(|st| fname.contains(st));
         let import_hit = if !name_hit {
             std::fs::read_to_string(tf)
@@ -618,7 +614,12 @@ fn detect_python_plan(
         return Ok(build_pytest(py.into(), format!("{py} -m pytest")));
     }
 
-    let mut args = vec!["-m".into(), "unittest".into(), "discover".into(), "-f".into()];
+    let mut args = vec![
+        "-m".into(),
+        "unittest".into(),
+        "discover".into(),
+        "-f".into(),
+    ];
     if project_root.join("tests").is_dir() {
         args.push("-s".into());
         args.push("tests".into());
@@ -702,10 +703,7 @@ fn prepare_go_compile_once(
 fn read_cargo_package_name(project_root: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(project_root.join("Cargo.toml")).ok()?;
     let val: toml::Value = toml::from_str(&raw).ok()?;
-    val.get("package")?
-        .get("name")?
-        .as_str()
-        .map(String::from)
+    val.get("package")?.get("name")?.as_str().map(String::from)
 }
 
 fn prepare_rust_compile_once(project_root: &Path, all_tests: bool) -> Result<ExecPlan> {
@@ -756,9 +754,7 @@ fn prepare_rust_compile_once(project_root: &Path, all_tests: bool) -> Result<Exe
                 .pointer("/profile/test")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if is_test
-                && let Some(exe) = val.get("executable").and_then(|e| e.as_str())
-            {
+            if is_test && let Some(exe) = val.get("executable").and_then(|e| e.as_str()) {
                 let pkg_dir = val
                     .get("manifest_path")
                     .and_then(|m| m.as_str())
@@ -799,8 +795,11 @@ pub fn run_mutants(
     min_timeout_ms: u64,
     baseline_timeout_secs: u64,
 ) -> Result<(u64, Vec<MutantOutcome>)> {
-    let (base_status, base_ms, base_out) =
-        execute_plan(plan, None, Duration::from_secs(baseline_timeout_secs.max(5)));
+    let (base_status, base_ms, base_out) = execute_plan(
+        plan,
+        None,
+        Duration::from_secs(baseline_timeout_secs.max(5)),
+    );
     if base_status != MutantStatus::Survived {
         let tail: String = base_out
             .chars()

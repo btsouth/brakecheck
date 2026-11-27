@@ -18,7 +18,11 @@ fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
 
     if cli.demo {
-        brakecheck::demo::run_demo(!cli.no_color && std::env::var_os("NO_COLOR").is_none() && std::io::IsTerminal::is_terminal(&std::io::stdout()))?;
+        brakecheck::demo::run_demo(
+            !cli.no_color
+                && std::env::var_os("NO_COLOR").is_none()
+                && std::io::IsTerminal::is_terminal(&std::io::stdout()),
+        )?;
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -48,7 +52,11 @@ fn run() -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             Commands::Demo => {
-                brakecheck::demo::run_demo(!cli.no_color && std::env::var_os("NO_COLOR").is_none() && std::io::IsTerminal::is_terminal(&std::io::stdout()))?;
+                brakecheck::demo::run_demo(
+                    !cli.no_color
+                        && std::env::var_os("NO_COLOR").is_none()
+                        && std::io::IsTerminal::is_terminal(&std::io::stdout()),
+                )?;
                 return Ok(ExitCode::SUCCESS);
             }
         }

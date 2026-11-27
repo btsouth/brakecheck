@@ -624,7 +624,11 @@ def check(x):
         ])
         .output()
         .unwrap();
-    assert!(dry.status.success(), "stderr: {}", String::from_utf8_lossy(&dry.stderr));
+    assert!(
+        dry.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
     let dry_report: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
     assert_eq!(dry_report["dry_run"], true);
     let survivors = dry_report["survivors"].as_array().unwrap();
@@ -645,7 +649,11 @@ def check(x):
         ])
         .output()
         .unwrap();
-    assert!(real.status.success(), "stderr: {}", String::from_utf8_lossy(&real.stderr));
+    assert!(
+        real.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&real.stderr)
+    );
     let real_report: serde_json::Value = serde_json::from_slice(&real.stdout).unwrap();
     assert!(real_report["survived_count"].as_u64().unwrap() >= 1);
     assert!(!root.join(".brakecheck").exists());
@@ -660,7 +668,10 @@ fn no_color_produces_clean_plain_text_output() {
         .unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(!stdout.contains("\x1b["), "found ANSI escape in --no-color output:\n{stdout}");
+    assert!(
+        !stdout.contains("\x1b["),
+        "found ANSI escape in --no-color output:\n{stdout}"
+    );
 }
 
 #[test]
@@ -708,16 +719,32 @@ func Clamp(x int) int {
 
     let out = Command::cargo_bin("brakecheck")
         .unwrap()
-        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--format", "json"])
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--format",
+            "json",
+        ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(
         report["runner"].as_str().unwrap().contains("compiled once"),
         "runner: {}",
         report["runner"]
     );
-    assert!(report["survived_count"].as_u64().unwrap() >= 2, "report: {report}");
-    assert_eq!(std::fs::read_to_string(root.join("calc.go")).unwrap(), new_go);
+    assert!(
+        report["survived_count"].as_u64().unwrap() >= 2,
+        "report: {report}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("calc.go")).unwrap(),
+        new_go
+    );
 }

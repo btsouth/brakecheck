@@ -130,31 +130,67 @@ impl RunReport {
 }
 
 fn c_bold(s: &str, color: bool) -> String {
-    if color { s.bold().to_string() } else { s.to_string() }
+    if color {
+        s.bold().to_string()
+    } else {
+        s.to_string()
+    }
 }
 fn c_dim(s: &str, color: bool) -> String {
-    if color { s.dimmed().to_string() } else { s.to_string() }
+    if color {
+        s.dimmed().to_string()
+    } else {
+        s.to_string()
+    }
 }
 fn c_cyan_bold(s: &str, color: bool) -> String {
-    if color { s.bold().cyan().to_string() } else { s.to_string() }
+    if color {
+        s.bold().cyan().to_string()
+    } else {
+        s.to_string()
+    }
 }
 fn c_red_bold(s: &str, color: bool) -> String {
-    if color { s.red().bold().to_string() } else { s.to_string() }
+    if color {
+        s.red().bold().to_string()
+    } else {
+        s.to_string()
+    }
 }
 fn c_red(s: &str, color: bool) -> String {
-    if color { s.red().to_string() } else { s.to_string() }
+    if color {
+        s.red().to_string()
+    } else {
+        s.to_string()
+    }
 }
 fn c_green_bold(s: &str, color: bool) -> String {
-    if color { s.green().bold().to_string() } else { s.to_string() }
+    if color {
+        s.green().bold().to_string()
+    } else {
+        s.to_string()
+    }
 }
 fn c_green(s: &str, color: bool) -> String {
-    if color { s.green().to_string() } else { s.to_string() }
+    if color {
+        s.green().to_string()
+    } else {
+        s.to_string()
+    }
 }
 fn c_yellow_bold(s: &str, color: bool) -> String {
-    if color { s.yellow().bold().to_string() } else { s.to_string() }
+    if color {
+        s.yellow().bold().to_string()
+    } else {
+        s.to_string()
+    }
 }
 fn c_cyan(s: &str, color: bool) -> String {
-    if color { s.cyan().to_string() } else { s.to_string() }
+    if color {
+        s.cyan().to_string()
+    } else {
+        s.to_string()
+    }
 }
 
 pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> String {
@@ -182,7 +218,10 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
         if !report.survivors.is_empty() {
             out.push_str(&format!(
                 "\n{}\n",
-                c_yellow_bold(&format!("PLANNED MUTANTS ({})", report.survivors.len()), color)
+                c_yellow_bold(
+                    &format!("PLANNED MUTANTS ({})", report.survivors.len()),
+                    color
+                )
             ));
             let limit = if show_all {
                 report.survivors.len()
@@ -286,7 +325,11 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
                     c_bold(&s.file, color),
                     s.line
                 ));
-                out.push_str(&format!("        {} {}\n", c_red("-", color), c_red(&s.original, color)));
+                out.push_str(&format!(
+                    "        {} {}\n",
+                    c_red("-", color),
+                    c_red(&s.original, color)
+                ));
                 out.push_str(&format!(
                     "        {} {}\n",
                     c_green("+", color),
