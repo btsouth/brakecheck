@@ -211,6 +211,7 @@ fn can_coexist(a: &Mutant, b: &Mutant) -> bool {
 /// Deduplicate incompatible overlapping spans within each file while preserving:
 /// - Same-span multi-expression mutants (e.g. `branch-false`, `branch-true`, AND `boundary-flip` on `if (a >= b)`)
 /// - Strictly nested `StmtSkip` + inner `Expr` mutants (e.g. `guard-delete` AND `boundary-flip` inside the guard!)
+///
 /// Then select up to `max_mutants` fairly across files by impact priority.
 pub fn select_mutants(candidates: Vec<Mutant>, max_mutants: usize) -> (Vec<Mutant>, usize) {
     let total_candidates = candidates.len();

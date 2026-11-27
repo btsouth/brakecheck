@@ -284,7 +284,6 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
     let mut tampering: Vec<HollowFinding> = Vec::new();
     let mut cur_old_file: Option<String> = None;
     let mut cur_file: Option<String> = None;
-    let mut cur_deleted_file: Option<String> = None;
     let mut cur_new_line: usize = 0;
 
     // Per-hunk tracking so editing an ALREADY-skipped line is NOT flagged as a new skip!
@@ -323,21 +322,16 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
         if let Some(old_path) = line.strip_prefix("--- a/") {
             flush_hunk_skips(&mut hunk_removed_skips, &mut hunk_added_skips, &mut tampering);
             cur_old_file = Some(old_path.trim().to_string());
-            cur_deleted_file = None;
         } else if line.starts_with("--- /dev/null") {
             flush_hunk_skips(&mut hunk_removed_skips, &mut hunk_added_skips, &mut tampering);
             cur_old_file = None;
-            cur_deleted_file = None;
         } else if let Some(path) = line.strip_prefix("+++ b/") {
             let p = path.trim().to_string();
             files.entry(p.clone()).or_default();
             cur_file = Some(p);
-            cur_deleted_file = None;
         } else if line.starts_with("+++ /dev/null") {
-            // Whole file deleted! Keep tracking `cur_deleted_file` so deleted test files are flagged!
             cur_file = None;
-            cur_deleted_file = cur_old_file.clone();
-            if let Some(df) = &cur_deleted_file
+            if let Some(df) = &cur_old_file
                 && is_test_file(df)
             {
                 tampering.push(HollowFinding {

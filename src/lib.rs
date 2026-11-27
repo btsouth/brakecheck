@@ -45,10 +45,11 @@ fn glob_matches(pattern: &str, path: &str) -> bool {
             return false;
         }
     }
-    if !pat.ends_with('*') && !pat.ends_with('/') {
-        if let Some(last) = parts.last() {
-            return path.ends_with(last);
-        }
+    if !pat.ends_with('*')
+        && !pat.ends_with('/')
+        && let Some(last) = parts.last()
+    {
+        return path.ends_with(last);
     }
     true
 }
