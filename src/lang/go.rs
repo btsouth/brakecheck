@@ -1,6 +1,9 @@
 use crate::hollow::{FindingKind, FindingSeverity, HollowFinding};
-use crate::lang::{has_ancestor_kind, node_col, node_line, node_text, starts_on_changed_line, touches_changed_lines};
-use crate::mutant::{clean_snippet, Impact, LanguageId, Mutant, MutantKind, WrapMode};
+use crate::lang::{
+    has_ancestor_kind, node_col, node_line, node_text, starts_on_changed_line,
+    touches_changed_lines,
+};
+use crate::mutant::{Impact, LanguageId, Mutant, MutantKind, WrapMode, clean_snippet};
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
 use tree_sitter::{Node, Parser};
@@ -91,38 +94,44 @@ pub fn collect_mutants(
         }
 
         if starts_on_changed_line(node, changed_lines)
-            && !has_ancestor_kind(node, &["import_declaration", "type_declaration", "const_declaration"])
+            && !has_ancestor_kind(
+                node,
+                &[
+                    "import_declaration",
+                    "type_declaration",
+                    "const_declaration",
+                ],
+            )
         {
             let line = node_line(node);
             let col = node_col(node);
             match node.kind() {
                 "if_statement" => {
                     let has_else = node.child_by_field_name("alternative").is_some();
-                    if !has_else {
-                        if let Some(cons) = node.child_by_field_name("consequence") {
-                            if is_early_exit_block(cons) {
-                                let orig = node_text(node, source);
-                                out.push(Mutant {
-                                    id: 0,
-                                    file: rel_path.to_string(),
-                                    language: LanguageId::Go,
-                                    line,
-                                    column: col,
-                                    start_byte: node.start_byte(),
-                                    end_byte: node.end_byte(),
-                                    kind: MutantKind::GuardDelete,
-                                    impact: Impact::Critical,
-                                    wrap_mode: WrapMode::StmtSkip,
-                                    original: clean_snippet(orig, 110),
-                                    replacement: String::new(),
-                                    display_replacement: "/* guard deleted */".to_string(),
-                                    hint: format!(
-                                        "Add a Go test exercising the guard at {}:{} so removing it fails.",
-                                        rel_path, line
-                                    ),
-                                });
-                            }
-                        }
+                    if !has_else
+                        && let Some(cons) = node.child_by_field_name("consequence")
+                        && is_early_exit_block(cons)
+                    {
+                        let orig = node_text(node, source);
+                        out.push(Mutant {
+                            id: 0,
+                            file: rel_path.to_string(),
+                            language: LanguageId::Go,
+                            line,
+                            column: col,
+                            start_byte: node.start_byte(),
+                            end_byte: node.end_byte(),
+                            kind: MutantKind::GuardDelete,
+                            impact: Impact::Critical,
+                            wrap_mode: WrapMode::StmtSkip,
+                            original: clean_snippet(orig, 110),
+                            replacement: String::new(),
+                            display_replacement: "/* guard deleted */".to_string(),
+                            hint: format!(
+                                "Add a Go test exercising the guard at {}:{} so removing it fails.",
+                                rel_path, line
+                            ),
+                        });
                     }
 
                     if let Some(cond) = node.child_by_field_name("condition") {
@@ -172,31 +181,32 @@ pub fn collect_mutants(
                     }
                 }
                 "expression_statement" => {
-                    if let Some(expr) = node.named_child(0) {
-                        if expr.kind() == "call_expression" && !is_log_call(expr, source) {
-                            let orig = node_text(node, source);
-                            out.push(Mutant {
-                                id: 0,
-                                file: rel_path.to_string(),
-                                language: LanguageId::Go,
-                                line,
-                                column: col,
-                                start_byte: node.start_byte(),
-                                end_byte: node.end_byte(),
-                                kind: MutantKind::CallDelete,
-                                impact: Impact::Critical,
-                                wrap_mode: WrapMode::StmtSkip,
-                                original: clean_snippet(orig, 110),
-                                replacement: String::new(),
-                                display_replacement: "/* call deleted */".to_string(),
-                                hint: format!(
-                                    "Verify the side effect of `{}` at {}:{}.",
-                                    clean_snippet(orig, 60),
-                                    rel_path,
-                                    line
-                                ),
-                            });
-                        }
+                    if let Some(expr) = node.named_child(0)
+                        && expr.kind() == "call_expression"
+                        && !is_log_call(expr, source)
+                    {
+                        let orig = node_text(node, source);
+                        out.push(Mutant {
+                            id: 0,
+                            file: rel_path.to_string(),
+                            language: LanguageId::Go,
+                            line,
+                            column: col,
+                            start_byte: node.start_byte(),
+                            end_byte: node.end_byte(),
+                            kind: MutantKind::CallDelete,
+                            impact: Impact::Critical,
+                            wrap_mode: WrapMode::StmtSkip,
+                            original: clean_snippet(orig, 110),
+                            replacement: String::new(),
+                            display_replacement: "/* call deleted */".to_string(),
+                            hint: format!(
+                                "Verify the side effect of `{}` at {}:{}.",
+                                clean_snippet(orig, 60),
+                                rel_path,
+                                line
+                            ),
+                        });
                     }
                 }
                 "binary_expression" => {
@@ -270,18 +280,18 @@ pub fn audit_hollow_tests(
     let mut findings = Vec::new();
 
     fn has_go_assertion(node: Node<'_>, source: &str) -> bool {
-        if node.kind() == "call_expression" {
-            if let Some(f) = node.child_by_field_name("function") {
-                let ft = node_text(f, source);
-                if ft.contains(".Error")
-                    || ft.contains(".Fatal")
-                    || ft.contains(".Fail")
-                    || ft.starts_with("assert.")
-                    || ft.starts_with("require.")
-                    || ft == "panic"
-                {
-                    return true;
-                }
+        if node.kind() == "call_expression"
+            && let Some(f) = node.child_by_field_name("function")
+        {
+            let ft = node_text(f, source);
+            if ft.contains(".Error")
+                || ft.contains(".Fatal")
+                || ft.contains(".Fail")
+                || ft.starts_with("assert.")
+                || ft.starts_with("require.")
+                || ft == "panic"
+            {
+                return true;
             }
         }
         let mut cursor = node.walk();
@@ -300,26 +310,27 @@ pub fn audit_hollow_tests(
         changed_lines: &BTreeSet<usize>,
         findings: &mut Vec<HollowFinding>,
     ) {
-        if node.kind() == "function_declaration" && touches_changed_lines(node, changed_lines) {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let name = node_text(name_node, source);
-                if name.starts_with("Test") {
-                    if let Some(body) = node.child_by_field_name("body") {
-                        if !has_go_assertion(body, source) {
-                            findings.push(HollowFinding {
-                                file: rel_path.to_string(),
-                                line: node_line(node),
-                                test_name: name.to_string(),
-                                severity: FindingSeverity::High,
-                                kind: FindingKind::ZeroAssertions,
-                                detail: "Go test never calls t.Error*/t.Fatal*/t.Fail* or assert/require."
-                                    .to_string(),
-                                hint: "Add explicit failure assertions verifying expected return values or state."
-                                    .to_string(),
-                            });
-                        }
-                    }
-                }
+        if node.kind() == "function_declaration"
+            && touches_changed_lines(node, changed_lines)
+            && let Some(name_node) = node.child_by_field_name("name")
+        {
+            let name = node_text(name_node, source);
+            if name.starts_with("Test")
+                && let Some(body) = node.child_by_field_name("body")
+                && !has_go_assertion(body, source)
+            {
+                findings.push(HollowFinding {
+                    file: rel_path.to_string(),
+                    line: node_line(node),
+                    test_name: name.to_string(),
+                    severity: FindingSeverity::High,
+                    kind: FindingKind::ZeroAssertions,
+                    detail: "Go test never calls t.Error*/t.Fatal*/t.Fail* or assert/require."
+                        .to_string(),
+                    hint:
+                        "Add explicit failure assertions verifying expected return values or state."
+                            .to_string(),
+                });
             }
         }
         let mut cursor = node.walk();

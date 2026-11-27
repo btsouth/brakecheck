@@ -166,7 +166,12 @@ fn go_after_package_offset(source: &str) -> Option<usize> {
 }
 
 /// Apply single-pass mutant schemata to one source string. Mutants MUST be non-overlapping.
-pub fn instrument_source(rel_path: &str, lang: LanguageId, source: &str, mutants: &[Mutant]) -> String {
+pub fn instrument_source(
+    rel_path: &str,
+    lang: LanguageId,
+    source: &str,
+    mutants: &[Mutant],
+) -> String {
     if mutants.is_empty() {
         return source.to_string();
     }
@@ -180,29 +185,28 @@ pub fn instrument_source(rel_path: &str, lang: LanguageId, source: &str, mutants
     for m in sorted {
         let orig = &out[m.start_byte..m.end_byte];
         let wrapped = match lang {
-            LanguageId::TypeScript
-            | LanguageId::Tsx
-            | LanguageId::JavaScript
-            | LanguageId::Jsx => match m.wrap_mode {
-                WrapMode::StmtSkip => {
-                    format!(
-                        "if (globalThis.process?.env?.{ENV_VAR} !== \"{}\") {{ {orig} }}",
-                        m.id
-                    )
+            LanguageId::TypeScript | LanguageId::Tsx | LanguageId::JavaScript | LanguageId::Jsx => {
+                match m.wrap_mode {
+                    WrapMode::StmtSkip => {
+                        format!(
+                            "if (globalThis.process?.env?.{ENV_VAR} !== \"{}\") {{ {orig} }}",
+                            m.id
+                        )
+                    }
+                    WrapMode::Expr => {
+                        format!(
+                            "(globalThis.process?.env?.{ENV_VAR} === \"{}\" ? ({}) : ({orig}))",
+                            m.id, m.replacement
+                        )
+                    }
+                    WrapMode::StmtReplace => {
+                        format!(
+                            "if (globalThis.process?.env?.{ENV_VAR} === \"{}\") {{ {} }} else {{ {orig} }}",
+                            m.id, m.replacement
+                        )
+                    }
                 }
-                WrapMode::Expr => {
-                    format!(
-                        "(globalThis.process?.env?.{ENV_VAR} === \"{}\" ? ({}) : ({orig}))",
-                        m.id, m.replacement
-                    )
-                }
-                WrapMode::StmtReplace => {
-                    format!(
-                        "if (globalThis.process?.env?.{ENV_VAR} === \"{}\") {{ {} }} else {{ {orig} }}",
-                        m.id, m.replacement
-                    )
-                }
-            },
+            }
             LanguageId::Python => match m.wrap_mode {
                 WrapMode::StmtSkip => {
                     let indent = line_indent_before(&out, m.start_byte);

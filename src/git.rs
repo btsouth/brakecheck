@@ -151,23 +151,22 @@ pub fn resolve_diff(
     let (mut changed_lines, tampering_findings) = parse_unified_diff(&raw_diff);
 
     // For working-tree / uncommitted mode, also include brand-new untracked source/test files
-    if include_untracked {
-        if let Ok(out) = git_cmd(repo_dir, &["ls-files", "--others", "--exclude-standard"]) {
-            if out.status.success() {
-                for rel in String::from_utf8_lossy(&out.stdout).lines() {
-                    let rel = rel.trim();
-                    if rel.is_empty() {
-                        continue;
-                    }
-                    let full = repo_dir.join(rel);
-                    if let Ok(content) = std::fs::read_to_string(&full) {
-                        let line_count = content.lines().count();
-                        if line_count > 0 {
-                            let set = changed_lines.entry(rel.to_string()).or_default();
-                            for ln in 1..=line_count {
-                                set.insert(ln);
-                            }
-                        }
+    if include_untracked
+        && let Ok(out) = git_cmd(repo_dir, &["ls-files", "--others", "--exclude-standard"])
+        && out.status.success()
+    {
+        for rel in String::from_utf8_lossy(&out.stdout).lines() {
+            let rel = rel.trim();
+            if rel.is_empty() {
+                continue;
+            }
+            let full = repo_dir.join(rel);
+            if let Ok(content) = std::fs::read_to_string(&full) {
+                let line_count = content.lines().count();
+                if line_count > 0 {
+                    let set = changed_lines.entry(rel.to_string()).or_default();
+                    for ln in 1..=line_count {
+                        set.insert(ln);
                     }
                 }
             }
@@ -263,12 +262,13 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
                     }
                 }
             }
-        } else if let Some(f) = &cur_file {
-            if is_test_file(f) {
-                if let Some(added) = line.strip_prefix('+') {
-                    if !line.starts_with("+++") {
-                        if looks_like_skip_added(added) {
-                            tampering.push(HollowFinding {
+        } else if let Some(f) = &cur_file
+            && is_test_file(f)
+        {
+            if let Some(added) = line.strip_prefix('+') {
+                if !line.starts_with("+++") {
+                    if looks_like_skip_added(added) {
+                        tampering.push(HollowFinding {
                                 file: f.clone(),
                                 line: cur_new_line.max(1),
                                 test_name: added.trim().chars().take(60).collect(),
@@ -279,27 +279,26 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
                                 hint: "Re-enable the skipped test and fix the underlying failure instead of skipping it."
                                     .to_string(),
                             });
-                        }
-                        if looks_like_test_decl(added) {
-                            *added_tests_count.entry(f.clone()).or_default() += 1;
-                        }
-                        if looks_like_assertion_line(added) {
-                            *added_asserts.entry(f.clone()).or_default() += 1;
-                        }
-                        cur_new_line += 1;
                     }
-                } else if let Some(removed) = line.strip_prefix('-') {
-                    if !line.starts_with("---") {
-                        if looks_like_test_decl(removed) {
-                            removed_tests
-                                .entry(f.clone())
-                                .or_default()
-                                .push((cur_new_line.max(1), removed.trim().to_string()));
-                        }
-                        if looks_like_assertion_line(removed) {
-                            *removed_asserts.entry(f.clone()).or_default() += 1;
-                        }
+                    if looks_like_test_decl(added) {
+                        *added_tests_count.entry(f.clone()).or_default() += 1;
                     }
+                    if looks_like_assertion_line(added) {
+                        *added_asserts.entry(f.clone()).or_default() += 1;
+                    }
+                    cur_new_line += 1;
+                }
+            } else if let Some(removed) = line.strip_prefix('-')
+                && !line.starts_with("---")
+            {
+                if looks_like_test_decl(removed) {
+                    removed_tests
+                        .entry(f.clone())
+                        .or_default()
+                        .push((cur_new_line.max(1), removed.trim().to_string()));
+                }
+                if looks_like_assertion_line(removed) {
+                    *removed_asserts.entry(f.clone()).or_default() += 1;
                 }
             }
         }

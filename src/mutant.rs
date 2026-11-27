@@ -162,7 +162,10 @@ pub struct MutantOutcome {
 pub fn clean_snippet(raw: &str, max_chars: usize) -> String {
     let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() > max_chars {
-        let truncated: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
+        let truncated: String = collapsed
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
         format!("{truncated}…")
     } else {
         collapsed
@@ -239,7 +242,12 @@ pub fn select_mutants(candidates: Vec<Mutant>, max_mutants: usize) -> (Vec<Mutan
         }
     }
 
-    chosen.sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)).then(a.start_byte.cmp(&b.start_byte)));
+    chosen.sort_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then(a.line.cmp(&b.line))
+            .then(a.start_byte.cmp(&b.start_byte))
+    });
     for (idx, m) in chosen.iter_mut().enumerate() {
         m.id = idx + 1;
     }

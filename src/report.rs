@@ -177,7 +177,11 @@ pub fn render_terminal(report: &RunReport, show_all: bool) -> String {
                 s.line
             ));
             out.push_str(&format!("        {} {}\n", "-".red(), s.original.red()));
-            out.push_str(&format!("        {} {}\n", "+".green(), s.replacement.dimmed()));
+            out.push_str(&format!(
+                "        {} {}\n",
+                "+".green(),
+                s.replacement.dimmed()
+            ));
         }
         if !show_all && report.survivors.len() > limit {
             out.push_str(&format!(

@@ -73,7 +73,15 @@ def fee(amount, is_vip=False):
 
     let output = Command::cargo_bin("brakecheck")
         .unwrap()
-        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--format", "json", "--fail-under", "90"])
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--format",
+            "json",
+            "--fail-under",
+            "90",
+        ])
         .output()
         .unwrap();
 
@@ -84,7 +92,10 @@ def fee(amount, is_vip=False):
     assert!(report["killed"].as_u64().unwrap() >= 1);
 
     // Original source file must be restored byte-for-byte, and .brakecheck cleaned up!
-    assert_eq!(std::fs::read_to_string(root.join("pkg/calc.py")).unwrap(), new_src);
+    assert_eq!(
+        std::fs::read_to_string(root.join("pkg/calc.py")).unwrap(),
+        new_src
+    );
     assert!(!root.join(".brakecheck").exists());
 }
 
@@ -141,7 +152,13 @@ test('smoke call with zero assertions', () => {
 
     let output = Command::cargo_bin("brakecheck")
         .unwrap()
-        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--format", "json"])
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--format",
+            "json",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -152,7 +169,10 @@ test('smoke call with zero assertions', () => {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(report["survived_count"].as_u64().unwrap() >= 2);
     assert_eq!(report["hollow_findings"].as_array().unwrap().len(), 1);
-    assert_eq!(std::fs::read_to_string(root.join("src/auth.js")).unwrap(), new_auth);
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/auth.js")).unwrap(),
+        new_auth
+    );
 }
 
 #[test]
@@ -199,7 +219,13 @@ mod tests {
 
     let output = Command::cargo_bin("brakecheck")
         .unwrap()
-        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--format", "json"])
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--format",
+            "json",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -210,14 +236,19 @@ mod tests {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(report["runner"].as_str().unwrap().contains("compiled once"));
     assert!(report["survived_count"].as_u64().unwrap() >= 2);
-    assert_eq!(std::fs::read_to_string(root.join("src/lib.rs")).unwrap(), new_rs);
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+        new_rs
+    );
 }
 
 #[test]
 fn mcp_stdio_initialize_and_tools_list() {
     let input = concat!(
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#, "\n",
-        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#, "\n"
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        "\n"
     );
     let output = Command::cargo_bin("brakecheck")
         .unwrap()
@@ -263,10 +294,21 @@ fn isolated_mode_markdown_and_sarif_outputs_work_cleanly() {
     // Isolated mode with Markdown output
     let md_out = Command::cargo_bin("brakecheck")
         .unwrap()
-        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--isolated", "--format", "markdown"])
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--isolated",
+            "--format",
+            "markdown",
+        ])
         .output()
         .unwrap();
-    assert!(md_out.status.success(), "stderr: {}", String::from_utf8_lossy(&md_out.stderr));
+    assert!(
+        md_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&md_out.stderr)
+    );
     let md = String::from_utf8_lossy(&md_out.stdout);
     assert!(md.contains("## brakecheck"), "md:\n{md}");
     assert!(md.contains("guard-delete"), "md:\n{md}");
@@ -274,7 +316,13 @@ fn isolated_mode_markdown_and_sarif_outputs_work_cleanly() {
     // SARIF 2.1.0 output
     let sarif_out = Command::cargo_bin("brakecheck")
         .unwrap()
-        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--format", "sarif"])
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--format",
+            "sarif",
+        ])
         .output()
         .unwrap();
     assert!(sarif_out.status.success());
@@ -329,7 +377,14 @@ fn fail_on_hollow_blocks_skipped_tests() {
 
     let out = Command::cargo_bin("brakecheck")
         .unwrap()
-        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--fail-on-hollow", "--format", "json"])
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--fail-on-hollow",
+            "--format",
+            "json",
+        ])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));

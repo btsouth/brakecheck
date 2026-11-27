@@ -1,6 +1,9 @@
 use crate::hollow::{FindingKind, FindingSeverity, HollowFinding};
-use crate::lang::{has_ancestor_kind, node_col, node_line, node_text, starts_on_changed_line, touches_changed_lines};
-use crate::mutant::{clean_snippet, Impact, LanguageId, Mutant, MutantKind, WrapMode};
+use crate::lang::{
+    has_ancestor_kind, node_col, node_line, node_text, starts_on_changed_line,
+    touches_changed_lines,
+};
+use crate::mutant::{Impact, LanguageId, Mutant, MutantKind, WrapMode, clean_snippet};
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
 use tree_sitter::{Node, Parser};
@@ -91,31 +94,30 @@ pub fn collect_mutants(
             match node.kind() {
                 "if_statement" => {
                     let has_alt = node.child_by_field_name("alternative").is_some();
-                    if !has_alt {
-                        if let Some(cons) = node.child_by_field_name("consequence") {
-                            if is_early_exit_block(cons) {
-                                let orig = node_text(node, source);
-                                out.push(Mutant {
-                                    id: 0,
-                                    file: rel_path.to_string(),
-                                    language: LanguageId::Python,
-                                    line,
-                                    column: col,
-                                    start_byte: node.start_byte(),
-                                    end_byte: node.end_byte(),
-                                    kind: MutantKind::GuardDelete,
-                                    impact: Impact::Critical,
-                                    wrap_mode: WrapMode::StmtSkip,
-                                    original: clean_snippet(orig, 110),
-                                    replacement: String::new(),
-                                    display_replacement: "# guard deleted".to_string(),
-                                    hint: format!(
-                                        "Add a test exercising the guard at {}:{} so removing it fails.",
-                                        rel_path, line
-                                    ),
-                                });
-                            }
-                        }
+                    if !has_alt
+                        && let Some(cons) = node.child_by_field_name("consequence")
+                        && is_early_exit_block(cons)
+                    {
+                        let orig = node_text(node, source);
+                        out.push(Mutant {
+                            id: 0,
+                            file: rel_path.to_string(),
+                            language: LanguageId::Python,
+                            line,
+                            column: col,
+                            start_byte: node.start_byte(),
+                            end_byte: node.end_byte(),
+                            kind: MutantKind::GuardDelete,
+                            impact: Impact::Critical,
+                            wrap_mode: WrapMode::StmtSkip,
+                            original: clean_snippet(orig, 110),
+                            replacement: String::new(),
+                            display_replacement: "# guard deleted".to_string(),
+                            hint: format!(
+                                "Add a test exercising the guard at {}:{} so removing it fails.",
+                                rel_path, line
+                            ),
+                        });
                     }
                     if let Some(cond) = node.child_by_field_name("condition") {
                         let cond_txt = node_text(cond, source).trim();
@@ -166,8 +168,10 @@ pub fn collect_mutants(
                 "return_statement" => {
                     if let Some(expr) = node.named_child(0) {
                         let expr_txt = node_text(expr, source).trim();
-                        if !matches!(expr_txt, "" | "None" | "False" | "\"\"" | "''" | "[]" | "{}")
-                            && expr.kind() != "expression_list"
+                        if !matches!(
+                            expr_txt,
+                            "" | "None" | "False" | "\"\"" | "''" | "[]" | "{}"
+                        ) && expr.kind() != "expression_list"
                         {
                             let repl = match expr.kind() {
                                 "string" => "\"\"".to_string(),
@@ -205,54 +209,55 @@ pub fn collect_mutants(
                     }
                 }
                 "expression_statement" => {
-                    if let Some(expr) = node.named_child(0) {
-                        if expr.kind() == "call" && !is_log_call(expr, source) {
-                            let orig = node_text(node, source);
-                            out.push(Mutant {
-                                id: 0,
-                                file: rel_path.to_string(),
-                                language: LanguageId::Python,
-                                line,
-                                column: col,
-                                start_byte: node.start_byte(),
-                                end_byte: node.end_byte(),
-                                kind: MutantKind::CallDelete,
-                                impact: Impact::Critical,
-                                wrap_mode: WrapMode::StmtSkip,
-                                original: clean_snippet(orig, 110),
-                                replacement: String::new(),
-                                display_replacement: "# call deleted".to_string(),
-                                hint: format!(
-                                    "Verify the side effect of `{}` at {}:{}.",
-                                    clean_snippet(orig, 60),
-                                    rel_path,
-                                    line
-                                ),
-                            });
-                        }
+                    if let Some(expr) = node.named_child(0)
+                        && expr.kind() == "call"
+                        && !is_log_call(expr, source)
+                    {
+                        let orig = node_text(node, source);
+                        out.push(Mutant {
+                            id: 0,
+                            file: rel_path.to_string(),
+                            language: LanguageId::Python,
+                            line,
+                            column: col,
+                            start_byte: node.start_byte(),
+                            end_byte: node.end_byte(),
+                            kind: MutantKind::CallDelete,
+                            impact: Impact::Critical,
+                            wrap_mode: WrapMode::StmtSkip,
+                            original: clean_snippet(orig, 110),
+                            replacement: String::new(),
+                            display_replacement: "# call deleted".to_string(),
+                            hint: format!(
+                                "Verify the side effect of `{}` at {}:{}.",
+                                clean_snippet(orig, 60),
+                                rel_path,
+                                line
+                            ),
+                        });
                     }
                 }
                 "comparison_operator" => {
                     // Only simple 2-operand comparisons: `a op b` (3 children)
-                    if node.child_count() == 3 {
-                        if let (Some(left), Some(op_node), Some(right)) =
+                    if node.child_count() == 3
+                        && let (Some(left), Some(op_node), Some(right)) =
                             (node.child(0), node.child(1), node.child(2))
-                        {
-                            let op = node_text(op_node, source).trim();
-                            let mapped = match op {
-                                ">=" => Some((">", MutantKind::BoundaryFlip, Impact::High)),
-                                ">" => Some((">=", MutantKind::BoundaryFlip, Impact::High)),
-                                "<=" => Some(("<", MutantKind::BoundaryFlip, Impact::High)),
-                                "<" => Some(("<=", MutantKind::BoundaryFlip, Impact::High)),
-                                "==" => Some(("!=", MutantKind::EqualityFlip, Impact::High)),
-                                "!=" => Some(("==", MutantKind::EqualityFlip, Impact::High)),
-                                _ => None,
-                            };
-                            if let Some((new_op, kind, impact)) = mapped {
-                                let l = node_text(left, source);
-                                let r = node_text(right, source);
-                                let repl = format!("({l} {new_op} {r})");
-                                out.push(Mutant {
+                    {
+                        let op = node_text(op_node, source).trim();
+                        let mapped = match op {
+                            ">=" => Some((">", MutantKind::BoundaryFlip, Impact::High)),
+                            ">" => Some((">=", MutantKind::BoundaryFlip, Impact::High)),
+                            "<=" => Some(("<", MutantKind::BoundaryFlip, Impact::High)),
+                            "<" => Some(("<=", MutantKind::BoundaryFlip, Impact::High)),
+                            "==" => Some(("!=", MutantKind::EqualityFlip, Impact::High)),
+                            "!=" => Some(("==", MutantKind::EqualityFlip, Impact::High)),
+                            _ => None,
+                        };
+                        if let Some((new_op, kind, impact)) = mapped {
+                            let l = node_text(left, source);
+                            let r = node_text(right, source);
+                            let repl = format!("({l} {new_op} {r})");
+                            out.push(Mutant {
                                     id: 0,
                                     file: rel_path.to_string(),
                                     language: LanguageId::Python,
@@ -271,7 +276,6 @@ pub fn collect_mutants(
                                         rel_path, line
                                     ),
                                 });
-                            }
                         }
                     }
                 }
@@ -371,7 +375,8 @@ pub fn audit_hollow_tests(
             }
             "except_clause" => {
                 let txt = node_text(node, source);
-                if txt.lines().filter(|l| !l.trim().is_empty()).count() <= 2 && txt.contains("pass") {
+                if txt.lines().filter(|l| !l.trim().is_empty()).count() <= 2 && txt.contains("pass")
+                {
                     *swallowed += 1;
                 }
             }
@@ -390,53 +395,54 @@ pub fn audit_hollow_tests(
         changed_lines: &BTreeSet<usize>,
         findings: &mut Vec<HollowFinding>,
     ) {
-        if node.kind() == "function_definition" && touches_changed_lines(node, changed_lines) {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let name = node_text(name_node, source);
-                if name.starts_with("test_") {
-                    let mut asserts = 0;
-                    let mut strong = 0;
-                    let mut swallowed = 0;
-                    if let Some(body) = node.child_by_field_name("body") {
-                        scan_fn(body, source, &mut asserts, &mut strong, &mut swallowed);
-                    }
-                    let line = node_line(node);
-                    if asserts == 0 {
-                        findings.push(HollowFinding {
-                            file: rel_path.to_string(),
-                            line,
-                            test_name: name.to_string(),
-                            severity: FindingSeverity::High,
-                            kind: FindingKind::ZeroAssertions,
-                            detail: "Test executes code with 0 assertions.".to_string(),
-                            hint: "Add concrete `assert` statements verifying expected behavior."
-                                .to_string(),
-                        });
-                    } else if strong == 0 {
-                        findings.push(HollowFinding {
-                            file: rel_path.to_string(),
-                            line,
-                            test_name: name.to_string(),
-                            severity: FindingSeverity::Medium,
-                            kind: FindingKind::WeakAssertionsOnly,
-                            detail: format!(
-                                "All {asserts} assertion(s) only perform weak existence/call checks."
-                            ),
-                            hint: "Assert exact output values or state changes.".to_string(),
-                        });
-                    }
-                    if swallowed > 0 {
-                        findings.push(HollowFinding {
-                            file: rel_path.to_string(),
-                            line,
-                            test_name: name.to_string(),
-                            severity: FindingSeverity::High,
-                            kind: FindingKind::SwallowedError,
-                            detail: format!("Test contains {swallowed} `except: pass` block(s)."),
-                            hint: "Use `pytest.raises(...)` instead of swallowing exceptions."
-                                .to_string(),
-                        });
-                    }
+        if node.kind() == "function_definition"
+            && touches_changed_lines(node, changed_lines)
+            && let Some(name_node) = node.child_by_field_name("name")
+        {
+            let name = node_text(name_node, source);
+            if name.starts_with("test_") {
+                let mut asserts = 0;
+                let mut strong = 0;
+                let mut swallowed = 0;
+                if let Some(body) = node.child_by_field_name("body") {
+                    scan_fn(body, source, &mut asserts, &mut strong, &mut swallowed);
+                }
+                let line = node_line(node);
+                if asserts == 0 {
+                    findings.push(HollowFinding {
+                        file: rel_path.to_string(),
+                        line,
+                        test_name: name.to_string(),
+                        severity: FindingSeverity::High,
+                        kind: FindingKind::ZeroAssertions,
+                        detail: "Test executes code with 0 assertions.".to_string(),
+                        hint: "Add concrete `assert` statements verifying expected behavior."
+                            .to_string(),
+                    });
+                } else if strong == 0 {
+                    findings.push(HollowFinding {
+                        file: rel_path.to_string(),
+                        line,
+                        test_name: name.to_string(),
+                        severity: FindingSeverity::Medium,
+                        kind: FindingKind::WeakAssertionsOnly,
+                        detail: format!(
+                            "All {asserts} assertion(s) only perform weak existence/call checks."
+                        ),
+                        hint: "Assert exact output values or state changes.".to_string(),
+                    });
+                }
+                if swallowed > 0 {
+                    findings.push(HollowFinding {
+                        file: rel_path.to_string(),
+                        line,
+                        test_name: name.to_string(),
+                        severity: FindingSeverity::High,
+                        kind: FindingKind::SwallowedError,
+                        detail: format!("Test contains {swallowed} `except: pass` block(s)."),
+                        hint: "Use `pytest.raises(...)` instead of swallowing exceptions."
+                            .to_string(),
+                    });
                 }
             }
         }

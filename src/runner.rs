@@ -71,7 +71,7 @@ fn run_with_timeout(
                 MutantStatus::CompileError,
                 start.elapsed().as_millis() as u64,
                 format!("spawn error: {e}"),
-            )
+            );
         }
     };
 
@@ -120,13 +120,14 @@ fn run_with_timeout(
     }
 }
 
-pub fn execute_plan(plan: &ExecPlan, mutant_id: Option<usize>, timeout: Duration) -> (MutantStatus, u64, String) {
+pub fn execute_plan(
+    plan: &ExecPlan,
+    mutant_id: Option<usize>,
+    timeout: Duration,
+) -> (MutantStatus, u64, String) {
     match plan {
         ExecPlan::Shell {
-            program,
-            args,
-            cwd,
-            ..
+            program, args, cwd, ..
         } => run_with_timeout(Path::new(program), args, cwd, mutant_id, timeout),
         ExecPlan::PrebuiltBinaries { binaries, .. } => {
             let start = Instant::now();
@@ -302,10 +303,10 @@ fn walk_count_tests(dir: &Path, depth: usize) -> usize {
                 if name != "node_modules" && name != ".git" && name != "target" {
                     n += walk_count_tests(&p, depth + 1);
                 }
-            } else if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-                if name.contains(".test.") || name.contains(".spec.") {
-                    n += 1;
-                }
+            } else if let Some(name) = p.file_name().and_then(|s| s.to_str())
+                && (name.contains(".test.") || name.contains(".spec."))
+            {
+                n += 1;
             }
         }
     }
@@ -314,7 +315,11 @@ fn walk_count_tests(dir: &Path, depth: usize) -> usize {
 
 fn detect_python_plan(repo_dir: &Path) -> Result<ExecPlan> {
     // Prefer `python -m pytest` over bare `pytest` so the repo root (`cwd`) is always on sys.path.
-    for venv_py in [".venv/bin/python", ".venv/Scripts/python.exe", "venv/bin/python"] {
+    for venv_py in [
+        ".venv/bin/python",
+        ".venv/Scripts/python.exe",
+        "venv/bin/python",
+    ] {
         let p = repo_dir.join(venv_py);
         if p.exists() {
             let has_pytest = Command::new(&p)
@@ -356,7 +361,12 @@ fn detect_python_plan(repo_dir: &Path) -> Result<ExecPlan> {
         });
     }
 
-    let mut args = vec!["-m".into(), "unittest".into(), "discover".into(), "-f".into()];
+    let mut args = vec![
+        "-m".into(),
+        "unittest".into(),
+        "discover".into(),
+        "-f".into(),
+    ];
     if repo_dir.join("tests").is_dir() {
         args.push("-s".into());
         args.push("tests".into());
@@ -373,10 +383,7 @@ fn detect_python_plan(repo_dir: &Path) -> Result<ExecPlan> {
 fn prepare_go_compile_once(repo_dir: &Path, changed_files: &[String]) -> Result<ExecPlan> {
     let mut pkg_dirs: BTreeSet<String> = BTreeSet::new();
     for f in changed_files {
-        let dir = Path::new(f)
-            .parent()
-            .and_then(|p| p.to_str())
-            .unwrap_or("");
+        let dir = Path::new(f).parent().and_then(|p| p.to_str()).unwrap_or("");
         if dir.is_empty() {
             pkg_dirs.insert(".".to_string());
         } else {
@@ -451,21 +458,19 @@ fn prepare_rust_compile_once(repo_dir: &Path) -> Result<ExecPlan> {
 
     let mut binaries = Vec::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
-            if val.get("reason").and_then(|r| r.as_str()) == Some("compiler-artifact") {
-                let is_test = val
-                    .pointer("/profile/test")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                if is_test {
-                    if let Some(exe) = val.get("executable").and_then(|e| e.as_str()) {
-                        binaries.push((
-                            PathBuf::from(exe),
-                            vec!["--quiet".into()],
-                            repo_dir.to_path_buf(),
-                        ));
-                    }
-                }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(line)
+            && val.get("reason").and_then(|r| r.as_str()) == Some("compiler-artifact")
+        {
+            let is_test = val
+                .pointer("/profile/test")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if is_test && let Some(exe) = val.get("executable").and_then(|e| e.as_str()) {
+                binaries.push((
+                    PathBuf::from(exe),
+                    vec!["--quiet".into()],
+                    repo_dir.to_path_buf(),
+                ));
             }
         }
     }
@@ -494,8 +499,7 @@ pub fn run_mutants(
     timeout_factor: f64,
     min_timeout_ms: u64,
 ) -> Result<(u64, Vec<MutantOutcome>)> {
-    let (base_status, base_ms, base_out) =
-        execute_plan(plan, None, Duration::from_secs(120));
+    let (base_status, base_ms, base_out) = execute_plan(plan, None, Duration::from_secs(120));
     if base_status != MutantStatus::Survived {
         let tail: String = base_out
             .chars()

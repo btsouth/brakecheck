@@ -13,7 +13,7 @@ pub mod schemata;
 use crate::config::RunOptions;
 use crate::git::{is_test_file, resolve_diff};
 use crate::hollow::HollowFinding;
-use crate::mutant::{select_mutants, LanguageId};
+use crate::mutant::{LanguageId, select_mutants};
 use crate::report::RunReport;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -37,11 +37,10 @@ pub fn run_static_audit_only(repo_dir: &Path, range: Option<&str>) -> Result<Vec
             continue;
         };
         let full = repo_dir.join(rel_path);
-        if let Ok(src) = std::fs::read_to_string(&full) {
-            if let Ok(mut file_findings) = lang::audit_hollow_tests(rel_path, lang_id, &src, lines)
-            {
-                findings.append(&mut file_findings);
-            }
+        if let Ok(src) = std::fs::read_to_string(&full)
+            && let Ok(mut file_findings) = lang::audit_hollow_tests(rel_path, lang_id, &src, lines)
+        {
+            findings.append(&mut file_findings);
         }
     }
 
@@ -151,22 +150,21 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
 
         if is_test_file(rel_path) {
             test_files += 1;
-            if !opts.no_hollow {
-                if let Ok(mut file_findings) =
+            if !opts.no_hollow
+                && let Ok(mut file_findings) =
                     lang::audit_hollow_tests(rel_path, lang_id, &src, lines)
-                {
-                    hollow_findings.append(&mut file_findings);
-                }
+            {
+                hollow_findings.append(&mut file_findings);
             }
         } else {
             source_files += 1;
             // In Rust, unit tests often live inline in `#[cfg(test)] mod tests` inside source files
-            if lang_id == LanguageId::Rust && !opts.no_hollow {
-                if let Ok(mut inline_findings) =
+            if lang_id == LanguageId::Rust
+                && !opts.no_hollow
+                && let Ok(mut inline_findings) =
                     lang::audit_hollow_tests(rel_path, lang_id, &src, lines)
-                {
-                    hollow_findings.append(&mut inline_findings);
-                }
+            {
+                hollow_findings.append(&mut inline_findings);
             }
             let mut file_mutants = lang::collect_mutants(rel_path, lang_id, &src, lines)?;
             candidates.append(&mut file_mutants);

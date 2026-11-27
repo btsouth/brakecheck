@@ -1,6 +1,9 @@
 use crate::hollow::{FindingKind, FindingSeverity, HollowFinding};
-use crate::lang::{has_ancestor_kind, node_col, node_line, node_text, starts_on_changed_line, touches_changed_lines};
-use crate::mutant::{clean_snippet, Impact, LanguageId, Mutant, MutantKind, WrapMode};
+use crate::lang::{
+    has_ancestor_kind, node_col, node_line, node_text, starts_on_changed_line,
+    touches_changed_lines,
+};
+use crate::mutant::{Impact, LanguageId, Mutant, MutantKind, WrapMode, clean_snippet};
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
 use tree_sitter::{Node, Parser};
@@ -37,13 +40,12 @@ fn is_log_call(node: Node<'_>, source: &str) -> bool {
     if node.kind() != "call_expression" {
         return false;
     }
-    if let Some(func) = node.child_by_field_name("function") {
-        if func.kind() == "member_expression" {
-            if let Some(obj) = func.child_by_field_name("object") {
-                let name = node_text(obj, source);
-                return LOG_RECEIVERS.contains(&name);
-            }
-        }
+    if let Some(func) = node.child_by_field_name("function")
+        && func.kind() == "member_expression"
+        && let Some(obj) = func.child_by_field_name("object")
+    {
+        let name = node_text(obj, source);
+        return LOG_RECEIVERS.contains(&name);
     }
     false
 }
@@ -91,10 +93,10 @@ fn is_early_exit_stmt(node: Node<'_>) -> bool {
 }
 
 fn unwrap_parens(node: Node<'_>) -> Node<'_> {
-    if node.kind() == "parenthesized_expression" {
-        if let Some(inner) = node.named_child(0) {
-            return inner;
-        }
+    if node.kind() == "parenthesized_expression"
+        && let Some(inner) = node.named_child(0)
+    {
+        return inner;
     }
     node
 }
@@ -156,11 +158,12 @@ pub fn collect_mutants(
             match node.kind() {
                 "if_statement" => {
                     let has_else = node.child_by_field_name("alternative").is_some();
-                    if !has_else {
-                        if let Some(cons) = node.child_by_field_name("consequence") {
-                            if is_early_exit_stmt(cons) {
-                                let orig = node_text(node, source);
-                                out.push(Mutant {
+                    if !has_else
+                        && let Some(cons) = node.child_by_field_name("consequence")
+                        && is_early_exit_stmt(cons)
+                    {
+                        let orig = node_text(node, source);
+                        out.push(Mutant {
                                     id: 0,
                                     file: rel_path.to_string(),
                                     language: lang,
@@ -181,8 +184,6 @@ pub fn collect_mutants(
                                         line
                                     ),
                                 });
-                            }
-                        }
                     }
 
                     if let Some(cond_raw) = node.child_by_field_name("condition") {
@@ -288,10 +289,10 @@ pub fn collect_mutants(
                 }
                 "expression_statement" => {
                     if let Some(mut expr) = node.named_child(0) {
-                        if expr.kind() == "await_expression" {
-                            if let Some(inner) = expr.named_child(0) {
-                                expr = inner;
-                            }
+                        if expr.kind() == "await_expression"
+                            && let Some(inner) = expr.named_child(0)
+                        {
+                            expr = inner;
                         }
                         if expr.kind() == "call_expression" && !is_log_call(expr, source) {
                             let orig = node_text(node, source);
@@ -371,18 +372,27 @@ pub fn collect_mutants(
                 }
                 "jsx_attribute" => {
                     // Declarative UI mutation: flip boolean prop expressions like checked={x}, disabled={x}, hidden={x}
-                    if let (Some(name_node), Some(val_node)) = (node.named_child(0), node.named_child(1)) {
+                    if let (Some(name_node), Some(val_node)) =
+                        (node.named_child(0), node.named_child(1))
+                    {
                         let prop_name = node_text(name_node, source);
                         if matches!(
                             prop_name,
-                            "checked" | "disabled" | "hidden" | "open" | "visible" | "required" | "readOnly" | "selected"
+                            "checked"
+                                | "disabled"
+                                | "hidden"
+                                | "open"
+                                | "visible"
+                                | "required"
+                                | "readOnly"
+                                | "selected"
                         ) && val_node.kind() == "jsx_expression"
+                            && let Some(inner) = val_node.named_child(0)
                         {
-                            if let Some(inner) = val_node.named_child(0) {
-                                let inner_txt = node_text(inner, source).trim();
-                                if !inner_txt.is_empty() {
-                                    let repl = format!("!({inner_txt})");
-                                    out.push(Mutant {
+                            let inner_txt = node_text(inner, source).trim();
+                            if !inner_txt.is_empty() {
+                                let repl = format!("!({inner_txt})");
+                                out.push(Mutant {
                                         id: 0,
                                         file: rel_path.to_string(),
                                         language: lang,
@@ -401,7 +411,6 @@ pub fn collect_mutants(
                                             rel_path, line
                                         ),
                                     });
-                                }
                             }
                         }
                     }
@@ -456,52 +465,52 @@ pub fn audit_hollow_tests(
         mock_only_count: &mut usize,
         empty_catches: &mut usize,
     ) {
-        if node.kind() == "catch_clause" {
-            if let Some(body) = node.child_by_field_name("body") {
-                let mut has_stmt = false;
-                let mut c = body.walk();
-                for ch in body.named_children(&mut c) {
-                    if ch.kind() != "comment" {
-                        has_stmt = true;
+        if node.kind() == "catch_clause"
+            && let Some(body) = node.child_by_field_name("body")
+        {
+            let mut has_stmt = false;
+            let mut c = body.walk();
+            for ch in body.named_children(&mut c) {
+                if ch.kind() != "comment" {
+                    has_stmt = true;
+                    break;
+                }
+            }
+            if !has_stmt {
+                *empty_catches += 1;
+            }
+        }
+        if node.kind() == "call_expression"
+            && let Some(func) = node.child_by_field_name("function")
+        {
+            let fn_txt = node_text(func, source);
+            if fn_txt == "expect" {
+                *expect_count += 1;
+                // Climb member_expression chain to inspect matcher name
+                let mut matcher = String::new();
+                let mut cur = node.parent();
+                while let Some(p) = cur {
+                    if p.kind() == "member_expression" {
+                        if let Some(prop) = p.child_by_field_name("property") {
+                            let name = node_text(prop, source);
+                            if !matcher.is_empty() {
+                                matcher.push('.');
+                            }
+                            matcher.push_str(name);
+                        }
+                        cur = p.parent();
+                    } else {
                         break;
                     }
                 }
-                if !has_stmt {
-                    *empty_catches += 1;
-                }
-            }
-        }
-        if node.kind() == "call_expression" {
-            if let Some(func) = node.child_by_field_name("function") {
-                let fn_txt = node_text(func, source);
-                if fn_txt == "expect" {
-                    *expect_count += 1;
-                    // Climb member_expression chain to inspect matcher name
-                    let mut matcher = String::new();
-                    let mut cur = node.parent();
-                    while let Some(p) = cur {
-                        if p.kind() == "member_expression" {
-                            if let Some(prop) = p.child_by_field_name("property") {
-                                let name = node_text(prop, source);
-                                if !matcher.is_empty() {
-                                    matcher.push('.');
-                                }
-                                matcher.push_str(name);
-                            }
-                            cur = p.parent();
-                        } else {
-                            break;
-                        }
-                    }
-                    if matcher.contains("toHaveBeenCalled") {
-                        *mock_only_count += 1;
-                    } else if !WEAK_MATCHERS.contains(&matcher.as_str()) {
-                        *strong_count += 1;
-                    }
-                } else if fn_txt == "assert" || fn_txt.starts_with("assert.") {
-                    *expect_count += 1;
+                if matcher.contains("toHaveBeenCalled") {
+                    *mock_only_count += 1;
+                } else if !WEAK_MATCHERS.contains(&matcher.as_str()) {
                     *strong_count += 1;
                 }
+            } else if fn_txt == "assert" || fn_txt.starts_with("assert.") {
+                *expect_count += 1;
+                *strong_count += 1;
             }
         }
         let mut cursor = node.walk();
@@ -524,33 +533,36 @@ pub fn audit_hollow_tests(
         changed_lines: &BTreeSet<usize>,
         findings: &mut Vec<HollowFinding>,
     ) {
-        if node.kind() == "call_expression" && touches_changed_lines(node, changed_lines) {
-            if let Some(func) = node.child_by_field_name("function") {
-                let fname = node_text(func, source);
-                if matches!(fname, "it" | "test" | "it.only" | "test.only") {
-                    if let Some(args) = node.child_by_field_name("arguments") {
-                        let first = args.named_child(0);
-                        let second = args.named_child(1);
-                        if let (Some(name_arg), Some(body_arg)) = (first, second) {
-                            let test_name = node_text(name_arg, source)
-                                .trim_matches(|c| c == '\'' || c == '"' || c == '`')
-                                .to_string();
-                            let line = node_line(node);
-                            let mut expect_count = 0;
-                            let mut strong_count = 0;
-                            let mut mock_only_count = 0;
-                            let mut empty_catches = 0;
-                            inspect_body(
-                                body_arg,
-                                source,
-                                &mut expect_count,
-                                &mut strong_count,
-                                &mut mock_only_count,
-                                &mut empty_catches,
-                            );
+        if node.kind() == "call_expression"
+            && touches_changed_lines(node, changed_lines)
+            && let Some(func) = node.child_by_field_name("function")
+        {
+            let fname = node_text(func, source);
+            if matches!(fname, "it" | "test" | "it.only" | "test.only")
+                && let Some(args) = node.child_by_field_name("arguments")
+            {
+                let first = args.named_child(0);
+                let second = args.named_child(1);
+                if let (Some(name_arg), Some(body_arg)) = (first, second) {
+                    let test_name = node_text(name_arg, source)
+                        .trim_matches(|c| c == '\'' || c == '"' || c == '`')
+                        .to_string();
+                    let line = node_line(node);
+                    let mut expect_count = 0;
+                    let mut strong_count = 0;
+                    let mut mock_only_count = 0;
+                    let mut empty_catches = 0;
+                    inspect_body(
+                        body_arg,
+                        source,
+                        &mut expect_count,
+                        &mut strong_count,
+                        &mut mock_only_count,
+                        &mut empty_catches,
+                    );
 
-                            if expect_count == 0 {
-                                findings.push(HollowFinding {
+                    if expect_count == 0 {
+                        findings.push(HollowFinding {
                                     file: rel_path.to_string(),
                                     line,
                                     test_name: test_name.clone(),
@@ -561,8 +573,8 @@ pub fn audit_hollow_tests(
                                     hint: "Add concrete assertions verifying return values or observable state."
                                         .to_string(),
                                 });
-                            } else if strong_count == 0 && mock_only_count == expect_count {
-                                findings.push(HollowFinding {
+                    } else if strong_count == 0 && mock_only_count == expect_count {
+                        findings.push(HollowFinding {
                                     file: rel_path.to_string(),
                                     line,
                                     test_name: test_name.clone(),
@@ -574,8 +586,8 @@ pub fn audit_hollow_tests(
                                     hint: "Assert the returned value or real state transition in addition to spy calls."
                                         .to_string(),
                                 });
-                            } else if strong_count == 0 {
-                                findings.push(HollowFinding {
+                    } else if strong_count == 0 {
+                        findings.push(HollowFinding {
                                     file: rel_path.to_string(),
                                     line,
                                     test_name: test_name.clone(),
@@ -587,9 +599,9 @@ pub fn audit_hollow_tests(
                                     hint: "Replace weak existence checks with exact value or error-message assertions."
                                         .to_string(),
                                 });
-                            }
-                            if empty_catches > 0 {
-                                findings.push(HollowFinding {
+                    }
+                    if empty_catches > 0 {
+                        findings.push(HollowFinding {
                                     file: rel_path.to_string(),
                                     line,
                                     test_name,
@@ -601,8 +613,6 @@ pub fn audit_hollow_tests(
                                     hint: "Remove empty catch blocks or explicitly assert the expected error."
                                         .to_string(),
                                 });
-                            }
-                        }
                     }
                 }
             }
