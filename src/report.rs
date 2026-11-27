@@ -25,22 +25,39 @@ pub struct RunReport {
     pub hollow_findings: Vec<HollowFinding>,
 }
 
+pub struct ReportInput {
+    pub repo: String,
+    pub diff_range: String,
+    pub runner: String,
+    pub source_files: usize,
+    pub test_files: usize,
+    pub total_candidates: usize,
+    pub outcomes: Vec<MutantOutcome>,
+    pub hollow_findings: Vec<HollowFinding>,
+    pub baseline_ms: u64,
+    pub total_ms: u64,
+    pub workers: usize,
+    pub fail_under: Option<f64>,
+    pub fail_on_hollow: bool,
+}
+
 impl RunReport {
-    pub fn build(
-        repo: String,
-        diff_range: String,
-        runner: String,
-        source_files: usize,
-        test_files: usize,
-        total_candidates: usize,
-        outcomes: Vec<MutantOutcome>,
-        hollow_findings: Vec<HollowFinding>,
-        baseline_ms: u64,
-        total_ms: u64,
-        workers: usize,
-        fail_under: Option<f64>,
-        fail_on_hollow: bool,
-    ) -> Self {
+    pub fn build(input: ReportInput) -> Self {
+        let ReportInput {
+            repo,
+            diff_range,
+            runner,
+            source_files,
+            test_files,
+            total_candidates,
+            outcomes,
+            hollow_findings,
+            baseline_ms,
+            total_ms,
+            workers,
+            fail_under,
+            fail_on_hollow,
+        } = input;
         let tested = outcomes.len();
         let killed = outcomes
             .iter()

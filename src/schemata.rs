@@ -177,7 +177,7 @@ pub fn instrument_source(
     }
 
     let mut sorted: Vec<&Mutant> = mutants.iter().collect();
-    sorted.sort_by(|a, b| b.start_byte.cmp(&a.start_byte));
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.start_byte));
 
     let go_helper = format!("__bcMut_{}", short_hash(rel_path));
     let mut out = source.to_string();

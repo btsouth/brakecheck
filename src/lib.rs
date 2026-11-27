@@ -14,7 +14,7 @@ use crate::config::RunOptions;
 use crate::git::{is_test_file, resolve_diff};
 use crate::hollow::HollowFinding;
 use crate::mutant::{LanguageId, select_mutants};
-use crate::report::RunReport;
+use crate::report::{ReportInput, RunReport};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -181,21 +181,21 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
     let (selected, total_candidates) = select_mutants(candidates, opts.max_mutants);
 
     if selected.is_empty() {
-        return Ok(RunReport::build(
-            repo_name,
-            scope.label,
-            "none".to_string(),
+        return Ok(RunReport::build(ReportInput {
+            repo: repo_name,
+            diff_range: scope.label,
+            runner: "none".to_string(),
             source_files,
             test_files,
             total_candidates,
-            Vec::new(),
+            outcomes: Vec::new(),
             hollow_findings,
-            0,
-            t0.elapsed().as_millis() as u64,
-            opts.workers,
-            opts.fail_under,
-            opts.fail_on_hollow,
-        ));
+            baseline_ms: 0,
+            total_ms: t0.elapsed().as_millis() as u64,
+            workers: opts.workers,
+            fail_under: opts.fail_under,
+            fail_on_hollow: opts.fail_on_hollow,
+        }));
     }
 
     // Prepare execution directory (in-place atomic schemata OR isolated shadow copy)
@@ -229,19 +229,19 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         g.restore_now()?;
     }
 
-    Ok(RunReport::build(
-        repo_name,
-        scope.label,
-        runner_label,
+    Ok(RunReport::build(ReportInput {
+        repo: repo_name,
+        diff_range: scope.label,
+        runner: runner_label,
         source_files,
         test_files,
         total_candidates,
         outcomes,
         hollow_findings,
         baseline_ms,
-        t0.elapsed().as_millis() as u64,
-        opts.workers,
-        opts.fail_under,
-        opts.fail_on_hollow,
-    ))
+        total_ms: t0.elapsed().as_millis() as u64,
+        workers: opts.workers,
+        fail_under: opts.fail_under,
+        fail_on_hollow: opts.fail_on_hollow,
+    }))
 }
