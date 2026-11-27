@@ -2,11 +2,30 @@
 
 Brake-check your tests before you ship.
 
+![brakecheck demo output](assets/demo.svg)
+
 `brakecheck` is a fast, single-binary, zero-config diff mutation tester and test-integrity gate for **TypeScript / JavaScript**, **Python**, **Go**, and **Rust**.
 
 When a coding agent (or a teammate) opens a PR with "all tests pass", `brakecheck` deliberately breaks only the logic changed in the git diff, re-runs the affected tests in seconds, and shows you every guard, return value, side-effect call, or boundary check whose removal left the test suite green.
 
 In the same pass, it audits changed test files for coverage theater and test tampering: zero-assertion tests, weak-only assertions (`toBeDefined`, `not.toThrow`), mock-only tests, empty `catch` blocks, newly skipped or focused tests (`.skip`, `.only`, `#[ignore]`, `t.Skip`), and deleted tests or deleted test files.
+
+## Install
+
+```bash
+# macOS / Linux (prebuilt binary)
+curl -fsSL https://raw.githubusercontent.com/btsouth/brakecheck/main/scripts/install.sh | bash
+```
+
+```powershell
+# Windows PowerShell (prebuilt binary)
+irm https://raw.githubusercontent.com/btsouth/brakecheck/main/scripts/install.ps1 | iex
+```
+
+```bash
+# From source (Rust toolchain)
+cargo install --locked --git https://github.com/btsouth/brakecheck
+```
 
 ## Try it in 3 seconds
 
@@ -15,16 +34,6 @@ brakecheck --demo
 ```
 
 Spins up a temporary repository with a simulated refund-approval diff and weak tests, breaks the changed guards one by one, and prints the live report.
-
-## Install
-
-```bash
-# Build from source (requires Rust toolchain)
-cargo install --locked --path .
-
-# Or download a prebuilt binary (once tagged releases are published)
-curl -fsSL https://raw.githubusercontent.com/btsouth/brakecheck/main/scripts/install.sh | bash
-```
 
 ## Quick start
 

@@ -748,3 +748,110 @@ func Clamp(x int) int {
         new_go
     );
 }
+
+#[test]
+fn init_generates_skill_config_and_github_action() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "init",
+            "--skill",
+            "--config",
+            "--github-action",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(root.join(".agents/skills/brakecheck/SKILL.md").exists());
+    assert!(root.join(".brakecheck.toml").exists());
+    assert!(root.join(".github/workflows/brakecheck.yml").exists());
+}
+
+#[test]
+fn rust_compile_error_quarantine_isolates_unviable_mutant() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"quarantine_test\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "pub fn check(x: i32) -> i32 { x }\n#[cfg(test)]\nmod tests { use super::*; #[test] fn ok() { assert_eq!(check(1), 1); } }\n",
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    // Local `struct Some(i32)` makes `return Some(x)` -> `return None` a real rustc type error!
+    // Automatic binary-search quarantine must isolate that mutant as `unviable` and still run `if x < 0`!
+    let new_rs = "\
+#[derive(Debug, PartialEq)]
+pub struct Some(pub i32);
+
+pub fn wrap(x: i32) -> Some {
+    return Some(x);
+}
+
+pub fn check(x: i32) -> i32 {
+    if x < 0 {
+        return 0;
+    }
+    x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ok() {
+        assert_eq!(wrap(2), Some(2));
+        assert_eq!(check(5), 5);
+    }
+}
+";
+    std::fs::write(root.join("src/lib.rs"), new_rs).unwrap();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "quarantine should isolate the unviable mutant instead of aborting! stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        report["unviable"].as_u64().unwrap() >= 1,
+        "report: {report}"
+    );
+    assert!(
+        report["survived_count"].as_u64().unwrap() >= 1,
+        "report: {report}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+        new_rs
+    );
+}

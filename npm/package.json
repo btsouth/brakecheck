@@ -1,0 +1,30 @@
+{
+  "name": "brakecheck",
+  "version": "0.1.0",
+  "description": "Fast polyglot diff-only mutation tester and test-integrity gate for AI-assisted development",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "brakecheck": "./bin/brakecheck.mjs"
+  },
+  "files": [
+    "bin/"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/btsouth/brakecheck.git",
+    "directory": "npm"
+  },
+  "keywords": [
+    "mutation-testing",
+    "testing",
+    "ai",
+    "mcp",
+    "vitest",
+    "jest",
+    "pytest"
+  ]
+}

@@ -792,6 +792,22 @@ pub fn run_mutants(
         .max(min_timeout_ms as f64) as u64;
     let timeout = Duration::from_millis(timeout_ms);
 
+    let total = mutants.len();
+    let show_progress = std::io::IsTerminal::is_terminal(&std::io::stderr()) && total > 1;
+    let done_count = std::sync::atomic::AtomicUsize::new(0);
+    let killed_count = std::sync::atomic::AtomicUsize::new(0);
+    let progress_lock = Mutex::new(());
+
+    if show_progress {
+        use std::io::Write;
+        let _ = write!(
+            std::io::stderr(),
+            "\r\x1b[2Kbrakecheck: running 0/{total} mutants ({})...",
+            plan.label()
+        );
+        let _ = std::io::stderr().flush();
+    }
+
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(workers.max(1))
         .build()
@@ -802,6 +818,23 @@ pub fn run_mutants(
             .par_iter()
             .map(|m| {
                 let (status, duration_ms, _out) = execute_plan(plan, Some(m.id), timeout);
+                if show_progress {
+                    let done =
+                        done_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    let k = if matches!(status, MutantStatus::Killed | MutantStatus::Timeout) {
+                        killed_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+                    } else {
+                        killed_count.load(std::sync::atomic::Ordering::Relaxed)
+                    };
+                    if let Ok(_g) = progress_lock.lock() {
+                        use std::io::Write;
+                        let _ = write!(
+                            std::io::stderr(),
+                            "\r\x1b[2Kbrakecheck: {done}/{total} mutants ({k} killed)..."
+                        );
+                        let _ = std::io::stderr().flush();
+                    }
+                }
                 MutantOutcome {
                     id: m.id,
                     file: m.file.clone(),
@@ -818,6 +851,12 @@ pub fn run_mutants(
             })
             .collect()
     });
+
+    if show_progress {
+        use std::io::Write;
+        let _ = write!(std::io::stderr(), "\r\x1b[2K");
+        let _ = std::io::stderr().flush();
+    }
 
     outcomes.sort_by_key(|o| (o.impact, o.id));
     Ok((base_ms, outcomes))
