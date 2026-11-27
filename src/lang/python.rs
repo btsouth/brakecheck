@@ -50,10 +50,7 @@ fn is_safe_python_stmt_skip(node: Node<'_>, source: &str) -> bool {
     }
     let after = &source[node.end_byte()..];
     let rest_of_line = after.split('\n').next().unwrap_or("").trim();
-    if rest_of_line.starts_with(';') {
-        return false;
-    }
-    true
+    !rest_of_line.starts_with(';')
 }
 
 fn is_early_exit_block(block: Node<'_>) -> bool {

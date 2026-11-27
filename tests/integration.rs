@@ -807,6 +807,8 @@ fn stale_modified_backup_is_preserved_and_blocks_next_run_h1() {
     )
     .unwrap();
 
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    let cmd = format!("{py} -c \"pass\"");
     let out = Command::cargo_bin("brakecheck")
         .unwrap()
         .args([
@@ -815,7 +817,7 @@ fn stale_modified_backup_is_preserved_and_blocks_next_run_h1() {
             "--files",
             "app.py",
             "--cmd",
-            "python3 -c 'pass'",
+            &cmd,
         ])
         .output()
         .unwrap();
@@ -848,7 +850,10 @@ fn all_unviable_mutants_fail_gate_and_do_not_report_ok_h2() {
     .unwrap();
 
     // Fails whenever instrumented (`__BC_M` present), passes uninstrumented -> every mutant quarantined!
-    let cmd = "python3 -c \"import sys; sys.exit(1 if '__BC_M' in open('app.py').read() else 0)\"";
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    let cmd = format!(
+        "{py} -c \"import sys; sys.exit(1 if '__BC_M' in open('app.py').read() else 0)\""
+    );
     let out = Command::cargo_bin("brakecheck")
         .unwrap()
         .args([
@@ -857,7 +862,7 @@ fn all_unviable_mutants_fail_gate_and_do_not_report_ok_h2() {
             "--files",
             "app.py",
             "--cmd",
-            cmd,
+            &cmd,
             "--fail-under",
             "80",
             "--no-color",
@@ -896,8 +901,10 @@ fn concurrency_lock_persists_after_recovering_stale_journal_m1() {
     .unwrap();
 
     // Command verifies `.brakecheck/lock` STILL exists during baseline & mutant execution!
-    let cmd =
-        "python3 -c \"import os, sys; sys.exit(0 if os.path.exists('.brakecheck/lock') else 1)\"";
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    let cmd = format!(
+        "{py} -c \"import os, sys; sys.exit(0 if os.path.exists('.brakecheck/lock') else 1)\""
+    );
     let out = Command::cargo_bin("brakecheck")
         .unwrap()
         .args([
@@ -906,7 +913,7 @@ fn concurrency_lock_persists_after_recovering_stale_journal_m1() {
             "--files",
             "app.py",
             "--cmd",
-            cmd,
+            &cmd,
             "--format",
             "json",
         ])

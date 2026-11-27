@@ -130,8 +130,23 @@ fn run_with_timeout(
 ) -> (MutantStatus, u64, String) {
     let start = Instant::now();
     let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(cwd)
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if program == Path::new("cmd") && args.len() == 2 && args[0] == "/C" {
+            // Pass the raw command string to `cmd /S /C "..."` without Rust escaping inner quotes.
+            cmd.arg("/S")
+                .arg("/C")
+                .raw_arg(format!("\"{}\"", args[1]));
+        } else {
+            cmd.args(args);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.args(args);
+    }
+    cmd.current_dir(cwd)
         .env("CI", "1")
         .env("RUST_TEST_THREADS", "2")
         .env("GOMAXPROCS", "2")
