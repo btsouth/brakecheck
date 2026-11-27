@@ -819,8 +819,7 @@ pub fn run_mutants(
             .map(|m| {
                 let (status, duration_ms, _out) = execute_plan(plan, Some(m.id), timeout);
                 if show_progress {
-                    let done =
-                        done_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    let done = done_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     let k = if matches!(status, MutantStatus::Killed | MutantStatus::Timeout) {
                         killed_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
                     } else {
