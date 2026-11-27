@@ -477,7 +477,7 @@ fn detect_js_plan(
 /// Find Python test files matching changed module stems when a repo has a large test suite (>12 test files).
 fn find_related_python_tests(project_root: &Path, changed_files: &[String]) -> Option<Vec<String>> {
     let mut all_test_files = Vec::new();
-    fn scan(root: &Path, dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    fn scan(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         if depth > 4 {
             return;
         }
@@ -490,7 +490,7 @@ fn find_related_python_tests(project_root: &Path, changed_files: &[String]) -> O
                         name.as_str(),
                         ".git" | ".venv" | "venv" | "__pycache__" | "node_modules" | "target"
                     ) {
-                        scan(root, &p, depth + 1, out);
+                        scan(&p, depth + 1, out);
                     }
                 } else if name.ends_with(".py")
                     && (name.starts_with("test_") || name.ends_with("_test.py"))
@@ -500,7 +500,7 @@ fn find_related_python_tests(project_root: &Path, changed_files: &[String]) -> O
             }
         }
     }
-    scan(project_root, project_root, 0, &mut all_test_files);
+    scan(project_root, 0, &mut all_test_files);
     if all_test_files.len() <= 12 {
         return None;
     }
@@ -533,10 +533,10 @@ fn find_related_python_tests(project_root: &Path, changed_files: &[String]) -> O
         } else {
             false
         };
-        if name_hit || import_hit {
-            if let Ok(rel) = tf.strip_prefix(project_root) {
-                matched.push(rel.to_string_lossy().to_string());
-            }
+        if (name_hit || import_hit)
+            && let Ok(rel) = tf.strip_prefix(project_root)
+        {
+            matched.push(rel.to_string_lossy().to_string());
         }
     }
 

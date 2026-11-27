@@ -194,11 +194,7 @@ pub struct RunOptions {
 impl RunOptions {
     pub fn from_cli(cli: &Cli) -> Result<Self> {
         let start_dir = std::fs::canonicalize(&cli.dir).unwrap_or_else(|_| cli.dir.clone());
-        let repo_root = if cli.files.is_empty() {
-            crate::git::find_repo_root(&start_dir).unwrap_or(start_dir)
-        } else {
-            crate::git::find_repo_root(&start_dir).unwrap_or(start_dir)
-        };
+        let repo_root = crate::git::find_repo_root(&start_dir).unwrap_or(start_dir);
         let fc = FileConfig::load(&repo_root)?;
 
         let default_workers = std::thread::available_parallelism()
