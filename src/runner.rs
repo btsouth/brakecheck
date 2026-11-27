@@ -313,29 +313,49 @@ fn walk_count_tests(dir: &Path, depth: usize) -> usize {
 }
 
 fn detect_python_plan(repo_dir: &Path) -> Result<ExecPlan> {
-    // Prefer local venv pytest, then global pytest, then python3 -m unittest
-    let venv_pytest = repo_dir.join(".venv/bin/pytest");
-    if venv_pytest.exists() {
-        return Ok(ExecPlan::Shell {
-            label: ".venv/bin/pytest".into(),
-            program: venv_pytest.to_string_lossy().to_string(),
-            args: vec!["-q".into(), "-x".into()],
-            cwd: repo_dir.to_path_buf(),
-        });
+    // Prefer `python -m pytest` over bare `pytest` so the repo root (`cwd`) is always on sys.path.
+    for venv_py in [".venv/bin/python", ".venv/Scripts/python.exe", "venv/bin/python"] {
+        let p = repo_dir.join(venv_py);
+        if p.exists() {
+            let has_pytest = Command::new(&p)
+                .args(["-m", "pytest", "--version"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if has_pytest {
+                return Ok(ExecPlan::Shell {
+                    label: format!("{venv_py} -m pytest"),
+                    program: p.to_string_lossy().to_string(),
+                    args: vec!["-m".into(), "pytest".into(), "-q".into(), "-x".into()],
+                    cwd: repo_dir.to_path_buf(),
+                });
+            }
+        }
     }
-    if which_exists("pytest") {
-        return Ok(ExecPlan::Shell {
-            label: "pytest".into(),
-            program: "pytest".into(),
-            args: vec!["-q".into(), "-x".into()],
-            cwd: repo_dir.to_path_buf(),
-        });
-    }
+
     let py = if which_exists("python3") {
         "python3"
     } else {
         "python"
     };
+    let has_pytest = Command::new(py)
+        .args(["-m", "pytest", "--version"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if has_pytest {
+        return Ok(ExecPlan::Shell {
+            label: format!("{py} -m pytest"),
+            program: py.into(),
+            args: vec!["-m".into(), "pytest".into(), "-q".into(), "-x".into()],
+            cwd: repo_dir.to_path_buf(),
+        });
+    }
+
     let mut args = vec!["-m".into(), "unittest".into(), "discover".into(), "-f".into()];
     if repo_dir.join("tests").is_dir() {
         args.push("-s".into());

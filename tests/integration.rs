@@ -236,3 +236,103 @@ fn mcp_stdio_initialize_and_tools_list() {
     assert_eq!(tools.len(), 2);
     assert_eq!(tools[0]["name"], "verify_diff_tests");
 }
+
+#[test]
+fn isolated_mode_markdown_and_sarif_outputs_work_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(root.join("pkg/__init__.py"), "").unwrap();
+    std::fs::write(root.join("pkg/gate.py"), "def allow(x):\n    return True\n").unwrap();
+    std::fs::write(
+        root.join("tests/test_gate.py"),
+        "import unittest\nfrom pkg.gate import allow\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(allow(1))\n",
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    std::fs::write(
+        root.join("pkg/gate.py"),
+        "def allow(x):\n    if x < 0:\n        return False\n    return True\n",
+    )
+    .unwrap();
+
+    // Isolated mode with Markdown output
+    let md_out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--isolated", "--format", "markdown"])
+        .output()
+        .unwrap();
+    assert!(md_out.status.success(), "stderr: {}", String::from_utf8_lossy(&md_out.stderr));
+    let md = String::from_utf8_lossy(&md_out.stdout);
+    assert!(md.contains("## brakecheck"), "md:\n{md}");
+    assert!(md.contains("guard-delete"), "md:\n{md}");
+
+    // SARIF 2.1.0 output
+    let sarif_out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--format", "sarif"])
+        .output()
+        .unwrap();
+    assert!(sarif_out.status.success());
+    let sarif: serde_json::Value = serde_json::from_slice(&sarif_out.stdout).unwrap();
+    assert_eq!(sarif["version"], "2.1.0");
+    assert!(!sarif["runs"][0]["results"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn recover_command_restores_files_from_orphaned_journal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let orig = "def ok():\n    return 42\n";
+    std::fs::write(root.join("app.py"), "CORRUPTED_BY_SIGKILL").unwrap();
+    std::fs::create_dir_all(root.join(".brakecheck/backups")).unwrap();
+    std::fs::write(root.join(".brakecheck/backups/app.bak"), orig).unwrap();
+    std::fs::write(
+        root.join(".brakecheck/journal.json"),
+        r#"{"entries":[{"rel_path":"app.py","backup_file":"app.bak"}]}"#,
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args(["recover", "-C", root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(std::fs::read_to_string(root.join("app.py")).unwrap(), orig);
+    assert!(!root.join(".brakecheck").exists());
+}
+
+#[test]
+fn fail_on_hollow_blocks_skipped_tests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(
+        root.join("tests/auth.test.js"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('works', () => { assert.equal(1, 1); });\n",
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    std::fs::write(
+        root.join("tests/auth.test.js"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest.skip('works', () => { assert.equal(1, 1); });\n",
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--fail-on-hollow", "--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["hollow_findings"][0]["kind"], "test-skipped");
+}
