@@ -191,8 +191,7 @@ fn recover_with_mode(repo_dir: &Path, force: bool) -> Result<usize> {
 
         let bytes =
             std::fs::read(&backup).with_context(|| format!("read backup {}", backup.display()))?;
-        atomic_write(&target, &bytes)
-            .with_context(|| format!("restore {}", target.display()))?;
+        atomic_write(&target, &bytes).with_context(|| format!("restore {}", target.display()))?;
         restored += 1;
     }
 
@@ -299,8 +298,7 @@ fn python_insert_import_offset(source: &str) -> usize {
     // Module docstring (possibly with string prefix like r, u, b, f, rb, rf, etc.)
     if idx < lines.len() {
         let trimmed = lines[idx].trim_start();
-        let after_prefix =
-            trimmed.trim_start_matches(['r', 'R', 'u', 'U', 'b', 'B', 'f', 'F']);
+        let after_prefix = trimmed.trim_start_matches(['r', 'R', 'u', 'U', 'b', 'B', 'f', 'F']);
         for quote in ["\"\"\"", "'''"] {
             if let Some(after_open) = after_prefix.strip_prefix(quote) {
                 if after_open.contains(quote) {
@@ -360,17 +358,9 @@ fn go_after_package_offset(source: &str) -> Option<usize> {
     None
 }
 
-fn wrap_expr_chain(
-    lang: LanguageId,
-    go_helper: &str,
-    orig: &str,
-    group: &[&Mutant],
-) -> String {
+fn wrap_expr_chain(lang: LanguageId, go_helper: &str, orig: &str, group: &[&Mutant]) -> String {
     match lang {
-        LanguageId::TypeScript
-        | LanguageId::Tsx
-        | LanguageId::JavaScript
-        | LanguageId::Jsx => {
+        LanguageId::TypeScript | LanguageId::Tsx | LanguageId::JavaScript | LanguageId::Jsx => {
             let mut acc = format!("({orig})");
             for m in group.iter().rev() {
                 acc = format!(
@@ -396,7 +386,10 @@ fn wrap_expr_chain(
             let mut clauses = Vec::new();
             let mut not_active = Vec::new();
             for m in group {
-                clauses.push(format!("({go_helper}(\"{}\") && ({}))", m.id, m.replacement));
+                clauses.push(format!(
+                    "({go_helper}(\"{}\") && ({}))",
+                    m.id, m.replacement
+                ));
                 not_active.push(format!("!{go_helper}(\"{}\")", m.id));
             }
             clauses.push(format!("({} && ({orig}))", not_active.join(" && ")));
@@ -520,10 +513,7 @@ pub fn instrument_source(
                                 body.push_str(ln);
                             }
                         }
-                        format!(
-                            "if _bc_os.environ.get('{ENV_VAR}') != '{}':\n{body}",
-                            m.id
-                        )
+                        format!("if _bc_os.environ.get('{ENV_VAR}') != '{}':\n{body}", m.id)
                     }
                     LanguageId::Go => {
                         format!("if !{go_helper}(\"{}\") {{ {orig} }}", m.id)
@@ -703,7 +693,9 @@ mod tests {
             hint: String::new(),
         };
         let inst = instrument_source("a.js", LanguageId::JavaScript, src, &[m]);
-        assert!(inst.contains("if (x) { if (globalThis.process?.env?.__BC_M !== \"1\") { foo(); } } else bar();"));
+        assert!(inst.contains(
+            "if (x) { if (globalThis.process?.env?.__BC_M !== \"1\") { foo(); } } else bar();"
+        ));
     }
 
     #[test]

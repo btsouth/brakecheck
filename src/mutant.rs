@@ -162,7 +162,10 @@ pub struct MutantOutcome {
 pub fn clean_snippet(raw: &str, max_chars: usize) -> String {
     let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() > max_chars {
-        let truncated: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
+        let truncated: String = collapsed
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
         format!("{truncated}…")
     } else {
         collapsed

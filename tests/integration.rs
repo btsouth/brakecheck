@@ -80,7 +80,13 @@ class Svc:
 
     let output = Command::cargo_bin("brakecheck")
         .unwrap()
-        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--format", "json"])
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--format",
+            "json",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -92,7 +98,10 @@ class Svc:
     // Both guard-delete (amount <= 0) AND boundary-flip (amount >= 100 -> amount > 100) should run!
     assert!(report["tested"].as_u64().unwrap() >= 4, "report: {report}");
     assert!(report["survived_count"].as_u64().unwrap() >= 2);
-    assert_eq!(std::fs::read_to_string(root.join("pkg/svc.py")).unwrap(), new_src);
+    assert_eq!(
+        std::fs::read_to_string(root.join("pkg/svc.py")).unwrap(),
+        new_src
+    );
     assert!(!root.join(".brakecheck").exists());
 }
 
@@ -108,7 +117,11 @@ fn js_braceless_if_else_and_hollow_test_work() {
         r#"{"name":"sample","type":"module"}"#,
     )
     .unwrap();
-    std::fs::write(root.join("src/auth.js"), "export function pick() { return 'a'; }\n").unwrap();
+    std::fs::write(
+        root.join("src/auth.js"),
+        "export function pick() { return 'a'; }\n",
+    )
+    .unwrap();
     std::fs::write(
         root.join("tests/auth.test.js"),
         "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { pick } from '../src/auth.js';\ntest('init', () => { assert.equal(pick(), 'a'); });\n",
@@ -148,7 +161,13 @@ test('smoke call with zero assertions', () => {
 
     let output = Command::cargo_bin("brakecheck")
         .unwrap()
-        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--format", "json"])
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--format",
+            "json",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -159,7 +178,10 @@ test('smoke call with zero assertions', () => {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(report["killed"].as_u64().unwrap() >= 1);
     assert_eq!(report["hollow_findings"].as_array().unwrap().len(), 1);
-    assert_eq!(std::fs::read_to_string(root.join("src/auth.js")).unwrap(), new_auth);
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/auth.js")).unwrap(),
+        new_auth
+    );
 }
 
 #[test]
@@ -214,7 +236,13 @@ mod tests {
 
     let output = Command::cargo_bin("brakecheck")
         .unwrap()
-        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--format", "json"])
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--format",
+            "json",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -227,7 +255,10 @@ mod tests {
     assert!(report["survived_count"].as_u64().unwrap() >= 2);
     // `#[cfg(test)] fn helper()` must NOT be falsely flagged as a zero-assertion test!
     assert!(report["hollow_findings"].as_array().unwrap().is_empty());
-    assert_eq!(std::fs::read_to_string(root.join("src/lib.rs")).unwrap(), new_rs);
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+        new_rs
+    );
 }
 
 #[test]
@@ -256,7 +287,13 @@ fn noisy_test_output_over_100kb_does_not_deadlock() {
 
     let output = Command::cargo_bin("brakecheck")
         .unwrap()
-        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--format", "json"])
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--format",
+            "json",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -303,10 +340,20 @@ fn non_git_directory_fails_cleanly_and_subdir_resolves_root() {
     // Run from subdirectory `pkg`!
     let sub = Command::cargo_bin("brakecheck")
         .unwrap()
-        .args(["-C", root.join("pkg").to_str().unwrap(), "--uncommitted", "--format", "json"])
+        .args([
+            "-C",
+            root.join("pkg").to_str().unwrap(),
+            "--uncommitted",
+            "--format",
+            "json",
+        ])
         .output()
         .unwrap();
-    assert!(sub.status.success(), "stderr: {}", String::from_utf8_lossy(&sub.stderr));
+    assert!(
+        sub.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&sub.stderr)
+    );
     let report: serde_json::Value = serde_json::from_slice(&sub.stdout).unwrap();
     assert!(report["tested"].as_u64().unwrap() >= 1);
 }
@@ -329,8 +376,16 @@ fn mixed_python_and_js_repo_runs_both_runners() {
     )
     .unwrap();
 
-    std::fs::write(root.join("web/package.json"), r#"{"name":"web","type":"module"}"#).unwrap();
-    std::fs::write(root.join("web/src/w.js"), "export function w(x) { return x; }\n").unwrap();
+    std::fs::write(
+        root.join("web/package.json"),
+        r#"{"name":"web","type":"module"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("web/src/w.js"),
+        "export function w(x) { return x; }\n",
+    )
+    .unwrap();
     std::fs::write(
         root.join("web/tests/w.test.js"),
         "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { w } from '../src/w.js';\ntest('w', () => { assert.equal(w(-1), 0); assert.equal(w(5), 5); });\n",
@@ -354,12 +409,26 @@ fn mixed_python_and_js_repo_runs_both_runners() {
 
     let out = Command::cargo_bin("brakecheck")
         .unwrap()
-        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--format", "json"])
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--format",
+            "json",
+        ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(report["runner"].as_str().unwrap().contains('+'), "runner: {}", report["runner"]);
+    assert!(
+        report["runner"].as_str().unwrap().contains('+'),
+        "runner: {}",
+        report["runner"]
+    );
     // Both Python and JS guards are well tested and must be killed!
     assert!(report["killed"].as_u64().unwrap() >= 2, "report: {report}");
 }
@@ -371,7 +440,11 @@ fn auto_recovery_does_not_clobber_externally_edited_file() {
     let root = tmp.path();
     std::fs::write(root.join("app.py"), "USER_NEWER_EDIT = True\n").unwrap();
     std::fs::create_dir_all(root.join(".brakecheck/backups")).unwrap();
-    std::fs::write(root.join(".brakecheck/backups/app.bak"), "STALE_BACKUP = True\n").unwrap();
+    std::fs::write(
+        root.join(".brakecheck/backups/app.bak"),
+        "STALE_BACKUP = True\n",
+    )
+    .unwrap();
     std::fs::write(
         root.join(".brakecheck/journal.json"),
         r#"{"entries":[{"rel_path":"app.py","backup_file":"app.bak","instrumented_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}]}"#,
@@ -411,17 +484,34 @@ fn isolated_mode_markdown_sarif_and_mcp_work_cleanly() {
 
     let md_out = Command::cargo_bin("brakecheck")
         .unwrap()
-        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--isolated", "--format", "markdown"])
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--isolated",
+            "--format",
+            "markdown",
+        ])
         .output()
         .unwrap();
-    assert!(md_out.status.success(), "stderr: {}", String::from_utf8_lossy(&md_out.stderr));
+    assert!(
+        md_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&md_out.stderr)
+    );
     let md = String::from_utf8_lossy(&md_out.stdout);
     assert!(md.contains("## brakecheck"));
     assert!(md.contains("guard-delete"));
 
     let sarif_out = Command::cargo_bin("brakecheck")
         .unwrap()
-        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--format", "sarif"])
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--format",
+            "sarif",
+        ])
         .output()
         .unwrap();
     assert!(sarif_out.status.success());
@@ -432,9 +522,12 @@ fn isolated_mode_markdown_sarif_and_mcp_work_cleanly() {
     // MCP protocol: parse error (-32700), initialize, tools/list, unknown tool (-32602)
     let input = concat!(
         "{not valid json}\n",
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#, "\n",
-        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#, "\n",
-        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nope","arguments":{}}}"#, "\n"
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nope","arguments":{}}}"#,
+        "\n"
     );
     let mcp_out = Command::cargo_bin("brakecheck")
         .unwrap()
@@ -476,7 +569,14 @@ fn fail_on_hollow_blocks_skipped_tests() {
 
     let out = Command::cargo_bin("brakecheck")
         .unwrap()
-        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--fail-on-hollow", "--format", "json"])
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--fail-on-hollow",
+            "--format",
+            "json",
+        ])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));

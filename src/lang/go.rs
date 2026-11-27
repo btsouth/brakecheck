@@ -3,7 +3,7 @@ use crate::lang::{
     has_ancestor_kind, node_col, node_line, node_text, starts_on_changed_line,
     touches_changed_lines,
 };
-use crate::mutant::{clean_snippet, Impact, LanguageId, Mutant, MutantKind, WrapMode};
+use crate::mutant::{Impact, LanguageId, Mutant, MutantKind, WrapMode, clean_snippet};
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
 use tree_sitter::{Node, Parser};
@@ -29,7 +29,8 @@ fn is_log_or_diverging_call(node: Node<'_>, source: &str) -> bool {
             return true;
         }
         // Deleting `panic(...)` or `os.Exit(...)` causes Go "missing return" compile errors!
-        if txt == "panic" || txt == "os.Exit" || txt.ends_with(".Fatalf") || txt.ends_with(".Fatal") {
+        if txt == "panic" || txt == "os.Exit" || txt.ends_with(".Fatalf") || txt.ends_with(".Fatal")
+        {
             return true;
         }
     }
@@ -115,7 +116,11 @@ pub fn collect_mutants(
         if starts_on_changed_line(node, changed_lines)
             && !has_ancestor_kind(
                 node,
-                &["import_declaration", "type_declaration", "const_declaration"],
+                &[
+                    "import_declaration",
+                    "type_declaration",
+                    "const_declaration",
+                ],
             )
         {
             let line = node_line(node);
@@ -303,13 +308,14 @@ pub fn audit_hollow_tests(
             && let Some(f) = node.child_by_field_name("function")
         {
             let ft = node_text(f, source);
-            let is_testing_t = (ft.starts_with("t.") || ft.starts_with("b.") || ft.starts_with("tb."))
-                && (ft.ends_with(".Error")
-                    || ft.ends_with(".Errorf")
-                    || ft.ends_with(".Fatal")
-                    || ft.ends_with(".Fatalf")
-                    || ft.ends_with(".Fail")
-                    || ft.ends_with(".FailNow"));
+            let is_testing_t =
+                (ft.starts_with("t.") || ft.starts_with("b.") || ft.starts_with("tb."))
+                    && (ft.ends_with(".Error")
+                        || ft.ends_with(".Errorf")
+                        || ft.ends_with(".Fatal")
+                        || ft.ends_with(".Fatalf")
+                        || ft.ends_with(".Fail")
+                        || ft.ends_with(".FailNow"));
             if is_testing_t
                 || ft.starts_with("assert.")
                 || ft.starts_with("require.")
@@ -354,8 +360,9 @@ pub fn audit_hollow_tests(
                     kind: FindingKind::ZeroAssertions,
                     detail: "Go test never calls t.Error*/t.Fatal*/t.Fail* or assert/require."
                         .to_string(),
-                    hint: "Add explicit failure assertions verifying expected return values or state."
-                        .to_string(),
+                    hint:
+                        "Add explicit failure assertions verifying expected return values or state."
+                            .to_string(),
                 });
             }
         }

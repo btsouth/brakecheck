@@ -3,22 +3,13 @@ use crate::lang::{
     has_ancestor_kind, node_col, node_line, node_text, starts_on_changed_line,
     touches_changed_lines,
 };
-use crate::mutant::{clean_snippet, Impact, LanguageId, Mutant, MutantKind, WrapMode};
+use crate::mutant::{Impact, LanguageId, Mutant, MutantKind, WrapMode, clean_snippet};
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
 use tree_sitter::{Node, Parser};
 
 const LOG_MACROS: &[&str] = &[
-    "println",
-    "eprintln",
-    "print",
-    "eprint",
-    "dbg",
-    "trace",
-    "debug",
-    "info",
-    "warn",
-    "error",
+    "println", "eprintln", "print", "eprint", "dbg", "trace", "debug", "info", "warn", "error",
 ];
 
 fn make_parser() -> Result<Parser> {
@@ -45,7 +36,10 @@ fn is_diverging_or_closure_call(call: Node<'_>, source: &str) -> bool {
     if let Some(f) = call.child_by_field_name("function") {
         let txt = node_text(f, source);
         let tail = txt.rsplit("::").next().unwrap_or(txt);
-        if matches!(tail, "exit" | "abort" | "panic" | "unreachable" | "todo" | "unimplemented") {
+        if matches!(
+            tail,
+            "exit" | "abort" | "panic" | "unreachable" | "todo" | "unimplemented"
+        ) {
             return true;
         }
     }
@@ -225,9 +219,7 @@ pub fn collect_mutants(
                         });
                     }
 
-                    if !is_let_cond
-                        && let Some(cond_node) = cond
-                    {
+                    if !is_let_cond && let Some(cond_node) = cond {
                         let cond_txt = node_text(cond_node, source).trim();
                         if !cond_txt.is_empty() && cond_txt != "true" && cond_txt != "false" {
                             if !is_guard {

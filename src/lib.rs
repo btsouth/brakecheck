@@ -13,7 +13,7 @@ pub mod schemata;
 use crate::config::RunOptions;
 use crate::git::{is_test_file, resolve_diff};
 use crate::hollow::HollowFinding;
-use crate::mutant::{select_mutants, LanguageId};
+use crate::mutant::{LanguageId, select_mutants};
 use crate::report::{ReportInput, RunReport};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};

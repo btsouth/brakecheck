@@ -97,14 +97,30 @@ pub fn resolve_diff(
     let _ = find_repo_root(repo_dir)?;
 
     let (label, raw_diff, include_untracked) = if let Some(range) = explicit_range {
-        (range.to_string(), run_git_diff_checked(repo_dir, &[range])?, false)
+        (
+            range.to_string(),
+            run_git_diff_checked(repo_dir, &[range])?,
+            false,
+        )
     } else if staged {
-        ("staged".to_string(), run_git_diff_checked(repo_dir, &["--cached"])?, false)
+        (
+            "staged".to_string(),
+            run_git_diff_checked(repo_dir, &["--cached"])?,
+            false,
+        )
     } else if uncommitted {
         if git_ref_exists(repo_dir, "HEAD") {
-            ("uncommitted".to_string(), run_git_diff_checked(repo_dir, &["HEAD"])?, true)
+            (
+                "uncommitted".to_string(),
+                run_git_diff_checked(repo_dir, &["HEAD"])?,
+                true,
+            )
         } else {
-            ("uncommitted".to_string(), run_git_diff_checked(repo_dir, &[])?, true)
+            (
+                "uncommitted".to_string(),
+                run_git_diff_checked(repo_dir, &[])?,
+                true,
+            )
         }
     } else {
         // In CI PR environments, prefer PR base branch before checking dirty lockfiles
@@ -123,7 +139,11 @@ pub fn resolve_diff(
             });
 
         if let Some(range) = ci_base {
-            (range.clone(), run_git_diff_checked(repo_dir, &[&range])?, false)
+            (
+                range.clone(),
+                run_git_diff_checked(repo_dir, &[&range])?,
+                false,
+            )
         } else if git_ref_exists(repo_dir, "HEAD") {
             let dirty_text = run_git_diff_checked(repo_dir, &["HEAD"])?;
             if !dirty_text.trim().is_empty() {
@@ -213,8 +233,8 @@ fn contains_word_prefix(haystack: &str, needle: &str) -> bool {
     let mut start = 0;
     while let Some(pos) = haystack[start..].find(needle) {
         let abs = start + pos;
-        let boundary_ok = abs == 0
-            || !bytes[abs - 1].is_ascii_alphanumeric() && bytes[abs - 1] != b'_';
+        let boundary_ok =
+            abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric() && bytes[abs - 1] != b'_';
         if boundary_ok {
             return true;
         }
@@ -295,13 +315,12 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
     let mut removed_asserts: BTreeMap<String, usize> = BTreeMap::new();
     let mut added_asserts: BTreeMap<String, usize> = BTreeMap::new();
 
-    let flush_hunk_skips =
-        |hunk_removed_skips: &mut usize,
-         hunk_added_skips: &mut Vec<(String, usize, String)>,
-         tampering: &mut Vec<HollowFinding>| {
-            if hunk_added_skips.len() > *hunk_removed_skips {
-                for (f, ln, text) in hunk_added_skips.iter().skip(*hunk_removed_skips) {
-                    tampering.push(HollowFinding {
+    let flush_hunk_skips = |hunk_removed_skips: &mut usize,
+                            hunk_added_skips: &mut Vec<(String, usize, String)>,
+                            tampering: &mut Vec<HollowFinding>| {
+        if hunk_added_skips.len() > *hunk_removed_skips {
+            for (f, ln, text) in hunk_added_skips.iter().skip(*hunk_removed_skips) {
+                tampering.push(HollowFinding {
                         file: f.clone(),
                         line: *ln,
                         test_name: text.chars().take(60).collect(),
@@ -312,18 +331,26 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
                         hint: "Re-enable the skipped test or remove .only and fix the underlying failure."
                             .to_string(),
                     });
-                }
             }
-            *hunk_removed_skips = 0;
-            hunk_added_skips.clear();
-        };
+        }
+        *hunk_removed_skips = 0;
+        hunk_added_skips.clear();
+    };
 
     for line in raw.lines() {
         if let Some(old_path) = line.strip_prefix("--- a/") {
-            flush_hunk_skips(&mut hunk_removed_skips, &mut hunk_added_skips, &mut tampering);
+            flush_hunk_skips(
+                &mut hunk_removed_skips,
+                &mut hunk_added_skips,
+                &mut tampering,
+            );
             cur_old_file = Some(old_path.trim().to_string());
         } else if line.starts_with("--- /dev/null") {
-            flush_hunk_skips(&mut hunk_removed_skips, &mut hunk_added_skips, &mut tampering);
+            flush_hunk_skips(
+                &mut hunk_removed_skips,
+                &mut hunk_added_skips,
+                &mut tampering,
+            );
             cur_old_file = None;
         } else if let Some(path) = line.strip_prefix("+++ b/") {
             let p = path.trim().to_string();
@@ -346,7 +373,11 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
                 });
             }
         } else if line.starts_with("@@ ") {
-            flush_hunk_skips(&mut hunk_removed_skips, &mut hunk_added_skips, &mut tampering);
+            flush_hunk_skips(
+                &mut hunk_removed_skips,
+                &mut hunk_added_skips,
+                &mut tampering,
+            );
             if let (Some(f), Some((start, count))) = (&cur_file, parse_hunk_new_range(line)) {
                 cur_new_line = start;
                 if count > 0 {
@@ -363,7 +394,11 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
                 && !line.starts_with("+++")
             {
                 if check_skip && looks_like_skip_or_focus(added) {
-                    hunk_added_skips.push((f.clone(), cur_new_line.max(1), added.trim().to_string()));
+                    hunk_added_skips.push((
+                        f.clone(),
+                        cur_new_line.max(1),
+                        added.trim().to_string(),
+                    ));
                 }
                 if is_test_file(f) {
                     if looks_like_test_decl(added) {
@@ -394,7 +429,11 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
             }
         }
     }
-    flush_hunk_skips(&mut hunk_removed_skips, &mut hunk_added_skips, &mut tampering);
+    flush_hunk_skips(
+        &mut hunk_removed_skips,
+        &mut hunk_added_skips,
+        &mut tampering,
+    );
 
     for (file, dels) in removed_tests {
         let added = added_tests_count.get(&file).copied().unwrap_or(0);

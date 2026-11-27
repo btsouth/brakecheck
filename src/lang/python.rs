@@ -3,7 +3,7 @@ use crate::lang::{
     has_ancestor_kind, node_col, node_line, node_text, starts_on_changed_line,
     touches_changed_lines,
 };
-use crate::mutant::{clean_snippet, Impact, LanguageId, Mutant, MutantKind, WrapMode};
+use crate::mutant::{Impact, LanguageId, Mutant, MutantKind, WrapMode, clean_snippet};
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
 use tree_sitter::{Node, Parser};

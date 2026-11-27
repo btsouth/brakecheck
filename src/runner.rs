@@ -137,7 +137,7 @@ fn run_with_timeout(
                 MutantStatus::CompileError,
                 start.elapsed().as_millis() as u64,
                 format!("spawn error: {e}"),
-            )
+            );
         }
     };
 
@@ -173,12 +173,8 @@ fn run_with_timeout(
         set.remove(&pid);
     }
 
-    let stdout_s = out_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr_s = err_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let stdout_s = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr_s = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
     let combined = format!("{stdout_s}{stderr_s}");
     let ms = start.elapsed().as_millis() as u64;
 
@@ -203,10 +199,7 @@ pub fn execute_plan(
 ) -> (MutantStatus, u64, String) {
     match plan {
         ExecPlan::Shell {
-            program,
-            args,
-            cwd,
-            ..
+            program, args, cwd, ..
         } => run_with_timeout(Path::new(program), args, cwd, mutant_id, timeout),
         ExecPlan::PrebuiltBinaries { binaries, .. } => {
             let start = Instant::now();
@@ -267,7 +260,11 @@ pub fn partition_mutant_groups(
     explicit_cmd: Option<&str>,
 ) -> Vec<(String, PathBuf, Vec<Mutant>)> {
     if explicit_cmd.is_some() {
-        return vec![("custom".to_string(), work_dir.to_path_buf(), mutants.to_vec())];
+        return vec![(
+            "custom".to_string(),
+            work_dir.to_path_buf(),
+            mutants.to_vec(),
+        )];
     }
     let mut groups: BTreeMap<(String, PathBuf), Vec<Mutant>> = BTreeMap::new();
     for m in mutants {
@@ -328,8 +325,12 @@ fn bin_name(base: &str) -> String {
 
 fn detect_js_plan(project_root: &Path) -> Result<ExecPlan> {
     let pkg_raw = std::fs::read_to_string(project_root.join("package.json")).unwrap_or_default();
-    let local_vitest = project_root.join("node_modules/.bin").join(bin_name("vitest"));
-    let local_jest = project_root.join("node_modules/.bin").join(bin_name("jest"));
+    let local_vitest = project_root
+        .join("node_modules/.bin")
+        .join(bin_name("vitest"));
+    let local_jest = project_root
+        .join("node_modules/.bin")
+        .join(bin_name("jest"));
 
     if local_vitest.exists() || pkg_raw.contains("\"vitest\"") {
         let mut args = vec![
@@ -451,7 +452,12 @@ fn detect_python_plan(project_root: &Path) -> Result<ExecPlan> {
         });
     }
 
-    let mut args = vec!["-m".into(), "unittest".into(), "discover".into(), "-f".into()];
+    let mut args = vec![
+        "-m".into(),
+        "unittest".into(),
+        "discover".into(),
+        "-f".into(),
+    ];
     if project_root.join("tests").is_dir() {
         args.push("-s".into());
         args.push("tests".into());
@@ -474,10 +480,7 @@ fn prepare_go_compile_once(
     for f in changed_files {
         let abs = work_dir.join(f);
         let rel_to_mod = abs.strip_prefix(project_root).unwrap_or(Path::new(f));
-        let dir = rel_to_mod
-            .parent()
-            .and_then(|p| p.to_str())
-            .unwrap_or("");
+        let dir = rel_to_mod.parent().and_then(|p| p.to_str()).unwrap_or("");
         if dir.is_empty() {
             pkg_dirs.insert(".".to_string());
         } else {
@@ -574,9 +577,7 @@ fn prepare_rust_compile_once(project_root: &Path) -> Result<ExecPlan> {
                 .pointer("/profile/test")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if is_test
-                && let Some(exe) = val.get("executable").and_then(|e| e.as_str())
-            {
+            if is_test && let Some(exe) = val.get("executable").and_then(|e| e.as_str()) {
                 // Run test binary from its owning Cargo.toml directory (matches `cargo test` CWD in workspaces!)
                 let pkg_dir = val
                     .get("manifest_path")
@@ -614,8 +615,11 @@ pub fn run_mutants(
     min_timeout_ms: u64,
     baseline_timeout_secs: u64,
 ) -> Result<(u64, Vec<MutantOutcome>)> {
-    let (base_status, base_ms, base_out) =
-        execute_plan(plan, None, Duration::from_secs(baseline_timeout_secs.max(5)));
+    let (base_status, base_ms, base_out) = execute_plan(
+        plan,
+        None,
+        Duration::from_secs(baseline_timeout_secs.max(5)),
+    );
     if base_status != MutantStatus::Survived {
         let tail: String = base_out
             .chars()

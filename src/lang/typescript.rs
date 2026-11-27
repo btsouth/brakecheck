@@ -3,7 +3,7 @@ use crate::lang::{
     has_ancestor_kind, node_col, node_line, node_text, starts_on_changed_line,
     touches_changed_lines,
 };
-use crate::mutant::{clean_snippet, Impact, LanguageId, Mutant, MutantKind, WrapMode};
+use crate::mutant::{Impact, LanguageId, Mutant, MutantKind, WrapMode, clean_snippet};
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
 use tree_sitter::{Node, Parser};
@@ -132,10 +132,16 @@ fn looks_like_narrowing_and(left: Node<'_>, right: Node<'_>, source: &str) -> bo
         return false;
     }
     // `x && x.prop` or `x != null && x.prop` or `typeof x === ... && ...`
-    if r.contains(&format!("{l}.")) || r.contains(&format!("{l}[")) || r.contains(&format!("{l}(")) {
+    if r.contains(&format!("{l}.")) || r.contains(&format!("{l}[")) || r.contains(&format!("{l}("))
+    {
         return true;
     }
-    if l.contains("typeof ") || l.contains("instanceof ") || l.contains("!= null") || l.contains("!== null") || l.contains("!== undefined") {
+    if l.contains("typeof ")
+        || l.contains("instanceof ")
+        || l.contains("!= null")
+        || l.contains("!== null")
+        || l.contains("!== undefined")
+    {
         return true;
     }
     false
@@ -639,8 +645,9 @@ pub fn audit_hollow_tests(
                         kind: FindingKind::ZeroAssertions,
                         detail: "Test executes code with 0 assertions (coverage theater)."
                             .to_string(),
-                        hint: "Add concrete assertions verifying return values or observable state."
-                            .to_string(),
+                        hint:
+                            "Add concrete assertions verifying return values or observable state."
+                                .to_string(),
                     });
                 } else if strong_count == 0 && mock_only_count == expect_count {
                     findings.push(HollowFinding {
