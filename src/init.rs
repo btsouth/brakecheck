@@ -70,12 +70,29 @@ Before declaring a code change done, run `brakecheck` on the diff to prove your 
 6. Re-run `brakecheck` until critical survivors are resolved and tests stay green.
 "#;
 
+fn write_init_file(path: &Path, content: &str, force: bool) -> Result<()> {
+    if path.exists() && !force {
+        anyhow::bail!(
+            "refusing to overwrite existing {} (pass --force to overwrite)",
+            path.display()
+        );
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create {}", parent.display()))?;
+    }
+    std::fs::write(path, content).with_context(|| format!("write {}", path.display()))?;
+    println!("Wrote {}", path.display());
+    Ok(())
+}
+
 pub fn run_init(
     repo_dir: &Path,
     github_action: bool,
     mcp: bool,
     config: bool,
     skill: bool,
+    force: bool,
 ) -> Result<()> {
     if !github_action && !mcp && !config && !skill {
         println!("MCP server config (paste into Toolport, Claude Code, Codex, or Cursor):\n");
@@ -92,25 +109,23 @@ pub fn run_init(
     }
 
     if github_action {
-        let wf_dir = repo_dir.join(".github/workflows");
-        std::fs::create_dir_all(&wf_dir).context("create .github/workflows")?;
-        let wf_path = wf_dir.join("brakecheck.yml");
-        std::fs::write(&wf_path, GITHUB_WORKFLOW).context("write brakecheck.yml")?;
-        println!("Wrote {}", wf_path.display());
+        write_init_file(
+            &repo_dir.join(".github/workflows/brakecheck.yml"),
+            GITHUB_WORKFLOW,
+            force,
+        )?;
     }
 
     if config {
-        let cfg_path = repo_dir.join(".brakecheck.toml");
-        std::fs::write(&cfg_path, STARTER_CONFIG).context("write .brakecheck.toml")?;
-        println!("Wrote {}", cfg_path.display());
+        write_init_file(&repo_dir.join(".brakecheck.toml"), STARTER_CONFIG, force)?;
     }
 
     if skill {
-        let skill_dir = repo_dir.join(".agents/skills/brakecheck");
-        std::fs::create_dir_all(&skill_dir).context("create .agents/skills/brakecheck")?;
-        let skill_path = skill_dir.join("SKILL.md");
-        std::fs::write(&skill_path, AGENT_SKILL).context("write SKILL.md")?;
-        println!("Wrote {}", skill_path.display());
+        write_init_file(
+            &repo_dir.join(".agents/skills/brakecheck/SKILL.md"),
+            AGENT_SKILL,
+            force,
+        )?;
     }
 
     Ok(())

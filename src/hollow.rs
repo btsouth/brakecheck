@@ -28,6 +28,8 @@ pub enum FindingKind {
     TestSkipped,
     TestDeleted,
     AssertionRemoved,
+    SuppressionAdded,
+    ConfigWeakened,
 }
 
 impl FindingKind {
@@ -40,6 +42,8 @@ impl FindingKind {
             Self::TestSkipped => "test-skipped",
             Self::TestDeleted => "test-deleted",
             Self::AssertionRemoved => "assertion-removed",
+            Self::SuppressionAdded => "suppression-added",
+            Self::ConfigWeakened => "config-weakened",
         }
     }
 }

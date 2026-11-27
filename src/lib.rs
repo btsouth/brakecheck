@@ -25,8 +25,13 @@ fn glob_matches(pattern: &str, path: &str) -> bool {
     if pat.is_empty() {
         return false;
     }
+    if let Some(rest) = pat.strip_prefix("**/") {
+        // `**/*.stories.tsx` must match BOTH root-level `Foo.stories.tsx` and nested `a/b/Foo.stories.tsx`!
+        return glob_matches(rest, path) || glob_matches(&pat[2..], path);
+    }
     if !pat.contains('*') {
-        return path.starts_with(pat) || path == pat.trim_end_matches('/');
+        let clean = pat.trim_end_matches('/');
+        return path == clean || path.starts_with(&format!("{clean}/"));
     }
     let parts: Vec<&str> = pat.split('*').filter(|s| !s.is_empty()).collect();
     if parts.is_empty() {
@@ -144,10 +149,16 @@ fn copy_dir_safe(src_dir: &Path, dst_dir: &Path, is_root: bool) -> Result<()> {
         let entry = entry?;
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if matches!(
+        let skip_anywhere = matches!(
             name_str.as_ref(),
-            ".git" | ".brakecheck" | "target" | "dist" | "build" | ".next" | "__pycache__"
-        ) {
+            ".git" | ".brakecheck" | "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache"
+        );
+        let skip_top_level_build = is_root
+            && matches!(
+                name_str.as_ref(),
+                "target" | "dist" | "build" | ".next" | ".nuxt" | ".turbo" | "coverage"
+            );
+        if skip_anywhere || skip_top_level_build {
             continue;
         }
         let from = entry.path();
@@ -178,11 +189,25 @@ fn copy_dir_safe(src_dir: &Path, dst_dir: &Path, is_root: bool) -> Result<()> {
 
         if meta.is_dir() {
             if matches!(name_str.as_ref(), "node_modules" | ".venv" | "venv") {
+                if is_root {
+                    let has_workspace = src_dir.join("pnpm-workspace.yaml").exists()
+                        || std::fs::read_to_string(src_dir.join("package.json"))
+                            .map(|s| s.contains("\"workspaces\""))
+                            .unwrap_or(false);
+                    if (name_str == "node_modules" && has_workspace)
+                        || matches!(name_str.as_ref(), ".venv" | "venv")
+                    {
+                        eprintln!(
+                            "brakecheck: note: --isolated symlinks `{}` to the original repo; editable installs or workspace links may resolve to uninstrumented files (omit --isolated for atomic in-place instrumentation)",
+                            name_str
+                        );
+                    }
+                }
                 #[cfg(unix)]
                 let _ = std::os::unix::fs::symlink(&from, &to);
                 #[cfg(windows)]
                 let _ = std::os::windows::fs::symlink_dir(&from, &to);
-            } else if is_root || name_str != ".git" {
+            } else {
                 copy_dir_safe(&from, &to, false)?;
             }
         } else if meta.is_file() {
@@ -452,16 +477,16 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                     opts.cmd.as_deref(),
                     opts.all_tests,
                 );
-                let uninstrumented_ok = match clean_plan {
+                let (uninstrumented_ok, clean_label) = match clean_plan {
                     Ok(ref p) => {
                         let (st, _, _) = runner::execute_plan(
                             p,
                             None,
                             Duration::from_secs(opts.baseline_timeout_secs.max(5)),
                         );
-                        st == MutantStatus::Survived
+                        (st == MutantStatus::Survived, Some(p.label().to_string()))
                     }
-                    Err(_) => false,
+                    Err(_) => (false, None),
                 };
                 if !uninstrumented_ok {
                     return Err(first_err);
@@ -519,6 +544,8 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                     g2.restore_now()?;
                     total_baseline_ms += base_ms;
                     all_outcomes.append(&mut outcomes);
+                } else if let Some(lbl) = clean_label {
+                    runner_labels.push(lbl);
                 }
             }
         }
@@ -546,4 +573,21 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         fail_on_hollow: opts.fail_on_hollow,
         dry_run: false,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::glob_matches;
+
+    #[test]
+    fn glob_matches_root_level_double_star_and_exact_dir_prefix() {
+        assert!(glob_matches("**/*.stories.tsx", "Button.stories.tsx"));
+        assert!(glob_matches("**/*.stories.tsx", "src/ui/Button.stories.tsx"));
+        assert!(!glob_matches("**/*.stories.tsx", "src/ui/Button.tsx"));
+
+        assert!(glob_matches("src/a", "src/a"));
+        assert!(glob_matches("src/a", "src/a/foo.ts"));
+        assert!(!glob_matches("src/a", "src/ab.ts"));
+        assert!(glob_matches("src/generated/", "src/generated/types.ts"));
+    }
 }

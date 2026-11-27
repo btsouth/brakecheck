@@ -29,6 +29,19 @@ pub fn kill_active_children() {
             }
         }
     }
+    #[cfg(windows)]
+    {
+        if let Ok(set) = active_pgids().lock() {
+            for &pid in set.iter() {
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -65,7 +78,8 @@ fn which_exists(bin: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn drain_bounded<R: Read + Send + 'static>(mut reader: R) -> std::thread::JoinHandle<String> {
+fn drain_bounded<R: Read + Send + 'static>(mut reader: R) -> std::sync::mpsc::Receiver<String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut collected = Vec::new();
         let mut buf = [0u8; 8192];
@@ -80,8 +94,9 @@ fn drain_bounded<R: Read + Send + 'static>(mut reader: R) -> std::thread::JoinHa
                 }
             }
         }
-        String::from_utf8_lossy(&collected).to_string()
-    })
+        let _ = tx.send(String::from_utf8_lossy(&collected).to_string());
+    });
+    rx
 }
 
 fn kill_process_tree(child: &mut std::process::Child) {
@@ -92,6 +107,16 @@ fn kill_process_tree(child: &mut std::process::Child) {
             nix::unistd::Pid::from_raw(-pgid),
             nix::sys::signal::Signal::SIGKILL,
         );
+    }
+    #[cfg(windows)]
+    {
+        let pid = child.id().to_string();
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid, "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
     let _ = child.kill();
 }
@@ -168,8 +193,16 @@ fn run_with_timeout(
         set.remove(&pid);
     }
 
-    let stdout_s = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-    let stderr_s = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let drain_wait = match &status_res {
+        Ok(Some(_)) => Duration::from_secs(2),
+        _ => Duration::from_millis(300),
+    };
+    let stdout_s = out_handle
+        .and_then(|rx| rx.recv_timeout(drain_wait).ok())
+        .unwrap_or_default();
+    let stderr_s = err_handle
+        .and_then(|rx| rx.recv_timeout(drain_wait).ok())
+        .unwrap_or_default();
     let combined = format!("{stdout_s}{stderr_s}");
     let ms = start.elapsed().as_millis() as u64;
 

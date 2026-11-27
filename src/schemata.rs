@@ -84,6 +84,22 @@ fn atomic_write(target: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn ensure_state_dir_ignored(state_dir: &Path) {
+    let gitignore = state_dir.join(".gitignore");
+    if !gitignore.exists() {
+        let _ = std::fs::write(gitignore, "*\n");
+    }
+}
+
+fn cleanup_state_dir_if_idle(state_dir: &Path) {
+    let has_journal = state_dir.join(JOURNAL_FILE).exists();
+    let has_backups = state_dir.join("backups").exists();
+    let has_lock = state_dir.join(LOCK_FILE).exists();
+    if !has_journal && !has_backups && !has_lock {
+        let _ = std::fs::remove_dir_all(state_dir);
+    }
+}
+
 /// Acquire an exclusive lock in `.brakecheck/lock` so two concurrent brakecheck runs never collide.
 struct LockFile {
     path: PathBuf,
@@ -92,6 +108,7 @@ struct LockFile {
 impl LockFile {
     fn acquire(state_dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(state_dir).context("create .brakecheck")?;
+        ensure_state_dir_ignored(state_dir);
         let lock_path = state_dir.join(LOCK_FILE);
         match std::fs::OpenOptions::new()
             .write(true)
@@ -103,7 +120,6 @@ impl LockFile {
                 Ok(Self { path: lock_path })
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Check if the lock holder PID is stale (Unix best-effort)
                 let holder = std::fs::read_to_string(&lock_path).unwrap_or_default();
                 let pid_str = holder.trim();
                 let is_stale = pid_str
@@ -122,7 +138,7 @@ impl LockFile {
                     Ok(Self { path: lock_path })
                 } else {
                     anyhow::bail!(
-                        "another brakecheck process (pid {}) is already running in this repo; wait for it to finish or run `brakecheck recover`",
+                        "another brakecheck process (pid {}) appears to be running in this repo; wait for it to finish (or if it crashed, run `brakecheck recover`)",
                         pid_str
                     );
                 }
@@ -135,6 +151,9 @@ impl LockFile {
 impl Drop for LockFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+        if let Some(state_dir) = self.path.parent() {
+            cleanup_state_dir_if_idle(state_dir);
+        }
     }
 }
 
@@ -143,27 +162,77 @@ fn process_alive(pid: u32) -> bool {
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_ok()
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    let filter = format!("PID eq {pid}");
+    match std::process::Command::new("tasklist")
+        .args(["/FI", &filter, "/NH", "/FO", "CSV"])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            stdout.contains(&format!("\"{pid}\""))
+        }
+        _ => true,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn process_alive(_pid: u32) -> bool {
     true
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RecoverReport {
+    pub restored: usize,
+    pub skipped: Vec<String>,
+    pub cleared_lock: bool,
 }
 
 /// Recover any files left instrumented by a previously hard-killed run (SIGKILL / crash).
 /// If `force` is false, verifies each file still matches `instrumented_sha256` before overwriting
 /// so we never clobber edits the user or another agent made after a crash!
 pub fn recover_if_needed(repo_dir: &Path) -> Result<usize> {
-    recover_with_mode(repo_dir, false)
+    let rep = recover_with_mode(repo_dir, false)?;
+    cleanup_state_dir_if_idle(&repo_dir.join(STATE_DIR));
+    Ok(rep.restored)
 }
 
-pub fn recover_explicit(repo_dir: &Path) -> Result<usize> {
-    recover_with_mode(repo_dir, true)
+pub fn recover_explicit(repo_dir: &Path, force: bool) -> Result<RecoverReport> {
+    let state_dir = repo_dir.join(STATE_DIR);
+    let lock_path = state_dir.join(LOCK_FILE);
+    let mut cleared_lock = false;
+
+    if lock_path.exists() {
+        let holder = std::fs::read_to_string(&lock_path).unwrap_or_default();
+        let pid_str = holder.trim();
+        let alive = pid_str
+            .parse::<u32>()
+            .ok()
+            .map(process_alive)
+            .unwrap_or(false);
+        if alive && !force {
+            anyhow::bail!(
+                "brakecheck process (pid {pid_str}) appears to still be running; wait for it to finish or pass `brakecheck recover --force`"
+            );
+        }
+        let _ = std::fs::remove_file(&lock_path);
+        cleared_lock = true;
+    }
+
+    let mut rep = recover_with_mode(repo_dir, force)?;
+    rep.cleared_lock = cleared_lock;
+    cleanup_state_dir_if_idle(&state_dir);
+    Ok(rep)
 }
 
-fn recover_with_mode(repo_dir: &Path, force: bool) -> Result<usize> {
+/// Restore files recorded in `.brakecheck/journal.json`.
+/// Never removes `.brakecheck/lock` so an active caller keeps its exclusive lock intact!
+fn recover_with_mode(repo_dir: &Path, force: bool) -> Result<RecoverReport> {
     let state_dir = repo_dir.join(STATE_DIR);
     let journal_path = state_dir.join(JOURNAL_FILE);
     if !journal_path.exists() {
-        return Ok(0);
+        return Ok(RecoverReport::default());
     }
 
     let raw = std::fs::read_to_string(&journal_path).context("read brakecheck journal")?;
@@ -201,7 +270,9 @@ fn recover_with_mode(repo_dir: &Path, force: bool) -> Result<usize> {
     }
 
     if skipped_modified.is_empty() {
-        let _ = std::fs::remove_dir_all(&state_dir);
+        let _ = std::fs::remove_file(&journal_path);
+        let _ = std::fs::remove_dir_all(&backups_dir);
+        let _ = std::fs::remove_dir_all(state_dir.join("go-bins"));
     } else {
         eprintln!(
             "brakecheck: skipped restoring {} file(s) modified externally during run: {} (backups kept in .brakecheck/backups)",
@@ -210,13 +281,17 @@ fn recover_with_mode(repo_dir: &Path, force: bool) -> Result<usize> {
         );
     }
 
-    Ok(restored)
+    Ok(RecoverReport {
+        restored,
+        skipped: skipped_modified,
+        cleared_lock: false,
+    })
 }
 
 /// Drop guard that restores all instrumented files automatically on normal exit, panic, or signal.
 pub struct SchemataGuard {
     repo_dir: PathBuf,
-    _lock: LockFile,
+    lock: Option<LockFile>,
     restored: bool,
 }
 
@@ -234,6 +309,8 @@ impl SchemataGuard {
         {
             st.restored = true;
         }
+        // Release the lock (which also removes `.brakecheck/` when no journal/backups remain)
+        self.lock.take();
         res.map(|_| ())
     }
 }
@@ -254,6 +331,9 @@ fn ensure_signal_handler() {
                 && !st.restored
             {
                 let _ = recover_with_mode(&st.repo_dir, false);
+                let state_dir = st.repo_dir.join(STATE_DIR);
+                let _ = std::fs::remove_file(state_dir.join(LOCK_FILE));
+                cleanup_state_dir_if_idle(&state_dir);
                 st.restored = true;
             }
             std::process::exit(130);
@@ -560,15 +640,17 @@ pub fn apply_in_place(repo_dir: &Path, mutants: &[Mutant]) -> Result<SchemataGua
     let state_dir = repo_dir.join(STATE_DIR);
     let lock = LockFile::acquire(&state_dir)?;
 
-    // Recover any orphaned journal safely (respecting external edits!)
-    let _ = recover_with_mode(repo_dir, false);
-    // Recreate lock/state_dir if recovery deleted `.brakecheck`
+    // Recover any orphaned journal safely (never drops our lock, never clobbers modified files!)
+    let recovery = recover_with_mode(repo_dir, false)?;
+    if !recovery.skipped.is_empty() {
+        anyhow::bail!(
+            "previous brakecheck run left externally modified file(s) ({}) with backups preserved in .brakecheck/backups; resolve them or run `brakecheck recover --force` before starting a new run",
+            recovery.skipped.join(", ")
+        );
+    }
+
     std::fs::create_dir_all(state_dir.join("backups")).context("create .brakecheck/backups")?;
-    let lock = if !lock.path.exists() {
-        LockFile::acquire(&state_dir)?
-    } else {
-        lock
-    };
+    ensure_state_dir_ignored(&state_dir);
 
     let mut by_file: BTreeMap<String, (LanguageId, Vec<Mutant>)> = BTreeMap::new();
     for m in mutants {
@@ -628,7 +710,7 @@ pub fn apply_in_place(repo_dir: &Path, mutants: &[Mutant]) -> Result<SchemataGua
 
     let guard = SchemataGuard {
         repo_dir: repo_dir.to_path_buf(),
-        _lock: lock,
+        lock: Some(lock),
         restored: false,
     };
 

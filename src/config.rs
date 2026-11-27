@@ -117,12 +117,18 @@ pub enum Commands {
         /// Write .agents/skills/brakecheck/SKILL.md for coding agents
         #[arg(long)]
         skill: bool,
+        /// Overwrite existing files if they already exist
+        #[arg(long)]
+        force: bool,
     },
     /// Recover original files if a previous run was killed hard (SIGKILL / power loss)
     Recover {
         /// Repository root directory
         #[arg(short = 'C', long, default_value = ".")]
         dir: PathBuf,
+        /// Force restoration even if files were modified externally or a lock PID appears active
+        #[arg(long)]
+        force: bool,
     },
     /// Run a 3-second self-contained demo
     Demo,
@@ -191,11 +197,57 @@ pub struct RunOptions {
     pub ignore_globs: Vec<String>,
 }
 
+/// Per https://no-color.org/, NO_COLOR disables color only when present AND non-empty.
+pub fn no_color_env_set() -> bool {
+    std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
+}
+
+fn resolve_explicit_files(
+    start_dir: &Path,
+    repo_root: &Path,
+    raw_files: &[String],
+) -> Result<Vec<String>> {
+    let repo_canon = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let mut resolved = Vec::new();
+    for raw in raw_files {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = Path::new(trimmed);
+        let candidate = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            let from_start = start_dir.join(p);
+            if from_start.exists() {
+                from_start
+            } else {
+                repo_root.join(p)
+            }
+        };
+        if !candidate.exists() {
+            anyhow::bail!("file not found: {}", candidate.display());
+        }
+        let canon = std::fs::canonicalize(&candidate)
+            .with_context(|| format!("resolve {}", candidate.display()))?;
+        let rel = canon.strip_prefix(&repo_canon).map_err(|_| {
+            anyhow::anyhow!(
+                "file '{}' is outside repository root '{}'",
+                trimmed,
+                repo_canon.display()
+            )
+        })?;
+        resolved.push(rel.to_string_lossy().replace('\\', "/"));
+    }
+    Ok(resolved)
+}
+
 impl RunOptions {
     pub fn from_cli(cli: &Cli) -> Result<Self> {
         let start_dir = std::fs::canonicalize(&cli.dir).unwrap_or_else(|_| cli.dir.clone());
-        let repo_root = crate::git::find_repo_root(&start_dir).unwrap_or(start_dir);
+        let repo_root = crate::git::find_repo_root(&start_dir).unwrap_or_else(|_| start_dir.clone());
         let fc = FileConfig::load(&repo_root)?;
+        let files = resolve_explicit_files(&start_dir, &repo_root, &cli.files)?;
 
         let default_workers = std::thread::available_parallelism()
             .map(|n| n.get().saturating_sub(1).clamp(1, 6))
@@ -214,14 +266,14 @@ impl RunOptions {
             }
         });
 
-        let no_color_env = std::env::var_os("NO_COLOR").is_some();
+        let no_color_env = no_color_env_set();
         let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
         let use_color = !cli.no_color && !no_color_env && is_tty;
 
         Ok(Self {
             repo_dir: repo_root,
             range: cli.range.clone().or(config_range),
-            files: cli.files.clone(),
+            files,
             staged: cli.staged,
             uncommitted: cli.uncommitted,
             max_mutants: cli.max_mutants.or(fc.max_mutants).unwrap_or(40),
@@ -256,8 +308,10 @@ impl RunOptions {
         dry_run: bool,
     ) -> Result<Self> {
         let start_dir = std::fs::canonicalize(&dir).unwrap_or(dir);
-        let repo_root = crate::git::find_repo_root(&start_dir).unwrap_or(start_dir);
+        let repo_root =
+            crate::git::find_repo_root(&start_dir).unwrap_or_else(|_| start_dir.clone());
         let fc = FileConfig::load(&repo_root)?;
+        let files = resolve_explicit_files(&start_dir, &repo_root, &files)?;
 
         let default_workers = std::thread::available_parallelism()
             .map(|n| n.get().saturating_sub(1).clamp(1, 6))

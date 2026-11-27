@@ -84,8 +84,13 @@ impl RunReport {
         let effective_killed = killed + timed_out;
         let tested = effective_killed + survived_count;
 
-        // Unviable (compile-error quarantined) mutants are excluded from the denominator
-        let score_pct = if tested == 0 || dry_run {
+        let all_unviable = tested == 0 && unviable > 0 && !dry_run;
+
+        // Unviable (compile-error quarantined) mutants are excluded from the denominator,
+        // EXCEPT if EVERY mutant was quarantined (0 tested, >0 unviable), which must NEVER pass as 100%!
+        let score_pct = if all_unviable {
+            0.0
+        } else if tested == 0 || dry_run {
             100.0
         } else {
             ((effective_killed as f64 / tested as f64) * 1000.0).round() / 10.0
@@ -93,6 +98,8 @@ impl RunReport {
 
         let score_ok = if dry_run {
             true
+        } else if all_unviable {
+            fail_under.is_none()
         } else {
             fail_under.map(|min| score_pct >= min).unwrap_or(true)
         };
@@ -263,7 +270,21 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
             report.workers
         ));
 
-        if report.tested == 0 {
+        if report.tested == 0 && report.unviable > 0 {
+            out.push_str(&format!(
+                "  {}  {}\n",
+                c_dim("score", color),
+                c_red_bold(
+                    &format!("0.0% (0 tested, {} unviable - all mutants quarantined)", report.unviable),
+                    color
+                )
+            ));
+            out.push_str(&format!(
+                "\n  {} All {} candidate mutant(s) failed instrumentation/baseline and were quarantined; no mutations were verified.\n",
+                c_yellow_bold("WARN", color),
+                report.unviable
+            ));
+        } else if report.tested == 0 {
             out.push_str(&format!(
                 "  {}  {}\n",
                 c_dim("score", color),
@@ -293,7 +314,7 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
             ));
         }
 
-        if report.tested == 0 && report.hollow_findings.is_empty() {
+        if report.tested == 0 && report.unviable == 0 && report.hollow_findings.is_empty() {
             out.push_str(&format!(
                 "\n  {} No executable logic changes found in diff.\n",
                 c_green_bold("OK", color)
@@ -410,6 +431,8 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
 pub fn render_markdown(report: &RunReport) -> String {
     let status_badge = if !report.gate_passed {
         "FAIL"
+    } else if report.tested == 0 && report.unviable > 0 {
+        "WARN"
     } else if report.tested == 0 && report.hollow_findings.is_empty() {
         "N/A"
     } else if report.score_pct >= 80.0 && report.hollow_findings.is_empty() {
@@ -422,7 +445,16 @@ pub fn render_markdown(report: &RunReport) -> String {
     let bar = format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled));
 
     let mut md = String::new();
-    if report.tested == 0 {
+    if report.tested == 0 && report.unviable > 0 {
+        md.push_str(&format!(
+            "## brakecheck · `{status_badge}` · **0 tested ({} unviable)** (`{}`)\n\n",
+            report.unviable, report.diff_range
+        ));
+        md.push_str(&format!(
+            "All **{}** candidate mutant(s) failed instrumentation or baseline and were quarantined as unviable (`{}`). No mutations were verified.\n\n",
+            report.unviable, report.runner
+        ));
+    } else if report.tested == 0 {
         md.push_str(&format!(
             "## brakecheck · `{status_badge}` · No mutable logic in `{}`\n\n",
             report.diff_range

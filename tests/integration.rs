@@ -774,6 +774,223 @@ fn init_generates_skill_config_and_github_action() {
     assert!(root.join(".agents/skills/brakecheck/SKILL.md").exists());
     assert!(root.join(".brakecheck.toml").exists());
     assert!(root.join(".github/workflows/brakecheck.yml").exists());
+
+    // Running init again without --force must refuse to overwrite existing files
+    let dup = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args(["-C", root.to_str().unwrap(), "init", "--config"])
+        .output()
+        .unwrap();
+    assert!(!dup.status.success());
+    assert!(
+        String::from_utf8_lossy(&dup.stderr).contains("refusing to overwrite"),
+        "stderr: {}",
+        String::from_utf8_lossy(&dup.stderr)
+    );
+}
+
+#[test]
+fn stale_modified_backup_is_preserved_and_blocks_next_run_h1() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("other.py"), "USER_EDITED_AFTER_CRASH = True\n").unwrap();
+    std::fs::write(
+        root.join("app.py"),
+        "def f(x):\n    if x < 0:\n        return 0\n    return x\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join(".brakecheck/backups")).unwrap();
+    std::fs::write(
+        root.join(".brakecheck/backups/other.bak"),
+        "ORIGINAL = 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".brakecheck/journal.json"),
+        r#"{"entries":[{"rel_path":"other.py","backup_file":"other.bak","instrumented_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}]}"#,
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "app.py",
+            "--cmd",
+            "python3 -c 'pass'",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "must refuse to overwrite preserved backups");
+    assert!(
+        root.join(".brakecheck/backups/other.bak").exists(),
+        "preserved backup was deleted!"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(".brakecheck/backups/other.bak")).unwrap(),
+        "ORIGINAL = 1\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("other.py")).unwrap(),
+        "USER_EDITED_AFTER_CRASH = True\n"
+    );
+}
+
+#[test]
+fn all_unviable_mutants_fail_gate_and_do_not_report_ok_h2() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join("app.py"),
+        "def f(x):\n    if x < 0:\n        return 0\n    return x\n",
+    )
+    .unwrap();
+
+    // Fails whenever instrumented (`__BC_M` present), passes uninstrumented -> every mutant quarantined!
+    let cmd = "python3 -c \"import sys; sys.exit(1 if '__BC_M' in open('app.py').read() else 0)\"";
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "app.py",
+            "--cmd",
+            cmd,
+            "--fail-under",
+            "80",
+            "--no-color",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "all-unviable must fail --fail-under! stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("OK No executable logic changes"));
+    assert!(stdout.contains("unviable"), "stdout:\n{stdout}");
+}
+
+#[test]
+fn concurrency_lock_persists_after_recovering_stale_journal_m1() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("old.py"), "OLD_INSTRUMENTED\n").unwrap();
+    std::fs::write(
+        root.join("app.py"),
+        "def f(x):\n    if x < 0:\n        return 0\n    return x\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join(".brakecheck/backups")).unwrap();
+    std::fs::write(root.join(".brakecheck/backups/old.bak"), "OLD_ORIGINAL\n").unwrap();
+    // Legacy journal (no hash) -> recoverable!
+    std::fs::write(
+        root.join(".brakecheck/journal.json"),
+        r#"{"entries":[{"rel_path":"old.py","backup_file":"old.bak"}]}"#,
+    )
+    .unwrap();
+
+    // Command verifies `.brakecheck/lock` STILL exists during baseline & mutant execution!
+    let cmd = "python3 -c \"import os, sys; sys.exit(0 if os.path.exists('.brakecheck/lock') else 1)\"";
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "app.py",
+            "--cmd",
+            cmd,
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "lock was lost after recovery! stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("old.py")).unwrap(),
+        "OLD_ORIGINAL\n"
+    );
+    assert!(
+        !root.join(".brakecheck").exists(),
+        ".brakecheck should be cleanly removed after run finishes"
+    );
+}
+
+#[test]
+fn git_range_option_injection_is_rejected_m2() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("a.py"), "x = 1\n").unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    let target = root.join("pwned.txt");
+    let range = format!("--output={}", target.display());
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args(["-C", root.to_str().unwrap(), "--", &range])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(!target.exists(), "git diff --output created a file!");
+}
+
+#[test]
+fn suppression_and_config_tampering_are_flagged_m5() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("auth.ts"), "export const ok = true;\n").unwrap();
+    std::fs::write(root.join(".brakecheck.toml"), "fail_under = 80\n").unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    std::fs::write(
+        root.join("auth.ts"),
+        "// brakecheck:ignore-file\nexport const ok = false;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".brakecheck.toml"),
+        "fail_under = 0\nignore = [\"auth.ts\"]\n",
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--fail-on-hollow",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let findings = report["hollow_findings"].as_array().unwrap();
+    assert!(
+        findings.iter().any(|f| f["kind"] == "suppression-added"),
+        "findings: {findings:?}"
+    );
+    assert!(
+        findings.iter().any(|f| f["kind"] == "config-weakened"),
+        "findings: {findings:?}"
+    );
 }
 
 #[test]

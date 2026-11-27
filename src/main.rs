@@ -20,7 +20,7 @@ fn run() -> Result<ExitCode> {
     if cli.demo {
         brakecheck::demo::run_demo(
             !cli.no_color
-                && std::env::var_os("NO_COLOR").is_none()
+                && !brakecheck::config::no_color_env_set()
                 && std::io::IsTerminal::is_terminal(&std::io::stdout()),
         )?;
         return Ok(ExitCode::SUCCESS);
@@ -37,24 +37,37 @@ fn run() -> Result<ExitCode> {
                 mcp,
                 config,
                 skill,
+                force,
             } => {
-                brakecheck::init::run_init(&cli.dir, *github_action, *mcp, *config, *skill)?;
+                brakecheck::init::run_init(&cli.dir, *github_action, *mcp, *config, *skill, *force)?;
                 return Ok(ExitCode::SUCCESS);
             }
-            Commands::Recover { dir } => {
+            Commands::Recover { dir, force } => {
                 let root = brakecheck::git::find_repo_root(dir).unwrap_or_else(|_| dir.clone());
-                let n = brakecheck::schemata::recover_explicit(&root)?;
-                if n == 0 {
-                    println!("No pending brakecheck journal found.");
+                let rep = brakecheck::schemata::recover_explicit(&root, *force)?;
+                if rep.restored == 0 && rep.skipped.is_empty() && !rep.cleared_lock {
+                    println!("No pending brakecheck journal or lock found.");
                 } else {
-                    println!("Restored {n} file(s) from brakecheck journal.");
+                    if rep.restored > 0 {
+                        println!("Restored {} file(s) from brakecheck journal.", rep.restored);
+                    }
+                    if rep.cleared_lock {
+                        println!("Cleared stale .brakecheck/lock.");
+                    }
+                    if !rep.skipped.is_empty() {
+                        println!(
+                            "Skipped {} externally modified file(s) ({}); pass `brakecheck recover --force` to overwrite from backups.",
+                            rep.skipped.len(),
+                            rep.skipped.join(", ")
+                        );
+                    }
                 }
                 return Ok(ExitCode::SUCCESS);
             }
             Commands::Demo => {
                 brakecheck::demo::run_demo(
                     !cli.no_color
-                        && std::env::var_os("NO_COLOR").is_none()
+                        && !brakecheck::config::no_color_env_set()
                         && std::io::IsTerminal::is_terminal(&std::io::stdout()),
                 )?;
                 return Ok(ExitCode::SUCCESS);

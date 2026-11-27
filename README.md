@@ -8,7 +8,7 @@ Brake-check your tests before you ship.
 
 When a coding agent (or a teammate) opens a PR with "all tests pass", `brakecheck` deliberately breaks only the logic changed in the git diff, re-runs the affected tests in seconds, and shows you every guard, return value, side-effect call, or boundary check whose removal left the test suite green.
 
-In the same pass, it audits changed test files for coverage theater and test tampering: zero-assertion tests, weak-only assertions (`toBeDefined`, `not.toThrow`), mock-only tests, empty `catch` blocks, newly skipped or focused tests (`.skip`, `.only`, `#[ignore]`, `t.Skip`), and deleted tests or deleted test files.
+In the same pass, it audits changed test files and configs for coverage theater and tampering: zero-assertion tests, weak-only assertions (`toBeDefined`, `not.toThrow`), mock-only tests, empty `catch` blocks, newly skipped or focused tests (`.skip`, `.only`, `#[ignore]`, `t.Skip`), deleted tests or test files, newly added `brakecheck:ignore-file` directives, and `.brakecheck.toml` gate edits.
 
 ## Install
 
@@ -101,7 +101,7 @@ Add `// brakecheck:ignore-file` (or `# brakecheck:ignore-file`) near the top of 
 
 - **Diff-scoped Tree-sitter AST:** Parses TS/TSX/JS/JSX, Python, Go, and Rust natively. Skips comments, imports, type annotations, logger/tracing calls, `const fn` / `#![no_std]`, and platform `cfg!(...)` guards.
 - **High-impact mutations plus boundary/logic flips:** Guard deletions (`if (!auth) return 403`), side-effect call deletions, return-value corruptions, branch forcing, boundary/equality/logic flips, and React JSX prop flips. Same-span and nested mutants coexist in a single schemata pass.
-- **Compile-once schemata + affected-test targeting:** Instruments changed files once behind `__BC_M`. Uses `vitest --related`, `jest --findRelatedTests`, matched `pytest` files, `go test -c` per package, and `cargo test --no-run -p <crate>` so large repos stay fast.
+- **Compile-once schemata + affected-test targeting:** Instruments changed files once behind `__BC_M`. Uses `vitest related`, `jest --findRelatedTests`, matched `pytest` files, `go test -c` per package, and `cargo test --no-run -p <crate>` so large repos stay fast.
 - **Automatic compile-error quarantine:** If an edge-case mutant breaks compilation or strict type-checking while uninstrumented code passes, `brakecheck` bisects and marks only the unviable mutant as `unviable` instead of aborting the run.
 - **Crash-safe in-place restore:** Acquires `.brakecheck/lock`, saves backups with SHA-256 hashes in `.brakecheck/journal.json`, preserves executable file permissions, restores atomically on normal exit, panic, `SIGINT`, `SIGTERM`, and `SIGHUP`, and refuses to clobber files edited externally mid-run. Pass `--isolated` to use a temp shadow workspace instead.
 

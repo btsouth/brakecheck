@@ -61,6 +61,19 @@ fn git_ref_exists(repo_dir: &Path, git_ref: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn validate_git_range(range: &str) -> Result<()> {
+    let trimmed = range.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.contains('\0')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+    {
+        anyhow::bail!("invalid git diff range: {range:?}");
+    }
+    Ok(())
+}
+
 fn run_git_diff_checked(repo_dir: &Path, extra_args: &[&str]) -> Result<String> {
     let mut args = vec![
         "diff",
@@ -97,9 +110,10 @@ pub fn resolve_diff(
     let _ = find_repo_root(repo_dir)?;
 
     let (label, raw_diff, include_untracked) = if let Some(range) = explicit_range {
+        validate_git_range(range)?;
         (
             range.to_string(),
-            run_git_diff_checked(repo_dir, &[range])?,
+            run_git_diff_checked(repo_dir, &["--end-of-options", range])?,
             false,
         )
     } else if staged {
@@ -283,6 +297,36 @@ fn looks_like_skip_or_focus(line: &str) -> bool {
         || contains_word_prefix(t, "t.SkipNow(")
 }
 
+fn looks_like_file_suppression(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("brakecheck:ignore-file") || lower.contains("brakecheck: ignore-file")
+}
+
+fn looks_like_inline_suppression(line: &str) -> bool {
+    if looks_like_file_suppression(line) {
+        return false;
+    }
+    let lower = line.to_ascii_lowercase();
+    lower.contains("brakecheck:ignore")
+        || lower.contains("brakecheck: ignore")
+        || lower.contains("pragma: no mutate")
+        || line.contains("#[mutants::skip]")
+}
+
+fn looks_like_config_gate_line(line: &str) -> bool {
+    let t = line.trim_start();
+    if t.is_empty() || t.starts_with('#') {
+        return false;
+    }
+    let Some((key, _)) = t.split_once('=') else {
+        return false;
+    };
+    matches!(
+        key.trim(),
+        "fail_under" | "fail_on_hollow" | "ignore" | "cmd" | "max_mutants"
+    )
+}
+
 fn looks_like_assertion_line(line: &str) -> bool {
     let t = line.trim();
     t.starts_with("expect(")
@@ -306,18 +350,27 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
     let mut cur_file: Option<String> = None;
     let mut cur_new_line: usize = 0;
 
-    // Per-hunk tracking so editing an ALREADY-skipped line is NOT flagged as a new skip!
+    // Per-hunk tracking so editing an ALREADY-skipped or ALREADY-suppressed line is NOT flagged as new!
     let mut hunk_removed_skips = 0usize;
     let mut hunk_added_skips: Vec<(String, usize, String)> = Vec::new();
+    let mut hunk_removed_file_suppress = 0usize;
+    let mut hunk_added_file_suppress: Vec<(String, usize, String)> = Vec::new();
+    let mut hunk_removed_inline_suppress = 0usize;
+    let mut hunk_added_inline_suppress: Vec<(String, usize, String)> = Vec::new();
 
     let mut removed_tests: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
     let mut added_tests_count: BTreeMap<String, usize> = BTreeMap::new();
     let mut removed_asserts: BTreeMap<String, usize> = BTreeMap::new();
     let mut added_asserts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut config_modified_lines: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
 
-    let flush_hunk_skips = |hunk_removed_skips: &mut usize,
-                            hunk_added_skips: &mut Vec<(String, usize, String)>,
-                            tampering: &mut Vec<HollowFinding>| {
+    let flush_hunk = |hunk_removed_skips: &mut usize,
+                      hunk_added_skips: &mut Vec<(String, usize, String)>,
+                      hunk_removed_file_suppress: &mut usize,
+                      hunk_added_file_suppress: &mut Vec<(String, usize, String)>,
+                      hunk_removed_inline_suppress: &mut usize,
+                      hunk_added_inline_suppress: &mut Vec<(String, usize, String)>,
+                      tampering: &mut Vec<HollowFinding>| {
         if hunk_added_skips.len() > *hunk_removed_skips {
             for (f, ln, text) in hunk_added_skips.iter().skip(*hunk_removed_skips) {
                 tampering.push(HollowFinding {
@@ -333,22 +386,70 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
                     });
             }
         }
+        if hunk_added_file_suppress.len() > *hunk_removed_file_suppress {
+            for (f, ln, text) in hunk_added_file_suppress
+                .iter()
+                .skip(*hunk_removed_file_suppress)
+            {
+                tampering.push(HollowFinding {
+                    file: f.clone(),
+                    line: *ln,
+                    test_name: text.chars().take(60).collect(),
+                    severity: FindingSeverity::High,
+                    kind: FindingKind::SuppressionAdded,
+                    detail: "Added file-wide brakecheck:ignore-file suppression in this diff."
+                        .to_string(),
+                    hint: "Verify this file should really bypass mutation testing and hollow-test auditing."
+                        .to_string(),
+                });
+            }
+        }
+        if hunk_added_inline_suppress.len() > *hunk_removed_inline_suppress {
+            for (f, ln, text) in hunk_added_inline_suppress
+                .iter()
+                .skip(*hunk_removed_inline_suppress)
+            {
+                tampering.push(HollowFinding {
+                    file: f.clone(),
+                    line: *ln,
+                    test_name: text.chars().take(60).collect(),
+                    severity: FindingSeverity::Medium,
+                    kind: FindingKind::SuppressionAdded,
+                    detail: "Added inline mutation suppression directive in this diff."
+                        .to_string(),
+                    hint: "Confirm this line is genuinely equivalent/untestable rather than bypassing a missing test."
+                        .to_string(),
+                });
+            }
+        }
         *hunk_removed_skips = 0;
         hunk_added_skips.clear();
+        *hunk_removed_file_suppress = 0;
+        hunk_added_file_suppress.clear();
+        *hunk_removed_inline_suppress = 0;
+        hunk_added_inline_suppress.clear();
     };
 
     for line in raw.lines() {
         if let Some(old_path) = line.strip_prefix("--- a/") {
-            flush_hunk_skips(
+            flush_hunk(
                 &mut hunk_removed_skips,
                 &mut hunk_added_skips,
+                &mut hunk_removed_file_suppress,
+                &mut hunk_added_file_suppress,
+                &mut hunk_removed_inline_suppress,
+                &mut hunk_added_inline_suppress,
                 &mut tampering,
             );
             cur_old_file = Some(old_path.trim().to_string());
         } else if line.starts_with("--- /dev/null") {
-            flush_hunk_skips(
+            flush_hunk(
                 &mut hunk_removed_skips,
                 &mut hunk_added_skips,
+                &mut hunk_removed_file_suppress,
+                &mut hunk_added_file_suppress,
+                &mut hunk_removed_inline_suppress,
+                &mut hunk_added_inline_suppress,
                 &mut tampering,
             );
             cur_old_file = None;
@@ -373,9 +474,13 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
                 });
             }
         } else if line.starts_with("@@ ") {
-            flush_hunk_skips(
+            flush_hunk(
                 &mut hunk_removed_skips,
                 &mut hunk_added_skips,
+                &mut hunk_removed_file_suppress,
+                &mut hunk_added_file_suppress,
+                &mut hunk_removed_inline_suppress,
+                &mut hunk_added_inline_suppress,
                 &mut tampering,
             );
             if let (Some(f), Some((start, count))) = (&cur_file, parse_hunk_new_range(line)) {
@@ -390,6 +495,8 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
         } else if let Some(f) = &cur_file {
             // Check test tampering in test files AND inline Rust tests (`#[ignore]` in `.rs` files)
             let check_skip = is_test_file(f) || f.ends_with(".rs");
+            let is_code_file = crate::mutant::LanguageId::from_path(f).is_some();
+            let is_bc_config = f == ".brakecheck.toml" || f.ends_with("/.brakecheck.toml");
             if let Some(added) = line.strip_prefix('+')
                 && !line.starts_with("+++")
             {
@@ -399,6 +506,27 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
                         cur_new_line.max(1),
                         added.trim().to_string(),
                     ));
+                }
+                if is_code_file {
+                    if looks_like_file_suppression(added) {
+                        hunk_added_file_suppress.push((
+                            f.clone(),
+                            cur_new_line.max(1),
+                            added.trim().to_string(),
+                        ));
+                    } else if looks_like_inline_suppression(added) {
+                        hunk_added_inline_suppress.push((
+                            f.clone(),
+                            cur_new_line.max(1),
+                            added.trim().to_string(),
+                        ));
+                    }
+                }
+                if is_bc_config && looks_like_config_gate_line(added) {
+                    config_modified_lines
+                        .entry(f.clone())
+                        .or_default()
+                        .push((cur_new_line.max(1), added.trim().to_string()));
                 }
                 if is_test_file(f) {
                     if looks_like_test_decl(added) {
@@ -415,6 +543,13 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
                 if check_skip && looks_like_skip_or_focus(removed) {
                     hunk_removed_skips += 1;
                 }
+                if is_code_file {
+                    if looks_like_file_suppression(removed) {
+                        hunk_removed_file_suppress += 1;
+                    } else if looks_like_inline_suppression(removed) {
+                        hunk_removed_inline_suppress += 1;
+                    }
+                }
                 if is_test_file(f) {
                     if looks_like_test_decl(removed) {
                         removed_tests
@@ -429,11 +564,33 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
             }
         }
     }
-    flush_hunk_skips(
+    flush_hunk(
         &mut hunk_removed_skips,
         &mut hunk_added_skips,
+        &mut hunk_removed_file_suppress,
+        &mut hunk_added_file_suppress,
+        &mut hunk_removed_inline_suppress,
+        &mut hunk_added_inline_suppress,
         &mut tampering,
     );
+
+    for (file, lines) in config_modified_lines {
+        if let Some((ln, sample)) = lines.first() {
+            tampering.push(HollowFinding {
+                file,
+                line: *ln,
+                test_name: sample.chars().take(60).collect(),
+                severity: FindingSeverity::High,
+                kind: FindingKind::ConfigWeakened,
+                detail: format!(
+                    "Modified {} brakecheck gate setting(s) in .brakecheck.toml (ignore/fail_under/fail_on_hollow/cmd/max_mutants).",
+                    lines.len()
+                ),
+                hint: "Review .brakecheck.toml changes carefully to confirm mutation gates were not weakened."
+                    .to_string(),
+            });
+        }
+    }
 
     for (file, dels) in removed_tests {
         let added = added_tests_count.get(&file).copied().unwrap_or(0);
