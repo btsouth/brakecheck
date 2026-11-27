@@ -326,43 +326,6 @@ fn rel_to_project(work_dir: &Path, project_root: &Path, changed_files: &[String]
         .collect()
 }
 
-/// Probe `vitest list --related <files>` to check if Vitest finds specific related test files.
-/// Returns `Some(count)` when >= 1 related test is found so big suites (like merge-cafe) run 10x faster!
-fn probe_vitest_related(
-    prog: &str,
-    use_npx: bool,
-    project_root: &Path,
-    rel_files: &[String],
-) -> Option<usize> {
-    if rel_files.is_empty() || rel_files.len() > 25 {
-        return None;
-    }
-    let mut cmd = Command::new(prog);
-    if use_npx {
-        cmd.arg("vitest");
-    }
-    cmd.args(["list", "--filesOnly", "--related"]);
-    for f in rel_files {
-        cmd.arg(f);
-    }
-    let out = cmd
-        .current_dir(project_root)
-        .env("CI", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let count = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .count();
-    if count > 0 { Some(count) } else { None }
-}
-
 fn detect_js_plan(
     work_dir: &Path,
     project_root: &Path,
@@ -386,24 +349,32 @@ fn detect_js_plan(
             bin_name("npx")
         };
 
-        let mut args = vec![
-            "run".into(),
-            "--reporter=dot".into(),
-            "--bail=1".into(),
-            "--maxWorkers=2".into(),
-        ];
-
-        let mut label = "vitest".to_string();
-        if !all_tests
-            && let Some(related_cnt) =
-                probe_vitest_related(&prog, use_npx, project_root, &rel_files)
-        {
-            args.push("--related".into());
+        // `vitest related <files> --run --passWithNoTests` works across Vitest v1-v5 and traces the
+        // full ESM/CJS import graph, keeping huge repos fast!
+        let (mut args, label) = if !all_tests && !rel_files.is_empty() && rel_files.len() <= 25 {
+            let mut a = vec!["related".to_string()];
             for f in &rel_files {
-                args.push(f.clone());
+                a.push(f.clone());
             }
-            label = format!("vitest --related ({related_cnt} file(s))");
-        }
+            a.extend([
+                "--run".into(),
+                "--reporter=dot".into(),
+                "--bail=1".into(),
+                "--maxWorkers=2".into(),
+                "--passWithNoTests".into(),
+            ]);
+            (a, format!("vitest related ({} file(s))", rel_files.len()))
+        } else {
+            (
+                vec![
+                    "run".into(),
+                    "--reporter=dot".into(),
+                    "--bail=1".into(),
+                    "--maxWorkers=2".into(),
+                ],
+                "vitest".to_string(),
+            )
+        };
 
         if use_npx {
             args.insert(0, "vitest".into());
