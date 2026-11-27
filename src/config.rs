@@ -245,7 +245,8 @@ fn resolve_explicit_files(
 impl RunOptions {
     pub fn from_cli(cli: &Cli) -> Result<Self> {
         let start_dir = std::fs::canonicalize(&cli.dir).unwrap_or_else(|_| cli.dir.clone());
-        let repo_root = crate::git::find_repo_root(&start_dir).unwrap_or_else(|_| start_dir.clone());
+        let repo_root =
+            crate::git::find_repo_root(&start_dir).unwrap_or_else(|_| start_dir.clone());
         let fc = FileConfig::load(&repo_root)?;
         let files = resolve_explicit_files(&start_dir, &repo_root, &cli.files)?;
 

@@ -800,11 +800,7 @@ fn stale_modified_backup_is_preserved_and_blocks_next_run_h1() {
     )
     .unwrap();
     std::fs::create_dir_all(root.join(".brakecheck/backups")).unwrap();
-    std::fs::write(
-        root.join(".brakecheck/backups/other.bak"),
-        "ORIGINAL = 1\n",
-    )
-    .unwrap();
+    std::fs::write(root.join(".brakecheck/backups/other.bak"), "ORIGINAL = 1\n").unwrap();
     std::fs::write(
         root.join(".brakecheck/journal.json"),
         r#"{"entries":[{"rel_path":"other.py","backup_file":"other.bak","instrumented_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}]}"#,
@@ -823,7 +819,10 @@ fn stale_modified_backup_is_preserved_and_blocks_next_run_h1() {
         ])
         .output()
         .unwrap();
-    assert!(!out.status.success(), "must refuse to overwrite preserved backups");
+    assert!(
+        !out.status.success(),
+        "must refuse to overwrite preserved backups"
+    );
     assert!(
         root.join(".brakecheck/backups/other.bak").exists(),
         "preserved backup was deleted!"
@@ -897,7 +896,8 @@ fn concurrency_lock_persists_after_recovering_stale_journal_m1() {
     .unwrap();
 
     // Command verifies `.brakecheck/lock` STILL exists during baseline & mutant execution!
-    let cmd = "python3 -c \"import os, sys; sys.exit(0 if os.path.exists('.brakecheck/lock') else 1)\"";
+    let cmd =
+        "python3 -c \"import os, sys; sys.exit(0 if os.path.exists('.brakecheck/lock') else 1)\"";
     let out = Command::cargo_bin("brakecheck")
         .unwrap()
         .args([

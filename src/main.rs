@@ -39,7 +39,14 @@ fn run() -> Result<ExitCode> {
                 skill,
                 force,
             } => {
-                brakecheck::init::run_init(&cli.dir, *github_action, *mcp, *config, *skill, *force)?;
+                brakecheck::init::run_init(
+                    &cli.dir,
+                    *github_action,
+                    *mcp,
+                    *config,
+                    *skill,
+                    *force,
+                )?;
                 return Ok(ExitCode::SUCCESS);
             }
             Commands::Recover { dir, force } => {

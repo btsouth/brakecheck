@@ -151,7 +151,12 @@ fn copy_dir_safe(src_dir: &Path, dst_dir: &Path, is_root: bool) -> Result<()> {
         let name_str = name.to_string_lossy();
         let skip_anywhere = matches!(
             name_str.as_ref(),
-            ".git" | ".brakecheck" | "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache"
+            ".git"
+                | ".brakecheck"
+                | "__pycache__"
+                | ".pytest_cache"
+                | ".mypy_cache"
+                | ".ruff_cache"
         );
         let skip_top_level_build = is_root
             && matches!(
@@ -582,7 +587,10 @@ mod tests {
     #[test]
     fn glob_matches_root_level_double_star_and_exact_dir_prefix() {
         assert!(glob_matches("**/*.stories.tsx", "Button.stories.tsx"));
-        assert!(glob_matches("**/*.stories.tsx", "src/ui/Button.stories.tsx"));
+        assert!(glob_matches(
+            "**/*.stories.tsx",
+            "src/ui/Button.stories.tsx"
+        ));
         assert!(!glob_matches("**/*.stories.tsx", "src/ui/Button.tsx"));
 
         assert!(glob_matches("src/a", "src/a"));

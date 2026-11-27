@@ -275,7 +275,10 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
                 "  {}  {}\n",
                 c_dim("score", color),
                 c_red_bold(
-                    &format!("0.0% (0 tested, {} unviable - all mutants quarantined)", report.unviable),
+                    &format!(
+                        "0.0% (0 tested, {} unviable - all mutants quarantined)",
+                        report.unviable
+                    ),
                     color
                 )
             ));

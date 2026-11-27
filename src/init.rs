@@ -78,8 +78,7 @@ fn write_init_file(path: &Path, content: &str, force: bool) -> Result<()> {
         );
     }
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create {}", parent.display()))?;
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     std::fs::write(path, content).with_context(|| format!("write {}", path.display()))?;
     println!("Wrote {}", path.display());
