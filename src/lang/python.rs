@@ -3,7 +3,7 @@ use crate::lang::{
     has_ancestor_kind, node_col, node_line, node_text, starts_on_changed_line,
     touches_changed_lines,
 };
-use crate::mutant::{Impact, LanguageId, Mutant, MutantKind, WrapMode, clean_snippet};
+use crate::mutant::{clean_snippet, Impact, LanguageId, Mutant, MutantKind, WrapMode};
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
 use tree_sitter::{Node, Parser};
@@ -28,6 +28,32 @@ fn is_log_call(node: Node<'_>, source: &str) -> bool {
         return LOG_CALLS.contains(&root);
     }
     false
+}
+
+/// Only wrap a Python statement with `if _bc_os...:\n    stmt` when:
+/// 1. It starts on its own line (only whitespace precedes `node.start_byte()` on that line —
+///    NEVER inline after `:` or `;` like `if x: do()` or `a = 1; f()`!), AND
+/// 2. Its span contains no triple-quoted strings (re-indenting would mutate string contents!).
+fn is_safe_python_stmt_skip(node: Node<'_>, source: &str) -> bool {
+    let start = node.start_byte();
+    let line_start = source[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    if !source[line_start..start]
+        .chars()
+        .all(|c| c == ' ' || c == '\t')
+    {
+        return false;
+    }
+    // Also reject if another statement follows on the same line via `;`
+    let text = node_text(node, source);
+    if text.contains("\"\"\"") || text.contains("'''") {
+        return false;
+    }
+    let after = &source[node.end_byte()..];
+    let rest_of_line = after.split('\n').next().unwrap_or("").trim();
+    if rest_of_line.starts_with(';') {
+        return false;
+    }
+    true
 }
 
 fn is_early_exit_block(block: Node<'_>) -> bool {
@@ -87,17 +113,22 @@ pub fn collect_mutants(
         }
 
         if starts_on_changed_line(node, changed_lines)
-            && !has_ancestor_kind(node, &["type", "decorator", "default_parameter"])
+            && !has_ancestor_kind(
+                node,
+                &["type", "decorator", "default_parameter", "interpolation"],
+            )
         {
             let line = node_line(node);
             let col = node_col(node);
             match node.kind() {
                 "if_statement" => {
                     let has_alt = node.child_by_field_name("alternative").is_some();
-                    if !has_alt
-                        && let Some(cons) = node.child_by_field_name("consequence")
-                        && is_early_exit_block(cons)
-                    {
+                    let is_guard = !has_alt
+                        && node
+                            .child_by_field_name("consequence")
+                            .map(is_early_exit_block)
+                            .unwrap_or(false);
+                    if is_guard && is_safe_python_stmt_skip(node, source) {
                         let orig = node_text(node, source);
                         out.push(Mutant {
                             id: 0,
@@ -122,25 +153,27 @@ pub fn collect_mutants(
                     if let Some(cond) = node.child_by_field_name("condition") {
                         let cond_txt = node_text(cond, source).trim();
                         if !cond_txt.is_empty() && cond_txt != "True" && cond_txt != "False" {
-                            out.push(Mutant {
-                                id: 0,
-                                file: rel_path.to_string(),
-                                language: LanguageId::Python,
-                                line: node_line(cond),
-                                column: node_col(cond),
-                                start_byte: cond.start_byte(),
-                                end_byte: cond.end_byte(),
-                                kind: MutantKind::BranchForceFalse,
-                                impact: Impact::High,
-                                wrap_mode: WrapMode::Expr,
-                                original: clean_snippet(cond_txt, 100),
-                                replacement: "False".to_string(),
-                                display_replacement: "False".to_string(),
-                                hint: format!(
-                                    "Add a test where `{}` is True so forcing it False breaks a test.",
-                                    clean_snippet(cond_txt, 60)
-                                ),
-                            });
+                            if !is_guard {
+                                out.push(Mutant {
+                                    id: 0,
+                                    file: rel_path.to_string(),
+                                    language: LanguageId::Python,
+                                    line: node_line(cond),
+                                    column: node_col(cond),
+                                    start_byte: cond.start_byte(),
+                                    end_byte: cond.end_byte(),
+                                    kind: MutantKind::BranchForceFalse,
+                                    impact: Impact::High,
+                                    wrap_mode: WrapMode::Expr,
+                                    original: clean_snippet(cond_txt, 100),
+                                    replacement: "False".to_string(),
+                                    display_replacement: "False".to_string(),
+                                    hint: format!(
+                                        "Add a test where `{}` is True so forcing it False breaks a test.",
+                                        clean_snippet(cond_txt, 60)
+                                    ),
+                                });
+                            }
                             if has_alt {
                                 out.push(Mutant {
                                     id: 0,
@@ -212,6 +245,7 @@ pub fn collect_mutants(
                     if let Some(expr) = node.named_child(0)
                         && expr.kind() == "call"
                         && !is_log_call(expr, source)
+                        && is_safe_python_stmt_skip(node, source)
                     {
                         let orig = node_text(node, source);
                         out.push(Mutant {
@@ -238,7 +272,6 @@ pub fn collect_mutants(
                     }
                 }
                 "comparison_operator" => {
-                    // Only simple 2-operand comparisons: `a op b` (3 children)
                     if node.child_count() == 3
                         && let (Some(left), Some(op_node), Some(right)) =
                             (node.child(0), node.child(1), node.child(2))
@@ -258,24 +291,24 @@ pub fn collect_mutants(
                             let r = node_text(right, source);
                             let repl = format!("({l} {new_op} {r})");
                             out.push(Mutant {
-                                    id: 0,
-                                    file: rel_path.to_string(),
-                                    language: LanguageId::Python,
-                                    line,
-                                    column: col,
-                                    start_byte: node.start_byte(),
-                                    end_byte: node.end_byte(),
-                                    kind,
-                                    impact,
-                                    wrap_mode: WrapMode::Expr,
-                                    original: clean_snippet(node_text(node, source), 100),
-                                    replacement: repl.clone(),
-                                    display_replacement: clean_snippet(&repl, 100),
-                                    hint: format!(
-                                        "Add a boundary test at {}:{} so changing `{op}` to `{new_op}` fails.",
-                                        rel_path, line
-                                    ),
-                                });
+                                id: 0,
+                                file: rel_path.to_string(),
+                                language: LanguageId::Python,
+                                line,
+                                column: col,
+                                start_byte: node.start_byte(),
+                                end_byte: node.end_byte(),
+                                kind,
+                                impact,
+                                wrap_mode: WrapMode::Expr,
+                                original: clean_snippet(node_text(node, source), 100),
+                                replacement: repl.clone(),
+                                display_replacement: clean_snippet(&repl, 100),
+                                hint: format!(
+                                    "Add a boundary test at {}:{} so changing `{op}` to `{new_op}` fails.",
+                                    rel_path, line
+                                ),
+                            });
                         }
                     }
                 }
@@ -360,14 +393,18 @@ pub fn audit_hollow_tests(
             "call" => {
                 if let Some(f) = node.child_by_field_name("function") {
                     let ft = node_text(f, source);
-                    if ft.starts_with("self.assert")
+                    let method = ft.rsplit('.').next().unwrap_or(ft);
+                    let is_assert_call = ft.starts_with("self.assert")
                         || ft.contains("pytest.raises")
-                        || ft.ends_with(".assert_called")
-                        || ft.ends_with(".assert_called_with")
-                        || ft.ends_with(".assert_called_once_with")
-                    {
+                        || ft.contains("pytest.warns")
+                        || ft.contains("testing.assert_")
+                        || method.starts_with("assert_called")
+                        || method.starts_with("assert_awaited")
+                        || method == "assert_has_calls"
+                        || method == "assert_not_called";
+                    if is_assert_call {
                         *asserts += 1;
-                        if !ft.ends_with(".assert_called") {
+                        if method != "assert_called" {
                             *strong += 1;
                         }
                     }

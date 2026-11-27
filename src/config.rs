@@ -1,3 +1,4 @@
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -17,7 +18,7 @@ pub struct Cli {
     #[arg(value_name = "RANGE")]
     pub range: Option<String>,
 
-    /// Repository root directory
+    /// Repository root (or subdirectory inside a git repo)
     #[arg(short = 'C', long, default_value = ".")]
     pub dir: PathBuf,
 
@@ -29,13 +30,13 @@ pub struct Cli {
     #[arg(long)]
     pub uncommitted: bool,
 
-    /// Maximum number of mutants to execute (0 = unlimited)
-    #[arg(long, default_value_t = 40)]
-    pub max_mutants: usize,
+    /// Maximum number of mutants to execute (0 = unlimited, default: 40)
+    #[arg(long)]
+    pub max_mutants: Option<usize>,
 
     /// Number of parallel test workers (0 = auto)
-    #[arg(short = 'j', long, default_value_t = 0)]
-    pub workers: usize,
+    #[arg(short = 'j', long)]
+    pub workers: Option<usize>,
 
     /// Minimum mutation score percentage required to pass (exit 1 if below)
     #[arg(long)]
@@ -49,13 +50,17 @@ pub struct Cli {
     #[arg(long)]
     pub cmd: Option<String>,
 
-    /// Timeout multiplier relative to baseline test duration
-    #[arg(long, default_value_t = 5.0)]
-    pub timeout_factor: f64,
+    /// Timeout multiplier relative to baseline test duration (default: 5.0)
+    #[arg(long)]
+    pub timeout_factor: Option<f64>,
 
-    /// Minimum per-mutant timeout in milliseconds
-    #[arg(long, default_value_t = 4000)]
-    pub min_timeout_ms: u64,
+    /// Minimum per-mutant timeout in milliseconds (default: 4000)
+    #[arg(long)]
+    pub min_timeout_ms: Option<u64>,
+
+    /// Baseline test timeout in seconds (default: 120)
+    #[arg(long)]
+    pub baseline_timeout_secs: Option<u64>,
 
     /// Output format
     #[arg(short = 'f', long, value_enum, default_value_t = OutputFormat::Terminal)]
@@ -113,6 +118,7 @@ pub enum OutputFormat {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FileConfig {
     pub base: Option<String>,
     pub max_mutants: Option<usize>,
@@ -122,19 +128,21 @@ pub struct FileConfig {
     pub cmd: Option<String>,
     pub timeout_factor: Option<f64>,
     pub min_timeout_ms: Option<u64>,
+    pub baseline_timeout_secs: Option<u64>,
     pub isolated: Option<bool>,
     #[serde(default)]
     pub ignore: Vec<String>,
 }
 
 impl FileConfig {
-    pub fn load(repo_dir: &Path) -> Self {
+    pub fn load(repo_dir: &Path) -> Result<Self> {
         let path = repo_dir.join(".brakecheck.toml");
-        if let Ok(raw) = std::fs::read_to_string(path) {
-            toml::from_str(&raw).unwrap_or_default()
-        } else {
-            Self::default()
+        if !path.exists() {
+            return Ok(Self::default());
         }
+        let raw = std::fs::read_to_string(&path)
+            .with_context(|| format!("read {}", path.display()))?;
+        toml::from_str(&raw).with_context(|| format!("parse {}", path.display()))
     }
 }
 
@@ -151,6 +159,7 @@ pub struct RunOptions {
     pub cmd: Option<String>,
     pub timeout_factor: f64,
     pub min_timeout_ms: u64,
+    pub baseline_timeout_secs: u64,
     pub format: OutputFormat,
     pub show_all: bool,
     pub isolated: bool,
@@ -159,39 +168,94 @@ pub struct RunOptions {
 }
 
 impl RunOptions {
-    pub fn from_cli(cli: &Cli) -> Self {
-        let repo_dir = std::fs::canonicalize(&cli.dir).unwrap_or_else(|_| cli.dir.clone());
-        let fc = FileConfig::load(&repo_dir);
+    pub fn from_cli(cli: &Cli) -> Result<Self> {
+        let start_dir = std::fs::canonicalize(&cli.dir).unwrap_or_else(|_| cli.dir.clone());
+        let repo_root = crate::git::find_repo_root(&start_dir).unwrap_or(start_dir);
+        let fc = FileConfig::load(&repo_root)?;
 
         let default_workers = std::thread::available_parallelism()
-            .map(|n| n.get().saturating_sub(1).clamp(1, 8))
+            .map(|n| n.get().saturating_sub(1).clamp(1, 6))
             .unwrap_or(4);
 
-        let workers = if cli.workers > 0 {
-            cli.workers
-        } else if let Some(w) = fc.workers {
-            w.max(1)
-        } else {
-            default_workers
+        // Explicit CLI flags ALWAYS take precedence over .brakecheck.toml!
+        let workers = match cli.workers {
+            Some(0) | None => fc.workers.unwrap_or(default_workers).max(1),
+            Some(w) => w,
         };
 
-        Self {
-            repo_dir,
-            range: cli.range.clone().or(fc.base),
+        // Normalize `base = "main"` in config to `main...HEAD` when it's a bare branch name
+        let config_range = fc.base.map(|b| {
+            if b.contains("..") {
+                b
+            } else {
+                format!("{b}...HEAD")
+            }
+        });
+
+        Ok(Self {
+            repo_dir: repo_root,
+            range: cli.range.clone().or(config_range),
             staged: cli.staged,
             uncommitted: cli.uncommitted,
-            max_mutants: fc.max_mutants.unwrap_or(cli.max_mutants),
+            max_mutants: cli.max_mutants.or(fc.max_mutants).unwrap_or(40),
             workers,
             fail_under: cli.fail_under.or(fc.fail_under),
             fail_on_hollow: cli.fail_on_hollow || fc.fail_on_hollow.unwrap_or(false),
             cmd: cli.cmd.clone().or(fc.cmd),
-            timeout_factor: fc.timeout_factor.unwrap_or(cli.timeout_factor),
-            min_timeout_ms: fc.min_timeout_ms.unwrap_or(cli.min_timeout_ms),
+            timeout_factor: cli.timeout_factor.or(fc.timeout_factor).unwrap_or(5.0),
+            min_timeout_ms: cli.min_timeout_ms.or(fc.min_timeout_ms).unwrap_or(4000),
+            baseline_timeout_secs: cli
+                .baseline_timeout_secs
+                .or(fc.baseline_timeout_secs)
+                .unwrap_or(120),
             format: cli.format,
             show_all: cli.all,
             isolated: cli.isolated || fc.isolated.unwrap_or(false),
             no_hollow: cli.no_hollow,
             ignore_globs: fc.ignore,
-        }
+        })
+    }
+
+    pub fn for_mcp(
+        dir: PathBuf,
+        range: Option<String>,
+        max_mutants: Option<usize>,
+        cmd: Option<String>,
+        fail_under: Option<f64>,
+    ) -> Result<Self> {
+        let start_dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+        let repo_root = crate::git::find_repo_root(&start_dir).unwrap_or(start_dir);
+        let fc = FileConfig::load(&repo_root)?;
+
+        let default_workers = std::thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(1).clamp(1, 6))
+            .unwrap_or(4);
+        let config_range = fc.base.map(|b| {
+            if b.contains("..") {
+                b
+            } else {
+                format!("{b}...HEAD")
+            }
+        });
+
+        Ok(Self {
+            repo_dir: repo_root,
+            range: range.or(config_range),
+            staged: false,
+            uncommitted: false,
+            max_mutants: max_mutants.or(fc.max_mutants).unwrap_or(30),
+            workers: fc.workers.unwrap_or(default_workers).max(1),
+            fail_under: fail_under.or(fc.fail_under),
+            fail_on_hollow: fc.fail_on_hollow.unwrap_or(false),
+            cmd: cmd.or(fc.cmd),
+            timeout_factor: fc.timeout_factor.unwrap_or(5.0),
+            min_timeout_ms: fc.min_timeout_ms.unwrap_or(4000),
+            baseline_timeout_secs: fc.baseline_timeout_secs.unwrap_or(120),
+            format: OutputFormat::Json,
+            show_all: true,
+            isolated: fc.isolated.unwrap_or(false),
+            no_hollow: false,
+            ignore_globs: fc.ignore,
+        })
     }
 }

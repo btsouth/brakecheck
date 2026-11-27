@@ -1,10 +1,10 @@
-use crate::config::{OutputFormat, RunOptions};
+use crate::config::RunOptions;
 use anyhow::Result;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
-/// Minimal, spec-compliant stdio JSON-RPC 2.0 MCP server exposing:
+/// Spec-compliant stdio JSON-RPC 2.0 MCP server exposing:
 /// - `verify_diff_tests`: run diff-only AST mutation testing + hollow-test audit
 /// - `audit_tests`: instant static hollow-test & test-tampering check (no test execution)
 pub fn serve_stdio() -> Result<()> {
@@ -23,16 +23,28 @@ pub fn serve_stdio() -> Result<()> {
         }
         let req: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(e) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                });
+                writeln!(out, "{}", serde_json::to_string(&err_resp)?)?;
+                out.flush()?;
+                continue;
+            }
         };
 
         let id = req.get("id").cloned();
-        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        let method = req.get("method").and_then(|m| m.as_str());
 
-        // Notifications have no id and expect no response
-        if id.is_none() {
+        // Notifications (no id) and client responses (id with no method) expect no reply
+        let Some(method) = method else {
             continue;
-        }
+        };
+        let Some(id) = id else {
+            continue;
+        };
 
         let resp = match method {
             "initialize" => json!({
@@ -63,7 +75,7 @@ pub fn serve_stdio() -> Result<()> {
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
-                                    "dir": { "type": "string", "description": "Path to repository root (default: current directory)" },
+                                    "dir": { "type": "string", "description": "Path to repository root or subdirectory (default: current directory)" },
                                     "range": { "type": "string", "description": "Optional git diff range (e.g. main...HEAD, HEAD~1..HEAD). Auto-detected if omitted." },
                                     "max_mutants": { "type": "integer", "description": "Max mutants to test (default: 30)" },
                                     "cmd": { "type": "string", "description": "Optional test command override" },
@@ -77,7 +89,7 @@ pub fn serve_stdio() -> Result<()> {
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
-                                    "dir": { "type": "string", "description": "Path to repository root" },
+                                    "dir": { "type": "string", "description": "Path to repository root or subdirectory" },
                                     "range": { "type": "string", "description": "Optional git diff range" }
                                 }
                             }
@@ -95,23 +107,30 @@ pub fn serve_stdio() -> Result<()> {
                     .cloned()
                     .unwrap_or_else(|| json!({}));
 
-                let result = handle_tool_call(name, &args);
-                match result {
-                    Ok(payload) => json!({
+                if name != "verify_diff_tests" && name != "audit_tests" {
+                    json!({
                         "jsonrpc": "2.0",
                         "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": payload }]
-                        }
-                    }),
-                    Err(e) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "isError": true,
-                            "content": [{ "type": "text", "text": format!("brakecheck error: {e:#}") }]
-                        }
-                    }),
+                        "error": { "code": -32602, "message": format!("Unknown tool: {name}") }
+                    })
+                } else {
+                    match handle_tool_call(name, &args) {
+                        Ok(payload) => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": payload }]
+                            }
+                        }),
+                        Err(e) => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "isError": true,
+                                "content": [{ "type": "text", "text": format!("brakecheck error: {e:#}") }]
+                            }
+                        }),
+                    }
                 }
             }
             _ => json!({
@@ -140,31 +159,11 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String> {
             let max_mutants = args
                 .get("max_mutants")
                 .and_then(|v| v.as_u64())
-                .map(|n| n as usize)
-                .unwrap_or(30);
+                .map(|n| n as usize);
             let cmd = args.get("cmd").and_then(|v| v.as_str()).map(String::from);
             let fail_under = args.get("fail_under").and_then(|v| v.as_f64());
 
-            let opts = RunOptions {
-                repo_dir: std::fs::canonicalize(&dir).unwrap_or(dir),
-                range,
-                staged: false,
-                uncommitted: false,
-                max_mutants,
-                workers: std::thread::available_parallelism()
-                    .map(|n| n.get().saturating_sub(1).clamp(1, 6))
-                    .unwrap_or(4),
-                fail_under,
-                fail_on_hollow: false,
-                cmd,
-                timeout_factor: 5.0,
-                min_timeout_ms: 4000,
-                format: OutputFormat::Json,
-                show_all: true,
-                isolated: false,
-                no_hollow: false,
-                ignore_globs: Vec::new(),
-            };
+            let opts = RunOptions::for_mcp(dir, range, max_mutants, cmd, fail_under)?;
             let report = crate::run_pipeline(&opts)?;
             Ok(crate::report::render_json(&report))
         }

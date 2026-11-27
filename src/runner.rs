@@ -2,14 +2,38 @@ use crate::mutant::{LanguageId, Mutant, MutantOutcome, MutantStatus};
 use crate::schemata::ENV_VAR;
 use anyhow::{Context, Result};
 use rayon::prelude::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+const MAX_CAPTURE_BYTES: usize = 256 * 1024;
+
+/// Track active child process groups so SIGINT/SIGTERM/SIGHUP kills the entire subtree!
+static ACTIVE_PGIDS: OnceLock<Mutex<BTreeSet<i32>>> = OnceLock::new();
+
+fn active_pgids() -> &'static Mutex<BTreeSet<i32>> {
+    ACTIVE_PGIDS.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+pub fn kill_active_children() {
+    #[cfg(unix)]
+    {
+        if let Ok(set) = active_pgids().lock() {
+            for &pgid in set.iter() {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(-pgid),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum ExecPlan {
-    /// Run a shell/command directly for every mutant.
     Shell {
         label: String,
         program: String,
@@ -43,6 +67,38 @@ fn which_exists(bin: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn drain_bounded<R: Read + Send + 'static>(mut reader: R) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut collected = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if collected.len() < MAX_CAPTURE_BYTES {
+                        let take = n.min(MAX_CAPTURE_BYTES - collected.len());
+                        collected.extend_from_slice(&buf[..take]);
+                    }
+                    // Keep draining even after cap so the child process NEVER blocks on a full 64KB pipe!
+                }
+            }
+        }
+        String::from_utf8_lossy(&collected).to_string()
+    })
+}
+
+fn kill_process_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pgid = child.id() as i32;
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(-pgid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    let _ = child.kill();
+}
+
 fn run_with_timeout(
     program: &Path,
     args: &[String],
@@ -55,9 +111,19 @@ fn run_with_timeout(
     cmd.args(args)
         .current_dir(cwd)
         .env("CI", "1")
+        // Cap inner runner parallelism so N parallel brakecheck workers don't oversubscribe the host
+        .env("RUST_TEST_THREADS", "2")
+        .env("GOMAXPROCS", "2")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
     if let Some(id) = mutant_id {
         cmd.env(ENV_VAR, id.to_string());
     } else {
@@ -71,52 +137,62 @@ fn run_with_timeout(
                 MutantStatus::CompileError,
                 start.elapsed().as_millis() as u64,
                 format!("spawn error: {e}"),
-            );
+            )
         }
     };
 
-    loop {
+    let pid = child.id() as i32;
+    if let Ok(mut set) = active_pgids().lock() {
+        set.insert(pid);
+    }
+
+    // Drain stdout & stderr concurrently so noisy test runs (>64KB) never deadlock!
+    let out_handle = child.stdout.take().map(drain_bounded);
+    let err_handle = child.stderr.take().map(drain_bounded);
+
+    let status_res = loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                let out = child
-                    .wait_with_output()
-                    .map(|o| {
-                        format!(
-                            "{}{}",
-                            String::from_utf8_lossy(&o.stdout),
-                            String::from_utf8_lossy(&o.stderr)
-                        )
-                    })
-                    .unwrap_or_default();
-                let ms = start.elapsed().as_millis() as u64;
-                let st = if status.success() {
-                    MutantStatus::Survived
-                } else {
-                    MutantStatus::Killed
-                };
-                return (st, ms, out);
-            }
+            Ok(Some(status)) => break Ok(Some(status)),
             Ok(None) => {
                 if start.elapsed() >= timeout {
-                    let _ = child.kill();
+                    kill_process_tree(&mut child);
                     let _ = child.wait();
-                    return (
-                        MutantStatus::Timeout,
-                        start.elapsed().as_millis() as u64,
-                        "timed out".to_string(),
-                    );
+                    break Ok(None);
                 }
                 std::thread::sleep(Duration::from_millis(12));
             }
             Err(e) => {
-                let _ = child.kill();
-                return (
-                    MutantStatus::CompileError,
-                    start.elapsed().as_millis() as u64,
-                    format!("wait error: {e}"),
-                );
+                kill_process_tree(&mut child);
+                let _ = child.wait();
+                break Err(e);
             }
         }
+    };
+
+    if let Ok(mut set) = active_pgids().lock() {
+        set.remove(&pid);
+    }
+
+    let stdout_s = out_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_s = err_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let combined = format!("{stdout_s}{stderr_s}");
+    let ms = start.elapsed().as_millis() as u64;
+
+    match status_res {
+        Ok(Some(status)) => {
+            let st = if status.success() {
+                MutantStatus::Survived
+            } else {
+                MutantStatus::Killed
+            };
+            (st, ms, combined)
+        }
+        Ok(None) => (MutantStatus::Timeout, ms, "timed out".to_string()),
+        Err(e) => (MutantStatus::CompileError, ms, format!("wait error: {e}")),
     }
 }
 
@@ -127,7 +203,10 @@ pub fn execute_plan(
 ) -> (MutantStatus, u64, String) {
     match plan {
         ExecPlan::Shell {
-            program, args, cwd, ..
+            program,
+            args,
+            cwd,
+            ..
         } => run_with_timeout(Path::new(program), args, cwd, mutant_id, timeout),
         ExecPlan::PrebuiltBinaries { binaries, .. } => {
             let start = Instant::now();
@@ -154,10 +233,59 @@ pub fn execute_plan(
     }
 }
 
-/// Detect or prepare the fastest execution plan for the mutated files.
-/// Must be called AFTER schemata instrumentation so compile-once binaries include the schemata!
-pub fn prepare_plan(
-    repo_dir: &Path,
+/// Walk up from a changed file to find its nearest sub-project root (e.g. `packages/api/package.json`,
+/// `services/auth/go.mod`, `src-tauri/Cargo.toml`), stopping at `repo_dir`.
+fn find_project_root(repo_dir: &Path, rel_file: &str, family: &str) -> PathBuf {
+    let marker = match family {
+        "js" => Some("package.json"),
+        "rust" => Some("Cargo.toml"),
+        "go" => Some("go.mod"),
+        _ => None,
+    };
+    let Some(marker_file) = marker else {
+        return repo_dir.to_path_buf();
+    };
+    let full = repo_dir.join(rel_file);
+    let mut cur = full.parent();
+    while let Some(dir) = cur {
+        if dir.join(marker_file).exists() {
+            return dir.to_path_buf();
+        }
+        if dir == repo_dir {
+            break;
+        }
+        cur = dir.parent();
+    }
+    repo_dir.to_path_buf()
+}
+
+/// Group mutants by `(language_family, project_root)` so multi-language repos and monorepos
+/// run every mutant against the exact test runner that owns its file!
+pub fn partition_mutant_groups(
+    work_dir: &Path,
+    mutants: &[Mutant],
+    explicit_cmd: Option<&str>,
+) -> Vec<(String, PathBuf, Vec<Mutant>)> {
+    if explicit_cmd.is_some() {
+        return vec![("custom".to_string(), work_dir.to_path_buf(), mutants.to_vec())];
+    }
+    let mut groups: BTreeMap<(String, PathBuf), Vec<Mutant>> = BTreeMap::new();
+    for m in mutants {
+        let fam = m.language.family().to_string();
+        let proj_root = find_project_root(work_dir, &m.file, &fam);
+        groups.entry((fam, proj_root)).or_default().push(m.clone());
+    }
+    groups
+        .into_iter()
+        .map(|((fam, root), list)| (fam, root, list))
+        .collect()
+}
+
+/// Prepare the fastest execution plan for one `(family, project_root)` mutant group.
+pub fn prepare_plan_for_group(
+    work_dir: &Path,
+    family: &str,
+    project_root: &Path,
     mutants: &[Mutant],
     explicit_cmd: Option<&str>,
 ) -> Result<ExecPlan> {
@@ -170,11 +298,10 @@ pub fn prepare_plan(
             } else {
                 vec!["-c".into(), cmd_str.into()]
             },
-            cwd: repo_dir.to_path_buf(),
+            cwd: work_dir.to_path_buf(),
         });
     }
 
-    let families: BTreeSet<&str> = mutants.iter().map(|m| m.language.family()).collect();
     let changed_files: Vec<String> = mutants
         .iter()
         .map(|m| m.file.clone())
@@ -182,64 +309,48 @@ pub fn prepare_plan(
         .into_iter()
         .collect();
 
-    if families.contains("js") && repo_dir.join("package.json").exists() {
-        return detect_js_plan(repo_dir, &changed_files);
+    match family {
+        "js" => detect_js_plan(project_root),
+        "python" => detect_python_plan(project_root),
+        "go" => prepare_go_compile_once(work_dir, project_root, &changed_files),
+        "rust" => prepare_rust_compile_once(project_root),
+        _ => detect_python_plan(project_root),
     }
-    if families.contains("python") {
-        return detect_python_plan(repo_dir);
-    }
-    if families.contains("go") && repo_dir.join("go.mod").exists() {
-        return prepare_go_compile_once(repo_dir, &changed_files);
-    }
-    if families.contains("rust") && repo_dir.join("Cargo.toml").exists() {
-        return prepare_rust_compile_once(repo_dir);
-    }
-
-    // Fallback detection by repo files
-    if repo_dir.join("package.json").exists() {
-        return detect_js_plan(repo_dir, &changed_files);
-    }
-    if repo_dir.join("Cargo.toml").exists() {
-        return prepare_rust_compile_once(repo_dir);
-    }
-    if repo_dir.join("go.mod").exists() {
-        return prepare_go_compile_once(repo_dir, &changed_files);
-    }
-    detect_python_plan(repo_dir)
 }
 
-fn detect_js_plan(repo_dir: &Path, changed_files: &[String]) -> Result<ExecPlan> {
-    let pkg_raw = std::fs::read_to_string(repo_dir.join("package.json")).unwrap_or_default();
-    let local_vitest = repo_dir.join("node_modules/.bin/vitest");
-    let local_jest = repo_dir.join("node_modules/.bin/jest");
+fn bin_name(base: &str) -> String {
+    if cfg!(windows) {
+        format!("{base}.cmd")
+    } else {
+        base.to_string()
+    }
+}
+
+fn detect_js_plan(project_root: &Path) -> Result<ExecPlan> {
+    let pkg_raw = std::fs::read_to_string(project_root.join("package.json")).unwrap_or_default();
+    let local_vitest = project_root.join("node_modules/.bin").join(bin_name("vitest"));
+    let local_jest = project_root.join("node_modules/.bin").join(bin_name("jest"));
 
     if local_vitest.exists() || pkg_raw.contains("\"vitest\"") {
-        let mut args = vec!["run".into(), "--reporter=dot".into(), "--bail=1".into()];
-        // Use vitest --related for large projects; keep safe fallback if >0 files
-        if !changed_files.is_empty() && changed_files.len() <= 20 {
-            // Check if vitest supports --related cleanly (it returns 0 if no tests match unless --passWithNoTests is false)
-            // Keep full run when fast, or related when package has many test files
-            let test_count = count_js_test_files(repo_dir);
-            if test_count > 12 {
-                args.push("--related".into());
-                for f in changed_files {
-                    args.push(f.clone());
-                }
-            }
-        }
+        let mut args = vec![
+            "run".into(),
+            "--reporter=dot".into(),
+            "--bail=1".into(),
+            "--maxWorkers=2".into(),
+        ];
         let prog = if local_vitest.exists() {
             local_vitest.to_string_lossy().to_string()
         } else {
-            "npx".to_string()
+            bin_name("npx")
         };
-        if prog == "npx" {
+        if !local_vitest.exists() {
             args.insert(0, "vitest".into());
         }
         return Ok(ExecPlan::Shell {
             label: "vitest".into(),
             program: prog,
             args,
-            cwd: repo_dir.to_path_buf(),
+            cwd: project_root.to_path_buf(),
         });
     }
 
@@ -247,80 +358,59 @@ fn detect_js_plan(repo_dir: &Path, changed_files: &[String]) -> Result<ExecPlan>
         let prog = if local_jest.exists() {
             local_jest.to_string_lossy().to_string()
         } else {
-            "npx".to_string()
+            bin_name("npx")
         };
-        let mut args = vec!["--bail".into(), "--silent".into()];
-        if prog == "npx" {
+        let mut args = vec!["--bail".into(), "--silent".into(), "--maxWorkers=2".into()];
+        if !local_jest.exists() {
             args.insert(0, "jest".into());
         }
         return Ok(ExecPlan::Shell {
             label: "jest".into(),
             program: prog,
             args,
-            cwd: repo_dir.to_path_buf(),
+            cwd: project_root.to_path_buf(),
         });
     }
 
-    if repo_dir.join("bun.lockb").exists() || repo_dir.join("bun.lock").exists() {
+    if project_root.join("bun.lockb").exists() || project_root.join("bun.lock").exists() {
         return Ok(ExecPlan::Shell {
             label: "bun test".into(),
             program: "bun".into(),
             args: vec!["test".into(), "--bail".into()],
-            cwd: repo_dir.to_path_buf(),
+            cwd: project_root.to_path_buf(),
         });
     }
 
-    // Native Node test runner fallback (`node --test`)
+    // If package.json defines a real "test" script (not npm's default placeholder), use `npm test`
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&pkg_raw)
+        && let Some(test_script) = val.pointer("/scripts/test").and_then(|v| v.as_str())
+        && !test_script.contains("no test specified")
+    {
+        return Ok(ExecPlan::Shell {
+            label: "npm test".into(),
+            program: bin_name("npm"),
+            args: vec!["test".into(), "--silent".into()],
+            cwd: project_root.to_path_buf(),
+        });
+    }
+
     Ok(ExecPlan::Shell {
         label: "node --test".into(),
         program: "node".into(),
         args: vec!["--test".into()],
-        cwd: repo_dir.to_path_buf(),
+        cwd: project_root.to_path_buf(),
     })
 }
 
-fn count_js_test_files(repo_dir: &Path) -> usize {
-    let mut count = 0;
-    for dir in ["tests", "test", "src"] {
-        let p = repo_dir.join(dir);
-        if p.is_dir() {
-            count += walk_count_tests(&p, 0);
-        }
-    }
-    count
-}
-
-fn walk_count_tests(dir: &Path, depth: usize) -> usize {
-    if depth > 4 {
-        return 0;
-    }
-    let mut n = 0;
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if name != "node_modules" && name != ".git" && name != "target" {
-                    n += walk_count_tests(&p, depth + 1);
-                }
-            } else if let Some(name) = p.file_name().and_then(|s| s.to_str())
-                && (name.contains(".test.") || name.contains(".spec."))
-            {
-                n += 1;
-            }
-        }
-    }
-    n
-}
-
-fn detect_python_plan(repo_dir: &Path) -> Result<ExecPlan> {
+fn detect_python_plan(project_root: &Path) -> Result<ExecPlan> {
     // Prefer `python -m pytest` over bare `pytest` so the repo root (`cwd`) is always on sys.path.
     for venv_py in [
         ".venv/bin/python",
         ".venv/Scripts/python.exe",
         "venv/bin/python",
+        "venv/Scripts/python.exe",
     ] {
-        let p = repo_dir.join(venv_py);
+        let p = project_root.join(venv_py);
         if p.exists() {
             let has_pytest = Command::new(&p)
                 .args(["-m", "pytest", "--version"])
@@ -334,7 +424,7 @@ fn detect_python_plan(repo_dir: &Path) -> Result<ExecPlan> {
                     label: format!("{venv_py} -m pytest"),
                     program: p.to_string_lossy().to_string(),
                     args: vec!["-m".into(), "pytest".into(), "-q".into(), "-x".into()],
-                    cwd: repo_dir.to_path_buf(),
+                    cwd: project_root.to_path_buf(),
                 });
             }
         }
@@ -357,17 +447,12 @@ fn detect_python_plan(repo_dir: &Path) -> Result<ExecPlan> {
             label: format!("{py} -m pytest"),
             program: py.into(),
             args: vec!["-m".into(), "pytest".into(), "-q".into(), "-x".into()],
-            cwd: repo_dir.to_path_buf(),
+            cwd: project_root.to_path_buf(),
         });
     }
 
-    let mut args = vec![
-        "-m".into(),
-        "unittest".into(),
-        "discover".into(),
-        "-f".into(),
-    ];
-    if repo_dir.join("tests").is_dir() {
+    let mut args = vec!["-m".into(), "unittest".into(), "discover".into(), "-f".into()];
+    if project_root.join("tests").is_dir() {
         args.push("-s".into());
         args.push("tests".into());
     }
@@ -375,15 +460,24 @@ fn detect_python_plan(repo_dir: &Path) -> Result<ExecPlan> {
         label: format!("{py} -m unittest"),
         program: py.into(),
         args,
-        cwd: repo_dir.to_path_buf(),
+        cwd: project_root.to_path_buf(),
     })
 }
 
 /// Compile Go test binaries ONCE per affected package using `go test -c`.
-fn prepare_go_compile_once(repo_dir: &Path, changed_files: &[String]) -> Result<ExecPlan> {
+fn prepare_go_compile_once(
+    work_dir: &Path,
+    project_root: &Path,
+    changed_files: &[String],
+) -> Result<ExecPlan> {
     let mut pkg_dirs: BTreeSet<String> = BTreeSet::new();
     for f in changed_files {
-        let dir = Path::new(f).parent().and_then(|p| p.to_str()).unwrap_or("");
+        let abs = work_dir.join(f);
+        let rel_to_mod = abs.strip_prefix(project_root).unwrap_or(Path::new(f));
+        let dir = rel_to_mod
+            .parent()
+            .and_then(|p| p.to_str())
+            .unwrap_or("");
         if dir.is_empty() {
             pkg_dirs.insert(".".to_string());
         } else {
@@ -394,7 +488,7 @@ fn prepare_go_compile_once(repo_dir: &Path, changed_files: &[String]) -> Result<
         pkg_dirs.insert("./...".to_string());
     }
 
-    let bin_dir = repo_dir.join(".brakecheck/go-bins");
+    let bin_dir = work_dir.join(".brakecheck/go-bins");
     std::fs::create_dir_all(&bin_dir).context("create .brakecheck/go-bins")?;
 
     let mut binaries = Vec::new();
@@ -404,21 +498,22 @@ fn prepare_go_compile_once(repo_dir: &Path, changed_files: &[String]) -> Result<
             .args(["test", "-c", "-o"])
             .arg(&out_bin)
             .arg(pkg)
-            .current_dir(repo_dir)
+            .current_dir(project_root)
             .output()
             .context("run go test -c")?;
         if !res.status.success() {
             anyhow::bail!(
-                "go test -c {} failed:\n{}",
+                "go test -c {} failed:\n{}{}",
                 pkg,
+                String::from_utf8_lossy(&res.stdout),
                 String::from_utf8_lossy(&res.stderr)
             );
         }
         if out_bin.exists() {
             let pkg_cwd = if pkg == "." {
-                repo_dir.to_path_buf()
+                project_root.to_path_buf()
             } else {
-                repo_dir.join(pkg.trim_start_matches("./"))
+                project_root.join(pkg.trim_start_matches("./"))
             };
             binaries.push((out_bin, vec!["-test.failfast".into()], pkg_cwd));
         }
@@ -429,7 +524,7 @@ fn prepare_go_compile_once(repo_dir: &Path, changed_files: &[String]) -> Result<
             label: "go test".into(),
             program: "go".into(),
             args: vec!["test".into(), "-failfast".into(), "./...".into()],
-            cwd: repo_dir.to_path_buf(),
+            cwd: project_root.to_path_buf(),
         });
     }
 
@@ -441,23 +536,37 @@ fn prepare_go_compile_once(repo_dir: &Path, changed_files: &[String]) -> Result<
 }
 
 /// Compile Rust test binaries ONCE via `cargo test --no-run --message-format=json`,
-/// then execute the compiled test executables directly for every mutant!
-fn prepare_rust_compile_once(repo_dir: &Path) -> Result<ExecPlan> {
+/// running each binary from its package manifest directory so relative fixtures work in workspaces!
+fn prepare_rust_compile_once(project_root: &Path) -> Result<ExecPlan> {
     let out = Command::new("cargo")
         .args(["test", "--no-run", "--message-format=json"])
-        .current_dir(repo_dir)
+        .current_dir(project_root)
         .output()
         .context("run cargo test --no-run")?;
 
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+
     if !out.status.success() {
-        anyhow::bail!(
-            "cargo test --no-run failed:\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        // Extract rendered compiler error messages from JSON stdout (stderr only has cargo's summary!)
+        let mut rendered_errors = Vec::new();
+        for line in stdout_str.lines() {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(line)
+                && val.get("reason").and_then(|r| r.as_str()) == Some("compiler-message")
+                && let Some(rendered) = val.pointer("/message/rendered").and_then(|r| r.as_str())
+            {
+                rendered_errors.push(rendered.to_string());
+            }
+        }
+        let detail = if rendered_errors.is_empty() {
+            String::from_utf8_lossy(&out.stderr).to_string()
+        } else {
+            rendered_errors.join("\n")
+        };
+        anyhow::bail!("cargo test --no-run failed:\n{}", detail.trim());
     }
 
     let mut binaries = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
+    for line in stdout_str.lines() {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(line)
             && val.get("reason").and_then(|r| r.as_str()) == Some("compiler-artifact")
         {
@@ -465,12 +574,17 @@ fn prepare_rust_compile_once(repo_dir: &Path) -> Result<ExecPlan> {
                 .pointer("/profile/test")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if is_test && let Some(exe) = val.get("executable").and_then(|e| e.as_str()) {
-                binaries.push((
-                    PathBuf::from(exe),
-                    vec!["--quiet".into()],
-                    repo_dir.to_path_buf(),
-                ));
+            if is_test
+                && let Some(exe) = val.get("executable").and_then(|e| e.as_str())
+            {
+                // Run test binary from its owning Cargo.toml directory (matches `cargo test` CWD in workspaces!)
+                let pkg_dir = val
+                    .get("manifest_path")
+                    .and_then(|m| m.as_str())
+                    .and_then(|m| Path::new(m).parent())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| project_root.to_path_buf());
+                binaries.push((PathBuf::from(exe), vec!["--quiet".into()], pkg_dir));
             }
         }
     }
@@ -480,7 +594,7 @@ fn prepare_rust_compile_once(repo_dir: &Path) -> Result<ExecPlan> {
             label: "cargo test".into(),
             program: "cargo".into(),
             args: vec!["test".into(), "--quiet".into()],
-            cwd: repo_dir.to_path_buf(),
+            cwd: project_root.to_path_buf(),
         });
     }
 
@@ -498,13 +612,15 @@ pub fn run_mutants(
     workers: usize,
     timeout_factor: f64,
     min_timeout_ms: u64,
+    baseline_timeout_secs: u64,
 ) -> Result<(u64, Vec<MutantOutcome>)> {
-    let (base_status, base_ms, base_out) = execute_plan(plan, None, Duration::from_secs(120));
+    let (base_status, base_ms, base_out) =
+        execute_plan(plan, None, Duration::from_secs(baseline_timeout_secs.max(5)));
     if base_status != MutantStatus::Survived {
         let tail: String = base_out
             .chars()
             .rev()
-            .take(1200)
+            .take(1600)
             .collect::<String>()
             .chars()
             .rev()

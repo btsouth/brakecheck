@@ -3,7 +3,7 @@ use crate::report::render_terminal;
 use anyhow::{Context, Result};
 use std::process::Command;
 
-/// Self-contained 3-second demo in a temp git repo so anyone can try `brakecheck --demo`
+/// Self-contained demo in a temp git repo so anyone can try `brakecheck --demo`
 /// with zero setup and immediately see real surviving guards + hollow tests caught!
 pub fn run_demo() -> Result<()> {
     let tmp = tempfile::tempdir().context("create temp demo dir")?;
@@ -32,7 +32,6 @@ pub fn run_demo() -> Result<()> {
 
     git(&["init", "-q"])?;
 
-    // Prefer python3 for universal zero-dependency demo speed (~0.3s total!)
     std::fs::create_dir_all(root.join("billing"))?;
     std::fs::create_dir_all(root.join("tests"))?;
     std::fs::write(root.join("billing/__init__.py"), "")?;
@@ -48,7 +47,6 @@ pub fn run_demo() -> Result<()> {
     git(&["add", "."])?;
     git(&["commit", "-q", "-m", "initial"])?;
 
-    // Simulated AI PR: adds real auth/limit guards, but writes hollow/happy-path-only tests!
     std::fs::write(
         root.join("billing/refunds.py"),
         r#"MAX_AUTO_REFUND_CENTS = 5000
@@ -94,6 +92,7 @@ class TestRefunds(unittest.TestCase):
         cmd: None,
         timeout_factor: 5.0,
         min_timeout_ms: 4000,
+        baseline_timeout_secs: 60,
         format: OutputFormat::Terminal,
         show_all: true,
         isolated: false,

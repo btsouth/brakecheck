@@ -18,9 +18,12 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: btsouth/brakecheck@v1
+      # Install your project's dependencies first (e.g. npm ci / pip install -e .)
+      # - uses: actions/setup-node@v4
+      # - run: npm ci
+
+      - uses: btsouth/brakecheck@main
         with:
-          range: origin/${{ github.base_ref }}...HEAD
           fail-under: "80"
           comment: "true"
 "#;
@@ -28,11 +31,13 @@ jobs:
 const STARTER_CONFIG: &str = r#"# brakecheck configuration
 # All settings are optional — zero-config works out of the box.
 
+# base = "main"
 # max_mutants = 40
 # fail_under = 80
 # fail_on_hollow = true
+# baseline_timeout_secs = 120
 # cmd = "npx vitest run"
-# ignore = ["src/generated/", "scripts/"]
+# ignore = ["src/generated/", "**/*.stories.tsx"]
 "#;
 
 const MCP_SNIPPET: &str = r#"{
@@ -46,7 +51,6 @@ const MCP_SNIPPET: &str = r#"{
 "#;
 
 pub fn run_init(repo_dir: &Path, github_action: bool, mcp: bool, config: bool) -> Result<()> {
-    // If no flags passed, print MCP snippet and explain all init targets
     if !github_action && !mcp && !config {
         println!("MCP server config (paste into Toolport, Claude Code, Codex, or Cursor):\n");
         println!("{MCP_SNIPPET}");

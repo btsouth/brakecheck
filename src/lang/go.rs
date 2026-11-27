@@ -3,7 +3,7 @@ use crate::lang::{
     has_ancestor_kind, node_col, node_line, node_text, starts_on_changed_line,
     touches_changed_lines,
 };
-use crate::mutant::{Impact, LanguageId, Mutant, MutantKind, WrapMode, clean_snippet};
+use crate::mutant::{clean_snippet, Impact, LanguageId, Mutant, MutantKind, WrapMode};
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
 use tree_sitter::{Node, Parser};
@@ -18,14 +18,33 @@ fn make_parser() -> Result<Parser> {
     Ok(parser)
 }
 
-fn is_log_call(node: Node<'_>, source: &str) -> bool {
+fn is_log_or_diverging_call(node: Node<'_>, source: &str) -> bool {
     if node.kind() != "call_expression" {
         return false;
     }
     if let Some(f) = node.child_by_field_name("function") {
         let txt = node_text(f, source);
         let root = txt.split('.').next().unwrap_or("");
-        return LOG_PKGS.contains(&root) || txt.starts_with("t.Log");
+        if LOG_PKGS.contains(&root) || txt.starts_with("t.Log") {
+            return true;
+        }
+        // Deleting `panic(...)` or `os.Exit(...)` causes Go "missing return" compile errors!
+        if txt == "panic" || txt == "os.Exit" || txt.ends_with(".Fatalf") || txt.ends_with(".Fatal") {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_func_literal_arg(call_node: Node<'_>) -> bool {
+    let Some(args) = call_node.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    for ch in args.named_children(&mut cursor) {
+        if ch.kind() == "func_literal" {
+            return true;
+        }
     }
     false
 }
@@ -89,18 +108,14 @@ pub fn collect_mutants(
         ) {
             return;
         }
-        if is_log_call(node, source) {
+        if is_log_or_diverging_call(node, source) {
             return;
         }
 
         if starts_on_changed_line(node, changed_lines)
             && !has_ancestor_kind(
                 node,
-                &[
-                    "import_declaration",
-                    "type_declaration",
-                    "const_declaration",
-                ],
+                &["import_declaration", "type_declaration", "const_declaration"],
             )
         {
             let line = node_line(node);
@@ -108,10 +123,12 @@ pub fn collect_mutants(
             match node.kind() {
                 "if_statement" => {
                     let has_else = node.child_by_field_name("alternative").is_some();
-                    if !has_else
-                        && let Some(cons) = node.child_by_field_name("consequence")
-                        && is_early_exit_block(cons)
-                    {
+                    let is_guard = !has_else
+                        && node
+                            .child_by_field_name("consequence")
+                            .map(is_early_exit_block)
+                            .unwrap_or(false);
+                    if is_guard {
                         let orig = node_text(node, source);
                         out.push(Mutant {
                             id: 0,
@@ -137,25 +154,27 @@ pub fn collect_mutants(
                     if let Some(cond) = node.child_by_field_name("condition") {
                         let cond_txt = node_text(cond, source).trim();
                         if !cond_txt.is_empty() && cond_txt != "true" && cond_txt != "false" {
-                            out.push(Mutant {
-                                id: 0,
-                                file: rel_path.to_string(),
-                                language: LanguageId::Go,
-                                line: node_line(cond),
-                                column: node_col(cond),
-                                start_byte: cond.start_byte(),
-                                end_byte: cond.end_byte(),
-                                kind: MutantKind::BranchForceFalse,
-                                impact: Impact::High,
-                                wrap_mode: WrapMode::Expr,
-                                original: clean_snippet(cond_txt, 100),
-                                replacement: "false".to_string(),
-                                display_replacement: "false".to_string(),
-                                hint: format!(
-                                    "Add a test where `{}` is true so forcing it false fails.",
-                                    clean_snippet(cond_txt, 60)
-                                ),
-                            });
+                            if !is_guard {
+                                out.push(Mutant {
+                                    id: 0,
+                                    file: rel_path.to_string(),
+                                    language: LanguageId::Go,
+                                    line: node_line(cond),
+                                    column: node_col(cond),
+                                    start_byte: cond.start_byte(),
+                                    end_byte: cond.end_byte(),
+                                    kind: MutantKind::BranchForceFalse,
+                                    impact: Impact::High,
+                                    wrap_mode: WrapMode::Expr,
+                                    original: clean_snippet(cond_txt, 100),
+                                    replacement: "false".to_string(),
+                                    display_replacement: "false".to_string(),
+                                    hint: format!(
+                                        "Add a test where `{}` is true so forcing it false fails.",
+                                        clean_snippet(cond_txt, 60)
+                                    ),
+                                });
+                            }
                             if has_else {
                                 out.push(Mutant {
                                     id: 0,
@@ -183,7 +202,8 @@ pub fn collect_mutants(
                 "expression_statement" => {
                     if let Some(expr) = node.named_child(0)
                         && expr.kind() == "call_expression"
-                        && !is_log_call(expr, source)
+                        && !is_log_or_diverging_call(expr, source)
+                        && !contains_func_literal_arg(expr)
                     {
                         let orig = node_text(node, source);
                         out.push(Mutant {
@@ -216,7 +236,6 @@ pub fn collect_mutants(
                         node.child_by_field_name("right"),
                     ) {
                         let op = node_text(op_node, source);
-                        // Only boolean-producing ops so Go's schemata wrapper stays strictly bool-typed!
                         let mapped = match op {
                             ">=" => Some((">", MutantKind::BoundaryFlip, Impact::High)),
                             ">" => Some((">=", MutantKind::BoundaryFlip, Impact::High)),
@@ -284,11 +303,17 @@ pub fn audit_hollow_tests(
             && let Some(f) = node.child_by_field_name("function")
         {
             let ft = node_text(f, source);
-            if ft.contains(".Error")
-                || ft.contains(".Fatal")
-                || ft.contains(".Fail")
+            let is_testing_t = (ft.starts_with("t.") || ft.starts_with("b.") || ft.starts_with("tb."))
+                && (ft.ends_with(".Error")
+                    || ft.ends_with(".Errorf")
+                    || ft.ends_with(".Fatal")
+                    || ft.ends_with(".Fatalf")
+                    || ft.ends_with(".Fail")
+                    || ft.ends_with(".FailNow"));
+            if is_testing_t
                 || ft.starts_with("assert.")
                 || ft.starts_with("require.")
+                || ft.starts_with("is.")
                 || ft == "panic"
             {
                 return true;
@@ -315,7 +340,9 @@ pub fn audit_hollow_tests(
             && let Some(name_node) = node.child_by_field_name("name")
         {
             let name = node_text(name_node, source);
+            // Skip `TestMain(m *testing.M)` harness entrypoints
             if name.starts_with("Test")
+                && name != "TestMain"
                 && let Some(body) = node.child_by_field_name("body")
                 && !has_go_assertion(body, source)
             {
@@ -327,9 +354,8 @@ pub fn audit_hollow_tests(
                     kind: FindingKind::ZeroAssertions,
                     detail: "Go test never calls t.Error*/t.Fatal*/t.Fail* or assert/require."
                         .to_string(),
-                    hint:
-                        "Add explicit failure assertions verifying expected return values or state."
-                            .to_string(),
+                    hint: "Add explicit failure assertions verifying expected return values or state."
+                        .to_string(),
                 });
             }
         }

@@ -37,7 +37,8 @@ fn run() -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             Commands::Recover { dir } => {
-                let n = brakecheck::schemata::recover_if_needed(dir)?;
+                let root = brakecheck::git::find_repo_root(dir).unwrap_or_else(|_| dir.clone());
+                let n = brakecheck::schemata::recover_explicit(&root)?;
                 if n == 0 {
                     println!("No pending brakecheck journal found.");
                 } else {
@@ -52,7 +53,7 @@ fn run() -> Result<ExitCode> {
         }
     }
 
-    let opts = RunOptions::from_cli(&cli);
+    let opts = RunOptions::from_cli(&cli)?;
     let report = brakecheck::run_pipeline(&opts)?;
 
     let rendered = match opts.format {

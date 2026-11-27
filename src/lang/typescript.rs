@@ -3,7 +3,7 @@ use crate::lang::{
     has_ancestor_kind, node_col, node_line, node_text, starts_on_changed_line,
     touches_changed_lines,
 };
-use crate::mutant::{Impact, LanguageId, Mutant, MutantKind, WrapMode, clean_snippet};
+use crate::mutant::{clean_snippet, Impact, LanguageId, Mutant, MutantKind, WrapMode};
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
 use tree_sitter::{Node, Parser};
@@ -11,7 +11,6 @@ use tree_sitter::{Node, Parser};
 const LOG_RECEIVERS: &[&str] = &["console", "logger", "log", "debug", "tracing", "telemetry"];
 const IGNORED_ANCESTORS: &[&str] = &[
     "import_statement",
-    "export_statement",
     "type_annotation",
     "type_alias_declaration",
     "interface_declaration",
@@ -57,6 +56,22 @@ fn is_inside_log_call(node: Node<'_>, source: &str) -> bool {
             return true;
         }
         cur = n.parent();
+    }
+    false
+}
+
+fn contains_callback_arg(call_node: Node<'_>) -> bool {
+    let Some(args) = call_node.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    for ch in args.named_children(&mut cursor) {
+        if matches!(
+            ch.kind(),
+            "arrow_function" | "function_expression" | "function" | "generator_function"
+        ) {
+            return true;
+        }
     }
     false
 }
@@ -108,6 +123,24 @@ fn is_string_like(node: Node<'_>) -> bool {
     )
 }
 
+/// Detect null-narrowing guards like `x && x.y` or `user && user.name` where flipping `&&` to `||`
+/// causes a TypeScript strictNullChecks compile error!
+fn looks_like_narrowing_and(left: Node<'_>, right: Node<'_>, source: &str) -> bool {
+    let l = node_text(left, source).trim();
+    let r = node_text(right, source);
+    if l.is_empty() {
+        return false;
+    }
+    // `x && x.prop` or `x != null && x.prop` or `typeof x === ... && ...`
+    if r.contains(&format!("{l}.")) || r.contains(&format!("{l}[")) || r.contains(&format!("{l}(")) {
+        return true;
+    }
+    if l.contains("typeof ") || l.contains("instanceof ") || l.contains("!= null") || l.contains("!== null") || l.contains("!== undefined") {
+        return true;
+    }
+    false
+}
+
 pub fn collect_mutants(
     rel_path: &str,
     lang: LanguageId,
@@ -131,10 +164,7 @@ pub fn collect_mutants(
         out: &mut Vec<Mutant>,
     ) {
         if IGNORED_ANCESTORS.contains(&node.kind()) {
-            // export_statement can wrap real function/const declarations, so only skip non-value exports
-            if node.kind() != "export_statement" {
-                return;
-            }
+            return;
         }
         if is_log_call(node, source) {
             return;
@@ -142,16 +172,7 @@ pub fn collect_mutants(
 
         if starts_on_changed_line(node, changed_lines)
             && !is_inside_log_call(node, source)
-            && !has_ancestor_kind(
-                node,
-                &[
-                    "import_statement",
-                    "type_annotation",
-                    "type_alias_declaration",
-                    "interface_declaration",
-                    "enum_declaration",
-                ],
-            )
+            && !has_ancestor_kind(node, IGNORED_ANCESTORS)
         {
             let line = node_line(node);
             let col = node_col(node);
@@ -164,51 +185,59 @@ pub fn collect_mutants(
                     {
                         let orig = node_text(node, source);
                         out.push(Mutant {
-                                    id: 0,
-                                    file: rel_path.to_string(),
-                                    language: lang,
-                                    line,
-                                    column: col,
-                                    start_byte: node.start_byte(),
-                                    end_byte: node.end_byte(),
-                                    kind: MutantKind::GuardDelete,
-                                    impact: Impact::Critical,
-                                    wrap_mode: WrapMode::StmtSkip,
-                                    original: clean_snippet(orig, 110),
-                                    replacement: String::new(),
-                                    display_replacement: "/* guard deleted */".to_string(),
-                                    hint: format!(
-                                        "Add a test that exercises the guard `{}` at {}:{} and fails when it is removed.",
-                                        clean_snippet(orig, 64),
-                                        rel_path,
-                                        line
-                                    ),
-                                });
+                            id: 0,
+                            file: rel_path.to_string(),
+                            language: lang,
+                            line,
+                            column: col,
+                            start_byte: node.start_byte(),
+                            end_byte: node.end_byte(),
+                            kind: MutantKind::GuardDelete,
+                            impact: Impact::Critical,
+                            wrap_mode: WrapMode::StmtSkip,
+                            original: clean_snippet(orig, 110),
+                            replacement: String::new(),
+                            display_replacement: "/* guard deleted */".to_string(),
+                            hint: format!(
+                                "Add a test that exercises the guard `{}` at {}:{} and fails when it is removed.",
+                                clean_snippet(orig, 64),
+                                rel_path,
+                                line
+                            ),
+                        });
                     }
 
                     if let Some(cond_raw) = node.child_by_field_name("condition") {
                         let cond = unwrap_parens(cond_raw);
                         let cond_txt = node_text(cond, source).trim();
                         if !cond_txt.is_empty() && cond_txt != "true" && cond_txt != "false" {
-                            out.push(Mutant {
-                                id: 0,
-                                file: rel_path.to_string(),
-                                language: lang,
-                                line: node_line(cond),
-                                column: node_col(cond),
-                                start_byte: cond.start_byte(),
-                                end_byte: cond.end_byte(),
-                                kind: MutantKind::BranchForceFalse,
-                                impact: Impact::High,
-                                wrap_mode: WrapMode::Expr,
-                                original: clean_snippet(cond_txt, 100),
-                                replacement: "false".to_string(),
-                                display_replacement: "false".to_string(),
-                                hint: format!(
-                                    "Add a test where `{}` is true so forcing the branch to false breaks a test.",
-                                    clean_snippet(cond_txt, 60)
-                                ),
-                            });
+                            // Only emit branch-false if this isn't already a guard-delete (guard-delete already tests skipping the then branch!)
+                            let already_guard = !has_else
+                                && node
+                                    .child_by_field_name("consequence")
+                                    .map(is_early_exit_stmt)
+                                    .unwrap_or(false);
+                            if !already_guard {
+                                out.push(Mutant {
+                                    id: 0,
+                                    file: rel_path.to_string(),
+                                    language: lang,
+                                    line: node_line(cond),
+                                    column: node_col(cond),
+                                    start_byte: cond.start_byte(),
+                                    end_byte: cond.end_byte(),
+                                    kind: MutantKind::BranchForceFalse,
+                                    impact: Impact::High,
+                                    wrap_mode: WrapMode::Expr,
+                                    original: clean_snippet(cond_txt, 100),
+                                    replacement: "false".to_string(),
+                                    display_replacement: "false".to_string(),
+                                    hint: format!(
+                                        "Add a test where `{}` is true so forcing the branch to false breaks a test.",
+                                        clean_snippet(cond_txt, 60)
+                                    ),
+                                });
+                            }
                             if has_else {
                                 out.push(Mutant {
                                     id: 0,
@@ -294,7 +323,10 @@ pub fn collect_mutants(
                         {
                             expr = inner;
                         }
-                        if expr.kind() == "call_expression" && !is_log_call(expr, source) {
+                        if expr.kind() == "call_expression"
+                            && !is_log_call(expr, source)
+                            && !contains_callback_arg(expr)
+                        {
                             let orig = node_text(node, source);
                             out.push(Mutant {
                                 id: 0,
@@ -336,12 +368,17 @@ pub fn collect_mutants(
                             "!==" => Some(("===", MutantKind::EqualityFlip, Impact::High)),
                             "==" => Some(("!=", MutantKind::EqualityFlip, Impact::High)),
                             "!=" => Some(("==", MutantKind::EqualityFlip, Impact::High)),
-                            "&&" => Some(("||", MutantKind::LogicFlip, Impact::High)),
-                            "||" => Some(("&&", MutantKind::LogicFlip, Impact::High)),
-                            "+" if !is_string_like(left) && !is_string_like(right) => {
+                            "&&" if !looks_like_narrowing_and(left, right, source) => {
+                                Some(("||", MutantKind::LogicFlip, Impact::High))
+                            }
+                            "||" if !is_ts => Some(("&&", MutantKind::LogicFlip, Impact::High)),
+                            // Avoid `+` -> `-` in TypeScript where typed string variables fail type-check!
+                            "+" if !is_ts && !is_string_like(left) && !is_string_like(right) => {
                                 Some(("-", MutantKind::ArithmeticFlip, Impact::Medium))
                             }
-                            "-" => Some(("+", MutantKind::ArithmeticFlip, Impact::Medium)),
+                            "-" if !is_ts => {
+                                Some(("+", MutantKind::ArithmeticFlip, Impact::Medium))
+                            }
                             _ => None,
                         };
                         if let Some((new_op, kind, impact)) = mapped {
@@ -371,7 +408,6 @@ pub fn collect_mutants(
                     }
                 }
                 "jsx_attribute" => {
-                    // Declarative UI mutation: flip boolean prop expressions like checked={x}, disabled={x}, hidden={x}
                     if let (Some(name_node), Some(val_node)) =
                         (node.named_child(0), node.named_child(1))
                     {
@@ -393,24 +429,30 @@ pub fn collect_mutants(
                             if !inner_txt.is_empty() {
                                 let repl = format!("!({inner_txt})");
                                 out.push(Mutant {
-                                        id: 0,
-                                        file: rel_path.to_string(),
-                                        language: lang,
-                                        line,
-                                        column: col,
-                                        start_byte: inner.start_byte(),
-                                        end_byte: inner.end_byte(),
-                                        kind: MutantKind::JsxPropFlip,
-                                        impact: Impact::High,
-                                        wrap_mode: WrapMode::Expr,
-                                        original: format!("{prop_name}={{{}}}", clean_snippet(inner_txt, 60)),
-                                        replacement: repl,
-                                        display_replacement: format!("{prop_name}={{!({})}}", clean_snippet(inner_txt, 56)),
-                                        hint: format!(
-                                            "Assert the `{prop_name}` prop state in your UI test at {}:{}.",
-                                            rel_path, line
-                                        ),
-                                    });
+                                    id: 0,
+                                    file: rel_path.to_string(),
+                                    language: lang,
+                                    line,
+                                    column: col,
+                                    start_byte: inner.start_byte(),
+                                    end_byte: inner.end_byte(),
+                                    kind: MutantKind::JsxPropFlip,
+                                    impact: Impact::High,
+                                    wrap_mode: WrapMode::Expr,
+                                    original: format!(
+                                        "{prop_name}={{{}}}",
+                                        clean_snippet(inner_txt, 60)
+                                    ),
+                                    replacement: repl,
+                                    display_replacement: format!(
+                                        "{prop_name}={{!({})}}",
+                                        clean_snippet(inner_txt, 56)
+                                    ),
+                                    hint: format!(
+                                        "Assert the `{prop_name}` prop state in your UI test at {}:{}.",
+                                        rel_path, line
+                                    ),
+                                });
                             }
                         }
                     }
@@ -444,6 +486,20 @@ const WEAK_MATCHERS: &[&str] = &[
     "toThrow",
     "not.toThrow",
 ];
+
+fn find_test_body_arg(args: Node<'_>) -> Option<Node<'_>> {
+    // Support `it(name, fn)` AND `it(name, options, fn)`!
+    let mut cursor = args.walk();
+    for ch in args.named_children(&mut cursor).skip(1) {
+        if matches!(
+            ch.kind(),
+            "arrow_function" | "function_expression" | "function"
+        ) {
+            return Some(ch);
+        }
+    }
+    None
+}
 
 pub fn audit_hollow_tests(
     rel_path: &str,
@@ -484,9 +540,8 @@ pub fn audit_hollow_tests(
             && let Some(func) = node.child_by_field_name("function")
         {
             let fn_txt = node_text(func, source);
-            if fn_txt == "expect" {
+            if fn_txt == "expect" || fn_txt == "expect.soft" {
                 *expect_count += 1;
-                // Climb member_expression chain to inspect matcher name
                 let mut matcher = String::new();
                 let mut cur = node.parent();
                 while let Some(p) = cur {
@@ -508,7 +563,11 @@ pub fn audit_hollow_tests(
                 } else if !WEAK_MATCHERS.contains(&matcher.as_str()) {
                     *strong_count += 1;
                 }
-            } else if fn_txt == "assert" || fn_txt.starts_with("assert.") {
+            } else if fn_txt == "assert"
+                || fn_txt.starts_with("assert.")
+                || fn_txt.ends_with(".expect")
+                || fn_txt.contains(".should")
+            {
                 *expect_count += 1;
                 *strong_count += 1;
             }
@@ -538,82 +597,91 @@ pub fn audit_hollow_tests(
             && let Some(func) = node.child_by_field_name("function")
         {
             let fname = node_text(func, source);
-            if matches!(fname, "it" | "test" | "it.only" | "test.only")
+            let is_test_call = matches!(
+                fname,
+                "it" | "test"
+                    | "it.only"
+                    | "test.only"
+                    | "it.concurrent"
+                    | "test.concurrent"
+                    | "it.sequential"
+                    | "test.sequential"
+            ) || fname.starts_with("it.each(")
+                || fname.starts_with("test.each(");
+            if is_test_call
                 && let Some(args) = node.child_by_field_name("arguments")
+                && let Some(name_arg) = args.named_child(0)
+                && let Some(body_arg) = find_test_body_arg(args)
             {
-                let first = args.named_child(0);
-                let second = args.named_child(1);
-                if let (Some(name_arg), Some(body_arg)) = (first, second) {
-                    let test_name = node_text(name_arg, source)
-                        .trim_matches(|c| c == '\'' || c == '"' || c == '`')
-                        .to_string();
-                    let line = node_line(node);
-                    let mut expect_count = 0;
-                    let mut strong_count = 0;
-                    let mut mock_only_count = 0;
-                    let mut empty_catches = 0;
-                    inspect_body(
-                        body_arg,
-                        source,
-                        &mut expect_count,
-                        &mut strong_count,
-                        &mut mock_only_count,
-                        &mut empty_catches,
-                    );
+                let test_name = node_text(name_arg, source)
+                    .trim_matches(|c| c == '\'' || c == '"' || c == '`')
+                    .to_string();
+                let line = node_line(node);
+                let mut expect_count = 0;
+                let mut strong_count = 0;
+                let mut mock_only_count = 0;
+                let mut empty_catches = 0;
+                inspect_body(
+                    body_arg,
+                    source,
+                    &mut expect_count,
+                    &mut strong_count,
+                    &mut mock_only_count,
+                    &mut empty_catches,
+                );
 
-                    if expect_count == 0 {
-                        findings.push(HollowFinding {
-                                    file: rel_path.to_string(),
-                                    line,
-                                    test_name: test_name.clone(),
-                                    severity: FindingSeverity::High,
-                                    kind: FindingKind::ZeroAssertions,
-                                    detail: "Test executes code with 0 assertions (coverage theater)."
-                                        .to_string(),
-                                    hint: "Add concrete assertions verifying return values or observable state."
-                                        .to_string(),
-                                });
-                    } else if strong_count == 0 && mock_only_count == expect_count {
-                        findings.push(HollowFinding {
-                                    file: rel_path.to_string(),
-                                    line,
-                                    test_name: test_name.clone(),
-                                    severity: FindingSeverity::Medium,
-                                    kind: FindingKind::MockCallOnly,
-                                    detail: format!(
-                                        "All {expect_count} assertion(s) only check mock calls (toHaveBeenCalled*), never outputs or state."
-                                    ),
-                                    hint: "Assert the returned value or real state transition in addition to spy calls."
-                                        .to_string(),
-                                });
-                    } else if strong_count == 0 {
-                        findings.push(HollowFinding {
-                                    file: rel_path.to_string(),
-                                    line,
-                                    test_name: test_name.clone(),
-                                    severity: FindingSeverity::Medium,
-                                    kind: FindingKind::WeakAssertionsOnly,
-                                    detail: format!(
-                                        "All {expect_count} assertion(s) use weak matchers (toBeDefined/toBeTruthy/toThrow)."
-                                    ),
-                                    hint: "Replace weak existence checks with exact value or error-message assertions."
-                                        .to_string(),
-                                });
-                    }
-                    if empty_catches > 0 {
-                        findings.push(HollowFinding {
-                                    file: rel_path.to_string(),
-                                    line,
-                                    test_name,
-                                    severity: FindingSeverity::High,
-                                    kind: FindingKind::SwallowedError,
-                                    detail: format!(
-                                        "Test contains {empty_catches} empty catch {{}} block(s) that swallow failures."
-                                    ),
-                                    hint: "Remove empty catch blocks or explicitly assert the expected error."
-                                        .to_string(),
-                                });
-                    }
+                if expect_count == 0 {
+                    findings.push(HollowFinding {
+                        file: rel_path.to_string(),
+                        line,
+                        test_name: test_name.clone(),
+                        severity: FindingSeverity::High,
+                        kind: FindingKind::ZeroAssertions,
+                        detail: "Test executes code with 0 assertions (coverage theater)."
+                            .to_string(),
+                        hint: "Add concrete assertions verifying return values or observable state."
+                            .to_string(),
+                    });
+                } else if strong_count == 0 && mock_only_count == expect_count {
+                    findings.push(HollowFinding {
+                        file: rel_path.to_string(),
+                        line,
+                        test_name: test_name.clone(),
+                        severity: FindingSeverity::Medium,
+                        kind: FindingKind::MockCallOnly,
+                        detail: format!(
+                            "All {expect_count} assertion(s) only check mock calls (toHaveBeenCalled*), never outputs or state."
+                        ),
+                        hint: "Assert the returned value or real state transition in addition to spy calls."
+                            .to_string(),
+                    });
+                } else if strong_count == 0 {
+                    findings.push(HollowFinding {
+                        file: rel_path.to_string(),
+                        line,
+                        test_name: test_name.clone(),
+                        severity: FindingSeverity::Medium,
+                        kind: FindingKind::WeakAssertionsOnly,
+                        detail: format!(
+                            "All {expect_count} assertion(s) use weak matchers (toBeDefined/toBeTruthy/toThrow)."
+                        ),
+                        hint: "Replace weak existence checks with exact value or error-message assertions."
+                            .to_string(),
+                    });
+                }
+                if empty_catches > 0 {
+                    findings.push(HollowFinding {
+                        file: rel_path.to_string(),
+                        line,
+                        test_name,
+                        severity: FindingSeverity::High,
+                        kind: FindingKind::SwallowedError,
+                        detail: format!(
+                            "Test contains {empty_catches} empty catch {{}} block(s) that swallow failures."
+                        ),
+                        hint: "Remove empty catch blocks or explicitly assert the expected error."
+                            .to_string(),
+                    });
                 }
             }
         }

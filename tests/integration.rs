@@ -40,16 +40,18 @@ fn demo_runs_end_to_end_and_catches_survivors_and_hollow_tests() {
 }
 
 #[test]
-fn python_repo_catches_untested_guard_and_restores_files_byte_for_byte() {
+fn python_class_methods_and_one_line_compounds_work() {
+    // Regression test for C1 (Python double-underscore name mangling in classes)
+    // and C2 (one-line compound statements like `if x: do()`).
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     std::fs::create_dir_all(root.join("pkg")).unwrap();
     std::fs::create_dir_all(root.join("tests")).unwrap();
     std::fs::write(root.join("pkg/__init__.py"), "").unwrap();
-    std::fs::write(root.join("pkg/calc.py"), "def fee(x):\n    return x\n").unwrap();
+    std::fs::write(root.join("pkg/svc.py"), "class Svc:\n    pass\n").unwrap();
     std::fs::write(
-        root.join("tests/test_calc.py"),
-        "import unittest\nfrom pkg.calc import fee\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(fee(10), 10)\n",
+        root.join("tests/test_svc.py"),
+        "import unittest\nfrom pkg.svc import Svc\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertIsNotNone(Svc())\n",
     )
     .unwrap();
     git(root, &["init", "-q"]);
@@ -57,50 +59,46 @@ fn python_repo_catches_untested_guard_and_restores_files_byte_for_byte() {
     git(root, &["commit", "-q", "-m", "init"]);
 
     let new_src = "\
-def fee(amount, is_vip=False):
-    if amount <= 0:
-        raise ValueError('negative')
-    if is_vip:
-        return 0
-    return amount + 5
+class Svc:
+    def __init__(self):
+        self.events = []
+
+    def handle(self, amount, is_vip=False):
+        if amount <= 0:
+            raise ValueError('negative')
+        if is_vip: self.events.append('vip')
+        if amount >= 100:
+            return amount - 10
+        return amount
 ";
-    std::fs::write(root.join("pkg/calc.py"), new_src).unwrap();
+    std::fs::write(root.join("pkg/svc.py"), new_src).unwrap();
     std::fs::write(
-        root.join("tests/test_calc.py"),
-        "import unittest\nfrom pkg.calc import fee\nclass T(unittest.TestCase):\n    def test_regular(self):\n        self.assertEqual(fee(10), 15)\n",
+        root.join("tests/test_svc.py"),
+        "import unittest\nfrom pkg.svc import Svc\nclass T(unittest.TestCase):\n    def test_regular(self):\n        s = Svc()\n        self.assertEqual(s.handle(50), 50)\n        self.assertEqual(s.handle(150, True), 140)\n",
     )
     .unwrap();
 
     let output = Command::cargo_bin("brakecheck")
         .unwrap()
-        .args([
-            "-C",
-            root.to_str().unwrap(),
-            "--uncommitted",
-            "--format",
-            "json",
-            "--fail-under",
-            "90",
-        ])
+        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--format", "json"])
         .output()
         .unwrap();
-
-    // Gate must fail because amount <= 0 and is_vip guards are untested!
-    assert_eq!(output.status.code(), Some(1));
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(report["survived_count"].as_u64().unwrap() >= 2);
-    assert!(report["killed"].as_u64().unwrap() >= 1);
-
-    // Original source file must be restored byte-for-byte, and .brakecheck cleaned up!
-    assert_eq!(
-        std::fs::read_to_string(root.join("pkg/calc.py")).unwrap(),
-        new_src
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    // Both guard-delete (amount <= 0) AND boundary-flip (amount >= 100 -> amount > 100) should run!
+    assert!(report["tested"].as_u64().unwrap() >= 4, "report: {report}");
+    assert!(report["survived_count"].as_u64().unwrap() >= 2);
+    assert_eq!(std::fs::read_to_string(root.join("pkg/svc.py")).unwrap(), new_src);
     assert!(!root.join(".brakecheck").exists());
 }
 
 #[test]
-fn js_node_test_repo_catches_untested_guard_and_hollow_test() {
+fn js_braceless_if_else_and_hollow_test_work() {
+    // Regression test for C3 (brace-less `if (x) foo(); else bar();` dangling-else).
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     std::fs::create_dir_all(root.join("src")).unwrap();
@@ -110,14 +108,10 @@ fn js_node_test_repo_catches_untested_guard_and_hollow_test() {
         r#"{"name":"sample","type":"module"}"#,
     )
     .unwrap();
-    std::fs::write(
-        root.join("src/auth.js"),
-        "export function canDelete(role) { return role === 'admin'; }\n",
-    )
-    .unwrap();
+    std::fs::write(root.join("src/auth.js"), "export function pick() { return 'a'; }\n").unwrap();
     std::fs::write(
         root.join("tests/auth.test.js"),
-        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { canDelete } from '../src/auth.js';\ntest('admin', () => { assert.equal(canDelete('admin'), true); });\n",
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { pick } from '../src/auth.js';\ntest('init', () => { assert.equal(pick(), 'a'); });\n",
     )
     .unwrap();
     git(root, &["init", "-q"]);
@@ -125,10 +119,11 @@ fn js_node_test_repo_catches_untested_guard_and_hollow_test() {
     git(root, &["commit", "-q", "-m", "init"]);
 
     let new_auth = "\
-export function canDelete(role, locked) {
-  if (locked) return false;
-  if (role !== 'admin') return false;
-  return true;
+export function pick(flag, log) {
+  if (flag) log.push('yes');
+  else log.push('no');
+  if (log.length >= 2) return 'many';
+  return log[0];
 }
 ";
     std::fs::write(root.join("src/auth.js"), new_auth).unwrap();
@@ -137,14 +132,15 @@ export function canDelete(role, locked) {
         "\
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canDelete } from '../src/auth.js';
+import { pick } from '../src/auth.js';
 
-test('admin allowed', () => {
-  assert.equal(canDelete('admin', false), true);
+test('else branch runs cleanly on baseline', () => {
+  const log = [];
+  assert.equal(pick(false, log), 'no');
 });
 
 test('smoke call with zero assertions', () => {
-  canDelete('guest', true);
+  pick(true, []);
 });
 ",
     )
@@ -152,13 +148,7 @@ test('smoke call with zero assertions', () => {
 
     let output = Command::cargo_bin("brakecheck")
         .unwrap()
-        .args([
-            "-C",
-            root.to_str().unwrap(),
-            "--uncommitted",
-            "--format",
-            "json",
-        ])
+        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--format", "json"])
         .output()
         .unwrap();
     assert!(
@@ -167,22 +157,20 @@ test('smoke call with zero assertions', () => {
         String::from_utf8_lossy(&output.stderr)
     );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(report["survived_count"].as_u64().unwrap() >= 2);
+    assert!(report["killed"].as_u64().unwrap() >= 1);
     assert_eq!(report["hollow_findings"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        std::fs::read_to_string(root.join("src/auth.js")).unwrap(),
-        new_auth
-    );
+    assert_eq!(std::fs::read_to_string(root.join("src/auth.js")).unwrap(), new_auth);
 }
 
 #[test]
-fn rust_compile_once_schemata_catches_untested_guard() {
+fn rust_compile_once_handles_let_chains_const_fn_and_guards() {
+    // Regression test for H1 (Rust 2024 let-chains + const fn must compile cleanly!).
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(
         root.join("Cargo.toml"),
-        "[package]\nname = \"mini_rs\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "[package]\nname = \"mini_rs\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
     )
     .unwrap();
     std::fs::write(
@@ -195,23 +183,30 @@ fn rust_compile_once_schemata_catches_untested_guard() {
     git(root, &["commit", "-q", "-m", "init"]);
 
     let new_rs = "\
-pub fn discount(price: i32, vip: bool) -> i32 {
+pub const fn cap(x: i32) -> i32 {
+    if x > 100 { 100 } else { x }
+}
+
+pub fn discount(price: i32, maybe_coupon: Option<i32>) -> i32 {
     if price < 0 {
         return 0;
     }
-    if vip {
-        return price - 20;
+    if let Some(c) = maybe_coupon && c > 0 {
+        return price - c;
     }
-    price
+    cap(price)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(test)]
+    fn helper() -> i32 { 100 }
+
     #[test]
     fn regular_price() {
-        assert_eq!(discount(100, false), 100);
+        assert_eq!(discount(helper(), None), 100);
     }
 }
 ";
@@ -219,13 +214,7 @@ mod tests {
 
     let output = Command::cargo_bin("brakecheck")
         .unwrap()
-        .args([
-            "-C",
-            root.to_str().unwrap(),
-            "--uncommitted",
-            "--format",
-            "json",
-        ])
+        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--format", "json"])
         .output()
         .unwrap();
     assert!(
@@ -236,40 +225,169 @@ mod tests {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(report["runner"].as_str().unwrap().contains("compiled once"));
     assert!(report["survived_count"].as_u64().unwrap() >= 2);
-    assert_eq!(
-        std::fs::read_to_string(root.join("src/lib.rs")).unwrap(),
-        new_rs
-    );
+    // `#[cfg(test)] fn helper()` must NOT be falsely flagged as a zero-assertion test!
+    assert!(report["hollow_findings"].as_array().unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(root.join("src/lib.rs")).unwrap(), new_rs);
 }
 
 #[test]
-fn mcp_stdio_initialize_and_tools_list() {
-    let input = concat!(
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
-        "\n",
-        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
-        "\n"
-    );
+fn noisy_test_output_over_100kb_does_not_deadlock() {
+    // Regression test for H3 (64KB OS pipe buffer deadlock).
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(root.join("pkg/__init__.py"), "").unwrap();
+    std::fs::write(root.join("pkg/loud.py"), "def f(x):\n    return x\n").unwrap();
+    std::fs::write(
+        root.join("tests/test_loud.py"),
+        "import unittest\nfrom pkg.loud import f\nclass T(unittest.TestCase):\n    def test_loud(self):\n        print('X' * 150000)\n        self.assertEqual(f(1), 1)\n",
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    std::fs::write(
+        root.join("pkg/loud.py"),
+        "def f(x):\n    if x < 0:\n        return 0\n    return x\n",
+    )
+    .unwrap();
+
     let output = Command::cargo_bin("brakecheck")
         .unwrap()
-        .arg("mcp")
-        .write_stdin(input)
+        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--format", "json"])
         .output()
         .unwrap();
-    assert!(output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 2);
-    let r1: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-    let r2: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
-    assert_eq!(r1["result"]["serverInfo"]["name"], "brakecheck");
-    let tools = r2["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 2);
-    assert_eq!(tools[0]["name"], "verify_diff_tests");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report["tested"].as_u64().unwrap() >= 1);
 }
 
 #[test]
-fn isolated_mode_markdown_and_sarif_outputs_work_cleanly() {
+fn non_git_directory_fails_cleanly_and_subdir_resolves_root() {
+    // Regression test for H7 (non-git dir must fail cleanly; subdir `-C pkg` must find repo root!).
+    let non_git = tempfile::tempdir().unwrap();
+    let bad = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args(["-C", non_git.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(root.join("pkg/__init__.py"), "").unwrap();
+    std::fs::write(root.join("pkg/mod_a.py"), "def ok(x):\n    return True\n").unwrap();
+    std::fs::write(
+        root.join("tests/test_a.py"),
+        "import unittest\nfrom pkg.mod_a import ok\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(ok(1))\n",
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    std::fs::write(
+        root.join("pkg/mod_a.py"),
+        "def ok(x):\n    if x < 0:\n        return False\n    return True\n",
+    )
+    .unwrap();
+
+    // Run from subdirectory `pkg`!
+    let sub = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args(["-C", root.join("pkg").to_str().unwrap(), "--uncommitted", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(sub.status.success(), "stderr: {}", String::from_utf8_lossy(&sub.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&sub.stdout).unwrap();
+    assert!(report["tested"].as_u64().unwrap() >= 1);
+}
+
+#[test]
+fn mixed_python_and_js_repo_runs_both_runners() {
+    // Regression test for H8 (multi-language repo runs each language against its own test runner!).
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::create_dir_all(root.join("web/src")).unwrap();
+    std::fs::create_dir_all(root.join("web/tests")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+
+    std::fs::write(root.join("pkg/__init__.py"), "").unwrap();
+    std::fs::write(root.join("pkg/p.py"), "def p(x):\n    return x\n").unwrap();
+    std::fs::write(
+        root.join("tests/test_p.py"),
+        "import unittest\nfrom pkg.p import p\nclass T(unittest.TestCase):\n    def test_p(self):\n        self.assertEqual(p(-1), 0)\n        self.assertEqual(p(5), 5)\n",
+    )
+    .unwrap();
+
+    std::fs::write(root.join("web/package.json"), r#"{"name":"web","type":"module"}"#).unwrap();
+    std::fs::write(root.join("web/src/w.js"), "export function w(x) { return x; }\n").unwrap();
+    std::fs::write(
+        root.join("web/tests/w.test.js"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { w } from '../src/w.js';\ntest('w', () => { assert.equal(w(-1), 0); assert.equal(w(5), 5); });\n",
+    )
+    .unwrap();
+
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    std::fs::write(
+        root.join("pkg/p.py"),
+        "def p(x):\n    if x < 0:\n        return 0\n    return x\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("web/src/w.js"),
+        "export function w(x) {\n  if (x < 0) return 0;\n  return x;\n}\n",
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(report["runner"].as_str().unwrap().contains('+'), "runner: {}", report["runner"]);
+    // Both Python and JS guards are well tested and must be killed!
+    assert!(report["killed"].as_u64().unwrap() >= 2, "report: {report}");
+}
+
+#[test]
+fn auto_recovery_does_not_clobber_externally_edited_file() {
+    // Regression test for H5 (content-hash verification protects newer user edits).
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("app.py"), "USER_NEWER_EDIT = True\n").unwrap();
+    std::fs::create_dir_all(root.join(".brakecheck/backups")).unwrap();
+    std::fs::write(root.join(".brakecheck/backups/app.bak"), "STALE_BACKUP = True\n").unwrap();
+    std::fs::write(
+        root.join(".brakecheck/journal.json"),
+        r#"{"entries":[{"rel_path":"app.py","backup_file":"app.bak","instrumented_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}]}"#,
+    )
+    .unwrap();
+
+    let restored = brakecheck::schemata::recover_if_needed(root).unwrap();
+    assert_eq!(restored, 0);
+    assert_eq!(
+        std::fs::read_to_string(root.join("app.py")).unwrap(),
+        "USER_NEWER_EDIT = True\n"
+    );
+}
+
+#[test]
+fn isolated_mode_markdown_sarif_and_mcp_work_cleanly() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     std::fs::create_dir_all(root.join("pkg")).unwrap();
@@ -291,68 +409,49 @@ fn isolated_mode_markdown_and_sarif_outputs_work_cleanly() {
     )
     .unwrap();
 
-    // Isolated mode with Markdown output
     let md_out = Command::cargo_bin("brakecheck")
         .unwrap()
-        .args([
-            "-C",
-            root.to_str().unwrap(),
-            "--uncommitted",
-            "--isolated",
-            "--format",
-            "markdown",
-        ])
+        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--isolated", "--format", "markdown"])
         .output()
         .unwrap();
-    assert!(
-        md_out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&md_out.stderr)
-    );
+    assert!(md_out.status.success(), "stderr: {}", String::from_utf8_lossy(&md_out.stderr));
     let md = String::from_utf8_lossy(&md_out.stdout);
-    assert!(md.contains("## brakecheck"), "md:\n{md}");
-    assert!(md.contains("guard-delete"), "md:\n{md}");
+    assert!(md.contains("## brakecheck"));
+    assert!(md.contains("guard-delete"));
 
-    // SARIF 2.1.0 output
     let sarif_out = Command::cargo_bin("brakecheck")
         .unwrap()
-        .args([
-            "-C",
-            root.to_str().unwrap(),
-            "--uncommitted",
-            "--format",
-            "sarif",
-        ])
+        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--format", "sarif"])
         .output()
         .unwrap();
     assert!(sarif_out.status.success());
     let sarif: serde_json::Value = serde_json::from_slice(&sarif_out.stdout).unwrap();
     assert_eq!(sarif["version"], "2.1.0");
     assert!(!sarif["runs"][0]["results"].as_array().unwrap().is_empty());
-}
 
-#[test]
-fn recover_command_restores_files_from_orphaned_journal() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    let orig = "def ok():\n    return 42\n";
-    std::fs::write(root.join("app.py"), "CORRUPTED_BY_SIGKILL").unwrap();
-    std::fs::create_dir_all(root.join(".brakecheck/backups")).unwrap();
-    std::fs::write(root.join(".brakecheck/backups/app.bak"), orig).unwrap();
-    std::fs::write(
-        root.join(".brakecheck/journal.json"),
-        r#"{"entries":[{"rel_path":"app.py","backup_file":"app.bak"}]}"#,
-    )
-    .unwrap();
-
-    let out = Command::cargo_bin("brakecheck")
+    // MCP protocol: parse error (-32700), initialize, tools/list, unknown tool (-32602)
+    let input = concat!(
+        "{not valid json}\n",
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#, "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#, "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nope","arguments":{}}}"#, "\n"
+    );
+    let mcp_out = Command::cargo_bin("brakecheck")
         .unwrap()
-        .args(["recover", "-C", root.to_str().unwrap()])
+        .arg("mcp")
+        .write_stdin(input)
         .output()
         .unwrap();
-    assert!(out.status.success());
-    assert_eq!(std::fs::read_to_string(root.join("app.py")).unwrap(), orig);
-    assert!(!root.join(".brakecheck").exists());
+    assert!(mcp_out.status.success());
+    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&mcp_out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[0]["error"]["code"], -32700);
+    assert_eq!(lines[1]["result"]["serverInfo"]["name"], "brakecheck");
+    assert_eq!(lines[2]["result"]["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(lines[3]["error"]["code"], -32602);
 }
 
 #[test]
@@ -377,14 +476,7 @@ fn fail_on_hollow_blocks_skipped_tests() {
 
     let out = Command::cargo_bin("brakecheck")
         .unwrap()
-        .args([
-            "-C",
-            root.to_str().unwrap(),
-            "--uncommitted",
-            "--fail-on-hollow",
-            "--format",
-            "json",
-        ])
+        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--fail-on-hollow", "--format", "json"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));

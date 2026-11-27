@@ -3,13 +3,22 @@ use crate::lang::{
     has_ancestor_kind, node_col, node_line, node_text, starts_on_changed_line,
     touches_changed_lines,
 };
-use crate::mutant::{Impact, LanguageId, Mutant, MutantKind, WrapMode, clean_snippet};
+use crate::mutant::{clean_snippet, Impact, LanguageId, Mutant, MutantKind, WrapMode};
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
 use tree_sitter::{Node, Parser};
 
 const LOG_MACROS: &[&str] = &[
-    "println", "eprintln", "print", "eprint", "dbg", "trace", "debug", "info", "warn", "error",
+    "println",
+    "eprintln",
+    "print",
+    "eprint",
+    "dbg",
+    "trace",
+    "debug",
+    "info",
+    "warn",
+    "error",
 ];
 
 fn make_parser() -> Result<Parser> {
@@ -32,11 +41,48 @@ fn is_log_macro(node: Node<'_>, source: &str) -> bool {
     false
 }
 
+fn is_diverging_or_closure_call(call: Node<'_>, source: &str) -> bool {
+    if let Some(f) = call.child_by_field_name("function") {
+        let txt = node_text(f, source);
+        let tail = txt.rsplit("::").next().unwrap_or(txt);
+        if matches!(tail, "exit" | "abort" | "panic" | "unreachable" | "todo" | "unimplemented") {
+            return true;
+        }
+    }
+    if let Some(args) = call.child_by_field_name("arguments") {
+        let mut cursor = args.walk();
+        for ch in args.named_children(&mut cursor) {
+            if ch.kind() == "closure_expression" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_inside_const_fn(node: Node<'_>, source: &str) -> bool {
+    let mut cur = node.parent();
+    while let Some(p) = cur {
+        if p.kind() == "const_block" || p.kind() == "const_item" || p.kind() == "static_item" {
+            return true;
+        }
+        if p.kind() == "function_item" {
+            let mut c = p.walk();
+            for ch in p.children(&mut c) {
+                if ch.kind() == "function_modifiers" && node_text(ch, source).contains("const") {
+                    return true;
+                }
+            }
+        }
+        cur = p.parent();
+    }
+    false
+}
+
 fn is_inside_cfg_test_mod(node: Node<'_>, source: &str) -> bool {
     let mut cur = node.parent();
     while let Some(p) = cur {
         if p.kind() == "mod_item" {
-            // Check preceding sibling attribute_item for #[cfg(test)]
             let mut prev = p.prev_sibling();
             while let Some(sib) = prev {
                 if sib.kind() == "attribute_item" {
@@ -98,6 +144,11 @@ pub fn collect_mutants(
     source: &str,
     changed_lines: &BTreeSet<usize>,
 ) -> Result<Vec<Mutant>> {
+    // `#![no_std]` files cannot call `std::env::var_os`
+    if source.contains("#![no_std]") {
+        return Ok(Vec::new());
+    }
+
     let mut parser = make_parser()?;
     let tree = parser
         .parse(source, None)
@@ -130,15 +181,8 @@ pub fn collect_mutants(
 
         if starts_on_changed_line(node, changed_lines)
             && !is_inside_cfg_test_mod(node, source)
-            && !has_ancestor_kind(
-                node,
-                &[
-                    "const_item",
-                    "static_item",
-                    "attribute_item",
-                    "macro_invocation",
-                ],
-            )
+            && !is_inside_const_fn(node, source)
+            && !has_ancestor_kind(node, &["attribute_item", "macro_invocation"])
         {
             let line = node_line(node);
             let col = node_col(node);
@@ -146,77 +190,87 @@ pub fn collect_mutants(
                 "if_expression" => {
                     let has_else = node.child_by_field_name("alternative").is_some();
                     let cond = node.child_by_field_name("condition");
-                    let is_if_let = cond.map(|c| c.kind() == "let_condition").unwrap_or(false);
+                    // Rust 2024: skip both `let_condition` (`if let Some(x) = y`) AND `let_chain` (`if let Some(x) = y && x > 0`)!
+                    let is_let_cond = cond
+                        .map(|c| matches!(c.kind(), "let_condition" | "let_chain"))
+                        .unwrap_or(false);
 
-                    if !has_else
+                    let is_guard = !has_else
                         && is_statement_level_if(node)
-                        && let Some(cons) = node.child_by_field_name("consequence")
-                        && is_early_exit_block(cons)
-                    {
+                        && node
+                            .child_by_field_name("consequence")
+                            .map(is_early_exit_block)
+                            .unwrap_or(false);
+
+                    if is_guard {
                         let orig = node_text(node, source);
                         out.push(Mutant {
+                            id: 0,
+                            file: rel_path.to_string(),
+                            language: LanguageId::Rust,
+                            line,
+                            column: col,
+                            start_byte: node.start_byte(),
+                            end_byte: node.end_byte(),
+                            kind: MutantKind::GuardDelete,
+                            impact: Impact::Critical,
+                            wrap_mode: WrapMode::StmtSkip,
+                            original: clean_snippet(orig, 110),
+                            replacement: String::new(),
+                            display_replacement: "/* guard deleted */".to_string(),
+                            hint: format!(
+                                "Add a Rust test triggering the guard at {}:{} so removing it fails.",
+                                rel_path, line
+                            ),
+                        });
+                    }
+
+                    if !is_let_cond
+                        && let Some(cond_node) = cond
+                    {
+                        let cond_txt = node_text(cond_node, source).trim();
+                        if !cond_txt.is_empty() && cond_txt != "true" && cond_txt != "false" {
+                            if !is_guard {
+                                out.push(Mutant {
                                     id: 0,
                                     file: rel_path.to_string(),
                                     language: LanguageId::Rust,
-                                    line,
-                                    column: col,
-                                    start_byte: node.start_byte(),
-                                    end_byte: node.end_byte(),
-                                    kind: MutantKind::GuardDelete,
-                                    impact: Impact::Critical,
-                                    wrap_mode: WrapMode::StmtSkip,
-                                    original: clean_snippet(orig, 110),
-                                    replacement: String::new(),
-                                    display_replacement: "/* guard deleted */".to_string(),
+                                    line: node_line(cond_node),
+                                    column: node_col(cond_node),
+                                    start_byte: cond_node.start_byte(),
+                                    end_byte: cond_node.end_byte(),
+                                    kind: MutantKind::BranchForceFalse,
+                                    impact: Impact::High,
+                                    wrap_mode: WrapMode::Expr,
+                                    original: clean_snippet(cond_txt, 100),
+                                    replacement: "false".to_string(),
+                                    display_replacement: "false".to_string(),
                                     hint: format!(
-                                        "Add a Rust test triggering the guard at {}:{} so removing it fails.",
-                                        rel_path, line
+                                        "Add a test where `{}` is true so forcing it false fails.",
+                                        clean_snippet(cond_txt, 60)
                                     ),
                                 });
-                    }
-
-                    if !is_if_let && let Some(cond_node) = cond {
-                        let cond_txt = node_text(cond_node, source).trim();
-                        if !cond_txt.is_empty() && cond_txt != "true" && cond_txt != "false" {
-                            out.push(Mutant {
-                                id: 0,
-                                file: rel_path.to_string(),
-                                language: LanguageId::Rust,
-                                line: node_line(cond_node),
-                                column: node_col(cond_node),
-                                start_byte: cond_node.start_byte(),
-                                end_byte: cond_node.end_byte(),
-                                kind: MutantKind::BranchForceFalse,
-                                impact: Impact::High,
-                                wrap_mode: WrapMode::Expr,
-                                original: clean_snippet(cond_txt, 100),
-                                replacement: "false".to_string(),
-                                display_replacement: "false".to_string(),
-                                hint: format!(
-                                    "Add a test where `{}` is true so forcing it false fails.",
-                                    clean_snippet(cond_txt, 60)
-                                ),
-                            });
+                            }
                             if has_else {
                                 out.push(Mutant {
-                                        id: 0,
-                                        file: rel_path.to_string(),
-                                        language: LanguageId::Rust,
-                                        line: node_line(cond_node),
-                                        column: node_col(cond_node),
-                                        start_byte: cond_node.start_byte(),
-                                        end_byte: cond_node.end_byte(),
-                                        kind: MutantKind::BranchForceTrue,
-                                        impact: Impact::High,
-                                        wrap_mode: WrapMode::Expr,
-                                        original: clean_snippet(cond_txt, 100),
-                                        replacement: "true".to_string(),
-                                        display_replacement: "true".to_string(),
-                                        hint: format!(
-                                            "Add a test where `{}` is false so the else branch is tested.",
-                                            clean_snippet(cond_txt, 60)
-                                        ),
-                                    });
+                                    id: 0,
+                                    file: rel_path.to_string(),
+                                    language: LanguageId::Rust,
+                                    line: node_line(cond_node),
+                                    column: node_col(cond_node),
+                                    start_byte: cond_node.start_byte(),
+                                    end_byte: cond_node.end_byte(),
+                                    kind: MutantKind::BranchForceTrue,
+                                    impact: Impact::High,
+                                    wrap_mode: WrapMode::Expr,
+                                    original: clean_snippet(cond_txt, 100),
+                                    replacement: "true".to_string(),
+                                    display_replacement: "true".to_string(),
+                                    hint: format!(
+                                        "Add a test where `{}` is false so the else branch is tested.",
+                                        clean_snippet(cond_txt, 60)
+                                    ),
+                                });
                             }
                         }
                     }
@@ -224,7 +278,6 @@ pub fn collect_mutants(
                 "return_expression" => {
                     if let Some(expr) = node.named_child(0) {
                         let expr_txt = node_text(expr, source).trim();
-                        // Strictly type-safe replacements so Rust schemata always compiles cleanly
                         let safe_repl = if expr_txt == "true" {
                             Some("false".to_string())
                         } else if expr_txt == "false" {
@@ -264,6 +317,7 @@ pub fn collect_mutants(
                 "expression_statement" => {
                     if let Some(expr) = node.named_child(0)
                         && expr.kind() == "call_expression"
+                        && !is_diverging_or_closure_call(expr, source)
                     {
                         let orig = node_text(node, source);
                         out.push(Mutant {
@@ -347,6 +401,21 @@ pub fn collect_mutants(
     Ok(out)
 }
 
+fn is_rust_test_attr(attr_text: &str) -> bool {
+    let trimmed = attr_text
+        .trim()
+        .trim_start_matches("#[")
+        .trim_end_matches(']')
+        .trim();
+    // Match exact `#[test]` or runtime test macros — NEVER `#[cfg(test)]` or `#[cfg(not(test))]`!
+    trimmed == "test"
+        || trimmed == "rstest"
+        || trimmed.starts_with("tokio::test")
+        || trimmed.starts_with("async_std::test")
+        || trimmed.starts_with("actix_rt::test")
+        || trimmed.starts_with("test_case::test_case")
+}
+
 pub fn audit_hollow_tests(
     rel_path: &str,
     source: &str,
@@ -363,7 +432,8 @@ pub fn audit_hollow_tests(
             && let Some(m) = node.child_by_field_name("macro")
         {
             let name = node_text(m, source);
-            if name.starts_with("assert") || name == "panic" || name == "unreachable" {
+            let tail = name.rsplit("::").next().unwrap_or(name);
+            if tail.starts_with("assert") || tail == "panic" || tail == "unreachable" {
                 return true;
             }
         }
@@ -396,7 +466,7 @@ pub fn audit_hollow_tests(
             while let Some(sib) = prev {
                 if sib.kind() == "attribute_item" {
                     let attr = node_text(sib, source);
-                    if attr.contains("test") {
+                    if is_rust_test_attr(attr) {
                         is_test = true;
                     }
                     if attr.contains("should_panic") {
@@ -415,7 +485,6 @@ pub fn audit_hollow_tests(
                     .child_by_field_name("name")
                     .map(|n| node_text(n, source))
                     .unwrap_or("<test>");
-                // Skip Result-returning tests that use `?`
                 let has_result_ret = node
                     .child_by_field_name("return_type")
                     .map(|r| node_text(r, source).contains("Result"))

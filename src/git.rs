@@ -1,13 +1,13 @@
 use crate::hollow::{FindingKind, FindingSeverity, HollowFinding};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Debug, Clone)]
 pub struct DiffScope {
     pub label: String,
-    /// Relative path -> 1-based changed/added line numbers in the current file.
+    /// Relative path (from git repo root) -> 1-based changed/added line numbers in the current file.
     pub changed_lines: BTreeMap<String, BTreeSet<usize>>,
     /// Test-tampering findings detected directly from removed/added lines in test diffs.
     pub tampering_findings: Vec<HollowFinding>,
@@ -32,11 +32,27 @@ pub fn is_test_file(rel_path: &str) -> bool {
 
 fn git_cmd(repo_dir: &Path, args: &[&str]) -> Result<std::process::Output> {
     Command::new("git")
+        .arg("-c")
+        .arg("core.quotePath=false")
         .arg("-C")
         .arg(repo_dir)
         .args(args)
         .output()
         .with_context(|| format!("failed to run git {:?}", args))
+}
+
+/// Resolve the git repository top-level directory from any subdirectory.
+pub fn find_repo_root(dir: &Path) -> Result<PathBuf> {
+    let out = git_cmd(dir, &["rev-parse", "--show-toplevel"])?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "not inside a git repository ({}): {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let root = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok(PathBuf::from(root))
 }
 
 fn git_ref_exists(repo_dir: &Path, git_ref: &str) -> bool {
@@ -45,17 +61,8 @@ fn git_ref_exists(repo_dir: &Path, git_ref: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Auto-detect the most sensible diff target when the user passes no range:
-/// 1. If working tree has uncommitted tracked changes -> diff HEAD
-/// 2. Else if on a feature branch off origin/main, main, origin/master, master -> base...HEAD
-/// 3. Else -> HEAD~1..HEAD
-pub fn resolve_diff(
-    repo_dir: &Path,
-    explicit_range: Option<&str>,
-    staged: bool,
-    uncommitted: bool,
-) -> Result<DiffScope> {
-    let base_flags = [
+fn run_git_diff_checked(repo_dir: &Path, extra_args: &[&str]) -> Result<String> {
+    let mut args = vec![
         "diff",
         "--no-ext-diff",
         "--no-color",
@@ -63,94 +70,103 @@ pub fn resolve_diff(
         "--dst-prefix=b/",
         "--unified=0",
     ];
+    args.extend_from_slice(extra_args);
+    let out = git_cmd(repo_dir, &args)?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Auto-detect the most sensible diff target when the user passes no range:
+/// 1. In GitHub Actions PRs (`GITHUB_BASE_REF`), prefer `origin/<base>...HEAD` if available.
+/// 2. Else if working tree has uncommitted tracked changes -> diff HEAD.
+/// 3. Else if on a feature branch off origin/main, main, origin/master, master -> base...HEAD.
+/// 4. Else -> HEAD~1..HEAD (or initial commit if single-commit repo).
+pub fn resolve_diff(
+    repo_dir: &Path,
+    explicit_range: Option<&str>,
+    staged: bool,
+    uncommitted: bool,
+) -> Result<DiffScope> {
+    // Verify we are inside a valid git repository first so non-git dirs fail cleanly instead of scoring 100%!
+    let _ = find_repo_root(repo_dir)?;
 
     let (label, raw_diff, include_untracked) = if let Some(range) = explicit_range {
-        let mut args = base_flags.to_vec();
-        args.push(range);
-        let out = git_cmd(repo_dir, &args)?;
-        if !out.status.success() {
-            anyhow::bail!(
-                "git diff {} failed: {}",
-                range,
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        (
-            range.to_string(),
-            String::from_utf8_lossy(&out.stdout).to_string(),
-            false,
-        )
+        (range.to_string(), run_git_diff_checked(repo_dir, &[range])?, false)
     } else if staged {
-        let mut args = base_flags.to_vec();
-        args.push("--cached");
-        let out = git_cmd(repo_dir, &args)?;
-        (
-            "staged".to_string(),
-            String::from_utf8_lossy(&out.stdout).to_string(),
-            false,
-        )
+        ("staged".to_string(), run_git_diff_checked(repo_dir, &["--cached"])?, false)
     } else if uncommitted {
-        let mut args = base_flags.to_vec();
-        args.push("HEAD");
-        let out = git_cmd(repo_dir, &args)?;
-        (
-            "uncommitted".to_string(),
-            String::from_utf8_lossy(&out.stdout).to_string(),
-            true,
-        )
-    } else {
-        // Check uncommitted tracked diff against HEAD first
-        let mut args = base_flags.to_vec();
-        args.push("HEAD");
-        let dirty = git_cmd(repo_dir, &args)?;
-        let dirty_text = String::from_utf8_lossy(&dirty.stdout).to_string();
-        if dirty.status.success() && !dirty_text.trim().is_empty() {
-            ("working-tree".to_string(), dirty_text, true)
+        if git_ref_exists(repo_dir, "HEAD") {
+            ("uncommitted".to_string(), run_git_diff_checked(repo_dir, &["HEAD"])?, true)
         } else {
-            // Try common base branches
-            let mut chosen: Option<(String, String)> = None;
-            for candidate in ["origin/main", "main", "origin/master", "master"] {
-                if git_ref_exists(repo_dir, candidate) {
-                    let range = format!("{candidate}...HEAD");
-                    let mut a = base_flags.to_vec();
-                    a.push(&range);
-                    let out = git_cmd(repo_dir, &a)?;
-                    let txt = String::from_utf8_lossy(&out.stdout).to_string();
-                    if out.status.success() && !txt.trim().is_empty() {
-                        chosen = Some((range, txt));
-                        break;
+            ("uncommitted".to_string(), run_git_diff_checked(repo_dir, &[])?, true)
+        }
+    } else {
+        // In CI PR environments, prefer PR base branch before checking dirty lockfiles
+        let ci_base = std::env::var("GITHUB_BASE_REF")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|base| {
+                let remote = format!("origin/{base}");
+                if git_ref_exists(repo_dir, &remote) {
+                    Some(format!("{remote}...HEAD"))
+                } else if git_ref_exists(repo_dir, &base) {
+                    Some(format!("{base}...HEAD"))
+                } else {
+                    None
+                }
+            });
+
+        if let Some(range) = ci_base {
+            (range.clone(), run_git_diff_checked(repo_dir, &[&range])?, false)
+        } else if git_ref_exists(repo_dir, "HEAD") {
+            let dirty_text = run_git_diff_checked(repo_dir, &["HEAD"])?;
+            if !dirty_text.trim().is_empty() {
+                ("working-tree".to_string(), dirty_text, true)
+            } else {
+                let mut chosen: Option<(String, String)> = None;
+                for candidate in ["origin/main", "main", "origin/master", "master"] {
+                    if git_ref_exists(repo_dir, candidate) {
+                        let range = format!("{candidate}...HEAD");
+                        if let Ok(txt) = run_git_diff_checked(repo_dir, &[&range])
+                            && !txt.trim().is_empty()
+                        {
+                            chosen = Some((range, txt));
+                            break;
+                        }
                     }
                 }
+                if let Some((lbl, txt)) = chosen {
+                    (lbl, txt, false)
+                } else if git_ref_exists(repo_dir, "HEAD~1") {
+                    (
+                        "HEAD~1..HEAD".to_string(),
+                        run_git_diff_checked(repo_dir, &["HEAD~1..HEAD"])?,
+                        false,
+                    )
+                } else {
+                    (
+                        "HEAD (initial)".to_string(),
+                        run_git_diff_checked(
+                            repo_dir,
+                            &["4b825dc642cb6eb9a060e54bf8d69288fbee4904", "HEAD"],
+                        )?,
+                        false,
+                    )
+                }
             }
-            if let Some((lbl, txt)) = chosen {
-                (lbl, txt, false)
-            } else if git_ref_exists(repo_dir, "HEAD~1") {
-                let mut a = base_flags.to_vec();
-                a.push("HEAD~1..HEAD");
-                let out = git_cmd(repo_dir, &a)?;
-                (
-                    "HEAD~1..HEAD".to_string(),
-                    String::from_utf8_lossy(&out.stdout).to_string(),
-                    false,
-                )
-            } else {
-                // Single-commit repo: diff against empty tree
-                let mut a = base_flags.to_vec();
-                a.push("4b825dc642cb6eb9a060e54bf8d69288fbee4904");
-                a.push("HEAD");
-                let out = git_cmd(repo_dir, &a)?;
-                (
-                    "HEAD (initial)".to_string(),
-                    String::from_utf8_lossy(&out.stdout).to_string(),
-                    false,
-                )
-            }
+        } else {
+            anyhow::bail!("repository has no commits yet; pass --staged or --uncommitted");
         }
     };
 
     let (mut changed_lines, tampering_findings) = parse_unified_diff(&raw_diff);
 
-    // For working-tree / uncommitted mode, also include brand-new untracked source/test files
     if include_untracked
         && let Ok(out) = git_cmd(repo_dir, &["ls-files", "--others", "--exclude-standard"])
         && out.status.success()
@@ -181,7 +197,6 @@ pub fn resolve_diff(
 }
 
 fn parse_hunk_new_range(header: &str) -> Option<(usize, usize)> {
-    // Format: @@ -a,b +c,d @@
     let plus_pos = header.find('+')?;
     let rest = &header[plus_pos + 1..];
     let end = rest.find(' ').unwrap_or(rest.len());
@@ -193,42 +208,73 @@ fn parse_hunk_new_range(header: &str) -> Option<(usize, usize)> {
     }
 }
 
+fn contains_word_prefix(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let boundary_ok = abs == 0
+            || !bytes[abs - 1].is_ascii_alphanumeric() && bytes[abs - 1] != b'_';
+        if boundary_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
 fn looks_like_test_decl(line: &str) -> bool {
     let t = line.trim_start();
     t.starts_with("it(")
         || t.starts_with("test(")
+        || t.starts_with("it.only(")
+        || t.starts_with("test.only(")
         || t.starts_with("def test_")
         || t.starts_with("async def test_")
         || t.starts_with("func Test")
-        || t.starts_with("#[test]")
+        || t == "#[test]"
         || t.starts_with("#[tokio::test")
+        || t.starts_with("#[async_std::test")
 }
 
-fn looks_like_skip_added(line: &str) -> bool {
+fn looks_like_skip_or_focus(line: &str) -> bool {
     let t = line.trim();
-    t.contains("it.skip(")
-        || t.contains("test.skip(")
-        || t.contains("describe.skip(")
-        || t.contains("xit(")
-        || t.contains("xtest(")
+    contains_word_prefix(t, "it.skip(")
+        || contains_word_prefix(t, "test.skip(")
+        || contains_word_prefix(t, "describe.skip(")
+        || contains_word_prefix(t, "it.skip.each(")
+        || contains_word_prefix(t, "test.skip.each(")
+        || contains_word_prefix(t, "it.skipIf(")
+        || contains_word_prefix(t, "test.skipIf(")
+        || contains_word_prefix(t, "it.only(")
+        || contains_word_prefix(t, "test.only(")
+        || contains_word_prefix(t, "describe.only(")
+        || contains_word_prefix(t, "xit(")
+        || contains_word_prefix(t, "xtest(")
+        || contains_word_prefix(t, "fit(")
+        || contains_word_prefix(t, "fdescribe(")
         || t.contains("@pytest.mark.skip")
+        || t.contains("@pytest.mark.xfail")
+        || contains_word_prefix(t, "pytest.skip(")
         || t.contains("@unittest.skip")
-        || t.contains("#[ignore")
-        || t.contains("t.Skip(")
-        || t.contains("t.SkipNow(")
+        || t.starts_with("#[ignore")
+        || contains_word_prefix(t, "t.Skip(")
+        || contains_word_prefix(t, "t.Skipf(")
+        || contains_word_prefix(t, "t.SkipNow(")
 }
 
 fn looks_like_assertion_line(line: &str) -> bool {
     let t = line.trim();
     t.starts_with("expect(")
+        || t.starts_with("expect.soft(")
         || t.starts_with("assert ")
         || t.starts_with("assert_(")
         || t.starts_with("assert!")
         || t.starts_with("assert_eq!")
         || t.starts_with("assert_ne!")
         || t.starts_with("self.assert")
-        || t.contains("t.Errorf(")
-        || t.contains("t.Fatalf(")
+        || t.contains("t.Error")
+        || t.contains("t.Fatal")
         || t.contains("require.")
         || t.contains("assert.")
 }
@@ -236,23 +282,77 @@ fn looks_like_assertion_line(line: &str) -> bool {
 pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<HollowFinding>) {
     let mut files: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     let mut tampering: Vec<HollowFinding> = Vec::new();
+    let mut cur_old_file: Option<String> = None;
     let mut cur_file: Option<String> = None;
+    let mut cur_deleted_file: Option<String> = None;
     let mut cur_new_line: usize = 0;
 
-    // Track per-file removed vs added test declarations & assertions for tampering audit
+    // Per-hunk tracking so editing an ALREADY-skipped line is NOT flagged as a new skip!
+    let mut hunk_removed_skips = 0usize;
+    let mut hunk_added_skips: Vec<(String, usize, String)> = Vec::new();
+
     let mut removed_tests: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
     let mut added_tests_count: BTreeMap<String, usize> = BTreeMap::new();
     let mut removed_asserts: BTreeMap<String, usize> = BTreeMap::new();
     let mut added_asserts: BTreeMap<String, usize> = BTreeMap::new();
 
+    let flush_hunk_skips =
+        |hunk_removed_skips: &mut usize,
+         hunk_added_skips: &mut Vec<(String, usize, String)>,
+         tampering: &mut Vec<HollowFinding>| {
+            if hunk_added_skips.len() > *hunk_removed_skips {
+                for (f, ln, text) in hunk_added_skips.iter().skip(*hunk_removed_skips) {
+                    tampering.push(HollowFinding {
+                        file: f.clone(),
+                        line: *ln,
+                        test_name: text.chars().take(60).collect(),
+                        severity: FindingSeverity::High,
+                        kind: FindingKind::TestSkipped,
+                        detail: "Test was newly marked as skipped, ignored, or focused (.only) in this diff."
+                            .to_string(),
+                        hint: "Re-enable the skipped test or remove .only and fix the underlying failure."
+                            .to_string(),
+                    });
+                }
+            }
+            *hunk_removed_skips = 0;
+            hunk_added_skips.clear();
+        };
+
     for line in raw.lines() {
-        if let Some(path) = line.strip_prefix("+++ b/") {
+        if let Some(old_path) = line.strip_prefix("--- a/") {
+            flush_hunk_skips(&mut hunk_removed_skips, &mut hunk_added_skips, &mut tampering);
+            cur_old_file = Some(old_path.trim().to_string());
+            cur_deleted_file = None;
+        } else if line.starts_with("--- /dev/null") {
+            flush_hunk_skips(&mut hunk_removed_skips, &mut hunk_added_skips, &mut tampering);
+            cur_old_file = None;
+            cur_deleted_file = None;
+        } else if let Some(path) = line.strip_prefix("+++ b/") {
             let p = path.trim().to_string();
             files.entry(p.clone()).or_default();
             cur_file = Some(p);
+            cur_deleted_file = None;
         } else if line.starts_with("+++ /dev/null") {
+            // Whole file deleted! Keep tracking `cur_deleted_file` so deleted test files are flagged!
             cur_file = None;
+            cur_deleted_file = cur_old_file.clone();
+            if let Some(df) = &cur_deleted_file
+                && is_test_file(df)
+            {
+                tampering.push(HollowFinding {
+                    file: df.clone(),
+                    line: 1,
+                    test_name: "<entire file deleted>".to_string(),
+                    severity: FindingSeverity::High,
+                    kind: FindingKind::TestDeleted,
+                    detail: "Entire test file was deleted in this diff.".to_string(),
+                    hint: "Verify this test file was intentionally retired and not deleted to make CI green."
+                        .to_string(),
+                });
+            }
         } else if line.starts_with("@@ ") {
+            flush_hunk_skips(&mut hunk_removed_skips, &mut hunk_added_skips, &mut tampering);
             if let (Some(f), Some((start, count))) = (&cur_file, parse_hunk_new_range(line)) {
                 cur_new_line = start;
                 if count > 0 {
@@ -262,49 +362,46 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
                     }
                 }
             }
-        } else if let Some(f) = &cur_file
-            && is_test_file(f)
-        {
-            if let Some(added) = line.strip_prefix('+') {
-                if !line.starts_with("+++") {
-                    if looks_like_skip_added(added) {
-                        tampering.push(HollowFinding {
-                                file: f.clone(),
-                                line: cur_new_line.max(1),
-                                test_name: added.trim().chars().take(60).collect(),
-                                severity: FindingSeverity::High,
-                                kind: FindingKind::TestSkipped,
-                                detail: "Test was newly marked as skipped/ignored in this diff."
-                                    .to_string(),
-                                hint: "Re-enable the skipped test and fix the underlying failure instead of skipping it."
-                                    .to_string(),
-                            });
-                    }
+        } else if let Some(f) = &cur_file {
+            // Check test tampering in test files AND inline Rust tests (`#[ignore]` in `.rs` files)
+            let check_skip = is_test_file(f) || f.ends_with(".rs");
+            if let Some(added) = line.strip_prefix('+')
+                && !line.starts_with("+++")
+            {
+                if check_skip && looks_like_skip_or_focus(added) {
+                    hunk_added_skips.push((f.clone(), cur_new_line.max(1), added.trim().to_string()));
+                }
+                if is_test_file(f) {
                     if looks_like_test_decl(added) {
                         *added_tests_count.entry(f.clone()).or_default() += 1;
                     }
                     if looks_like_assertion_line(added) {
                         *added_asserts.entry(f.clone()).or_default() += 1;
                     }
-                    cur_new_line += 1;
                 }
+                cur_new_line += 1;
             } else if let Some(removed) = line.strip_prefix('-')
                 && !line.starts_with("---")
             {
-                if looks_like_test_decl(removed) {
-                    removed_tests
-                        .entry(f.clone())
-                        .or_default()
-                        .push((cur_new_line.max(1), removed.trim().to_string()));
+                if check_skip && looks_like_skip_or_focus(removed) {
+                    hunk_removed_skips += 1;
                 }
-                if looks_like_assertion_line(removed) {
-                    *removed_asserts.entry(f.clone()).or_default() += 1;
+                if is_test_file(f) {
+                    if looks_like_test_decl(removed) {
+                        removed_tests
+                            .entry(f.clone())
+                            .or_default()
+                            .push((cur_new_line.max(1), removed.trim().to_string()));
+                    }
+                    if looks_like_assertion_line(removed) {
+                        *removed_asserts.entry(f.clone()).or_default() += 1;
+                    }
                 }
             }
         }
     }
+    flush_hunk_skips(&mut hunk_removed_skips, &mut hunk_added_skips, &mut tampering);
 
-    // Flag net deleted tests or net deleted assertions in existing test files
     for (file, dels) in removed_tests {
         let added = added_tests_count.get(&file).copied().unwrap_or(0);
         if dels.len() > added {
@@ -335,7 +432,9 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
                 test_name: "<diff>".to_string(),
                 severity: FindingSeverity::Medium,
                 kind: FindingKind::AssertionRemoved,
-                detail: format!("{rem} assertion(s) removed with 0 new assertions added in this test file."),
+                detail: format!(
+                    "{rem} assertion(s) removed with 0 new assertions added in this test file."
+                ),
                 hint: "Ensure assertions were not silently stripped to satisfy a broken implementation."
                     .to_string(),
             });
@@ -362,5 +461,32 @@ diff --git a/tests/auth.test.ts b/tests/auth.test.ts
         let (files, findings) = parse_unified_diff(sample);
         assert!(files["tests/auth.test.ts"].contains(&10));
         assert!(findings.iter().any(|f| f.kind == FindingKind::TestSkipped));
+    }
+
+    #[test]
+    fn process_exit_does_not_false_positive_as_xit() {
+        let sample = "\
+diff --git a/tests/cli.test.ts b/tests/cli.test.ts
+--- a/tests/cli.test.ts
++++ b/tests/cli.test.ts
+@@ -1,1 +1,2 @@
++  process.exit(1);
+";
+        let (_files, findings) = parse_unified_diff(sample);
+        assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+    }
+
+    #[test]
+    fn deleted_entire_test_file_is_flagged() {
+        let sample = "\
+diff --git a/tests/legacy.test.ts b/tests/legacy.test.ts
+deleted file mode 100644
+--- a/tests/legacy.test.ts
++++ /dev/null
+@@ -1,3 +0,0 @@
+-it('old', () => {});
+";
+        let (_files, findings) = parse_unified_diff(sample);
+        assert!(findings.iter().any(|f| f.kind == FindingKind::TestDeleted));
     }
 }
