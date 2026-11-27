@@ -189,7 +189,12 @@ pub fn collect_mutants(
                         .map(|c| matches!(c.kind(), "let_condition" | "let_chain"))
                         .unwrap_or(false);
 
+                    let cond_has_cfg = cond
+                        .map(|c| node_text(c, source).contains("cfg!("))
+                        .unwrap_or(false);
+
                     let is_guard = !has_else
+                        && !cond_has_cfg
                         && is_statement_level_if(node)
                         && node
                             .child_by_field_name("consequence")
@@ -219,7 +224,7 @@ pub fn collect_mutants(
                         });
                     }
 
-                    if !is_let_cond && let Some(cond_node) = cond {
+                    if !is_let_cond && !cond_has_cfg && let Some(cond_node) = cond {
                         let cond_txt = node_text(cond_node, source).trim();
                         if !cond_txt.is_empty() && cond_txt != "true" && cond_txt != "false" {
                             if !is_guard {
@@ -341,6 +346,9 @@ pub fn collect_mutants(
                         node.child_by_field_name("operator"),
                         node.child_by_field_name("right"),
                     ) {
+                        if node_text(node, source).contains("cfg!(") {
+                            // Platform-specific cfg!(...) checks cannot be tested on other operating systems
+                        } else {
                         let op = node_text(op_node, source);
                         let mapped = match op {
                             ">=" => Some((">", MutantKind::BoundaryFlip, Impact::High)),
@@ -376,6 +384,7 @@ pub fn collect_mutants(
                                     rel_path, line
                                 ),
                             });
+                        }
                         }
                     }
                 }

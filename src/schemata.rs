@@ -67,13 +67,18 @@ fn validate_rel_path(rel_path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Write bytes atomically via a temp file in the target's parent directory + rename.
+/// Write bytes atomically via a temp file in the target's parent directory + rename,
+/// preserving existing file permissions (such as `+x` on executable scripts).
 fn atomic_write(target: &Path, bytes: &[u8]) -> Result<()> {
+    let existing_perms = std::fs::metadata(target).ok().map(|m| m.permissions());
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let mut tmp = tempfile::NamedTempFile::new_in(parent)
         .with_context(|| format!("create temp file in {}", parent.display()))?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
+    if let Some(perms) = existing_perms {
+        let _ = tmp.as_file().set_permissions(perms);
+    }
     tmp.persist(target)
         .map_err(|e| anyhow::anyhow!("atomic persist {} failed: {}", target.display(), e.error))?;
     Ok(())
@@ -740,5 +745,19 @@ mod tests {
         let inst = instrument_source("a.ts", LanguageId::TypeScript, src, &[m1, m2]);
         assert!(inst.contains("__BC_M !== \"1\""));
         assert!(inst.contains("__BC_M===\"2\"?((a > b)):(a >= b)"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_preserves_executable_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("script.py");
+        std::fs::write(&file, "#!/usr/bin/env python3\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        atomic_write(&file, b"#!/usr/bin/env python3\nprint('hi')\n").unwrap();
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
     }
 }
