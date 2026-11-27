@@ -1,0 +1,4 @@
+/target
+/.brakecheck
+*.swp
+.DS_Store

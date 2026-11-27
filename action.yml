@@ -1,0 +1,86 @@
+name: "brakecheck"
+description: "Fast polyglot diff-only mutation tester and hollow-test gate for pull requests"
+inputs:
+  range:
+    description: "Git diff range to check (default: auto-detected PR base)"
+    required: false
+    default: ""
+  max-mutants:
+    description: "Maximum mutants to run"
+    required: false
+    default: "40"
+  fail-under:
+    description: "Minimum mutation score percentage required to pass"
+    required: false
+    default: ""
+  fail-on-hollow:
+    description: "Fail if test tampering or assertion-free tests are detected"
+    required: false
+    default: "false"
+  cmd:
+    description: "Optional test command override"
+    required: false
+    default: ""
+  comment:
+    description: "Post a Markdown summary comment on the pull request"
+    required: false
+    default: "true"
+  version:
+    description: "brakecheck release tag to install (or 'latest')"
+    required: false
+    default: "latest"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install brakecheck
+      shell: bash
+      run: |
+        if ! command -v brakecheck >/dev/null 2>&1; then
+          cargo install --locked brakecheck
+        fi
+
+    - name: Run brakecheck
+      id: run
+      shell: bash
+      run: |
+        ARGS=(--format markdown --max-mutants "${{ inputs.max-mutants }}")
+        if [ -n "${{ inputs.range }}" ]; then
+          ARGS=("${{ inputs.range }}" "${ARGS[@]}")
+        fi
+        if [ -n "${{ inputs.fail-under }}" ]; then
+          ARGS+=(--fail-under "${{ inputs.fail-under }}")
+        fi
+        if [ "${{ inputs.fail-on-hollow }}" = "true" ]; then
+          ARGS+=(--fail-on-hollow)
+        fi
+        if [ -n "${{ inputs.cmd }}" ]; then
+          ARGS+=(--cmd "${{ inputs.cmd }}")
+        fi
+        set +e
+        brakecheck "${ARGS[@]}" > brakecheck-report.md
+        EXIT_CODE=$?
+        set -e
+        cat brakecheck-report.md >> "$GITHUB_STEP_SUMMARY"
+        echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+
+    - name: Comment on PR
+      if: inputs.comment == 'true' && github.event_name == 'pull_request'
+      uses: actions/github-script@v7
+      with:
+        script: |
+          const fs = require('fs');
+          const body = '<!-- brakecheck-pr-comment -->\n' + fs.readFileSync('brakecheck-report.md', 'utf8');
+          const { owner, repo } = context.repo;
+          const issue_number = context.issue.number;
+          const comments = await github.rest.issues.listComments({ owner, repo, issue_number });
+          const existing = comments.data.find(c => c.body && c.body.includes('<!-- brakecheck-pr-comment -->'));
+          if (existing) {
+            await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+          } else {
+            await github.rest.issues.createComment({ owner, repo, issue_number, body });
+          }
+
+    - name: Enforce gate
+      shell: bash
+      run: exit "${{ steps.run.outputs.exit_code }}"
