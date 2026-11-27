@@ -404,7 +404,7 @@ fn wrap_expr_chain(lang: LanguageId, go_helper: &str, orig: &str, group: &[&Muta
             let mut acc = format!("{{ {orig} }}");
             for m in group.iter().rev() {
                 acc = format!(
-                    "if std::env::var_os(\"{ENV_VAR}\").as_deref() == Some(std::ffi::OsStr::new(\"{}\")) {{ {} }} else {acc}",
+                    "if ::std::env::var_os(\"{ENV_VAR}\").as_deref() == ::std::option::Option::Some(::std::ffi::OsStr::new(\"{}\")) {{ {} }} else {acc}",
                     m.id, m.replacement
                 );
             }
@@ -525,7 +525,7 @@ pub fn instrument_source(
                     }
                     LanguageId::Rust => {
                         format!(
-                            "if std::env::var_os(\"{ENV_VAR}\").as_deref() != Some(std::ffi::OsStr::new(\"{}\")) {{ {orig} }}",
+                            "if ::std::env::var_os(\"{ENV_VAR}\").as_deref() != ::std::option::Option::Some(::std::ffi::OsStr::new(\"{}\")) {{ {orig} }}",
                             m.id
                         )
                     }
