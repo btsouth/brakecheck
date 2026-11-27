@@ -22,6 +22,10 @@ pub struct Cli {
     #[arg(short = 'C', long, default_value = ".")]
     pub dir: PathBuf,
 
+    /// Audit specific file(s) directly instead of using a git diff (repeatable or comma-separated)
+    #[arg(long, value_delimiter = ',')]
+    pub files: Vec<String>,
+
     /// Diff only staged changes (--cached)
     #[arg(long)]
     pub staged: bool,
@@ -35,7 +39,7 @@ pub struct Cli {
     pub max_mutants: Option<usize>,
 
     /// Number of parallel test workers (0 = auto)
-    #[arg(short = 'j', long)]
+    #[arg(short = 'j', long, alias = "jobs")]
     pub workers: Option<usize>,
 
     /// Minimum mutation score percentage required to pass (exit 1 if below)
@@ -46,9 +50,17 @@ pub struct Cli {
     #[arg(long)]
     pub fail_on_hollow: bool,
 
-    /// Override the test command (e.g. "pytest -q" or "npx vitest run")
+    /// Override the test command (e.g. "python3 -m pytest -q" or "npx vitest run")
     #[arg(long)]
     pub cmd: Option<String>,
+
+    /// Run the full test suite instead of targeting affected test files/crates
+    #[arg(long)]
+    pub all_tests: bool,
+
+    /// List AST mutant candidates and hollow-test findings without modifying files or running tests
+    #[arg(long, alias = "list")]
+    pub dry_run: bool,
 
     /// Timeout multiplier relative to baseline test duration (default: 5.0)
     #[arg(long)]
@@ -65,6 +77,10 @@ pub struct Cli {
     /// Output format
     #[arg(short = 'f', long, value_enum, default_value_t = OutputFormat::Terminal)]
     pub format: OutputFormat,
+
+    /// Disable ANSI color output (also respects NO_COLOR and non-TTY stdout)
+    #[arg(long)]
+    pub no_color: bool,
 
     /// Show all surviving mutants instead of capping terminal output
     #[arg(long)]
@@ -87,9 +103,9 @@ pub struct Cli {
 pub enum Commands {
     /// Start stdio JSON-RPC 2.0 MCP server for coding agents (Claude Code, Codex, Cursor, T3 Code)
     Mcp,
-    /// Generate starter configuration (.github/workflows/brakecheck.yml, .brakecheck.toml, or MCP snippet)
+    /// Generate starter configuration (GitHub Action, .brakecheck.toml, agent SKILL.md, or MCP snippet)
     Init {
-        /// Generate GitHub Actions workflow
+        /// Generate .github/workflows/brakecheck.yml
         #[arg(long)]
         github_action: bool,
         /// Print MCP server configuration JSON for coding agents
@@ -98,6 +114,9 @@ pub enum Commands {
         /// Write .brakecheck.toml in repository root
         #[arg(long)]
         config: bool,
+        /// Write .agents/skills/brakecheck/SKILL.md for coding agents
+        #[arg(long)]
+        skill: bool,
     },
     /// Recover original files if a previous run was killed hard (SIGKILL / power loss)
     Recover {
@@ -126,6 +145,7 @@ pub struct FileConfig {
     pub fail_under: Option<f64>,
     pub fail_on_hollow: Option<bool>,
     pub cmd: Option<String>,
+    pub all_tests: Option<bool>,
     pub timeout_factor: Option<f64>,
     pub min_timeout_ms: Option<u64>,
     pub baseline_timeout_secs: Option<u64>,
@@ -140,8 +160,8 @@ impl FileConfig {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let raw =
-            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        let raw = std::fs::read_to_string(&path)
+            .with_context(|| format!("read {}", path.display()))?;
         toml::from_str(&raw).with_context(|| format!("parse {}", path.display()))
     }
 }
@@ -150,6 +170,7 @@ impl FileConfig {
 pub struct RunOptions {
     pub repo_dir: PathBuf,
     pub range: Option<String>,
+    pub files: Vec<String>,
     pub staged: bool,
     pub uncommitted: bool,
     pub max_mutants: usize,
@@ -157,10 +178,13 @@ pub struct RunOptions {
     pub fail_under: Option<f64>,
     pub fail_on_hollow: bool,
     pub cmd: Option<String>,
+    pub all_tests: bool,
+    pub dry_run: bool,
     pub timeout_factor: f64,
     pub min_timeout_ms: u64,
     pub baseline_timeout_secs: u64,
     pub format: OutputFormat,
+    pub use_color: bool,
     pub show_all: bool,
     pub isolated: bool,
     pub no_hollow: bool,
@@ -170,20 +194,22 @@ pub struct RunOptions {
 impl RunOptions {
     pub fn from_cli(cli: &Cli) -> Result<Self> {
         let start_dir = std::fs::canonicalize(&cli.dir).unwrap_or_else(|_| cli.dir.clone());
-        let repo_root = crate::git::find_repo_root(&start_dir).unwrap_or(start_dir);
+        let repo_root = if cli.files.is_empty() {
+            crate::git::find_repo_root(&start_dir).unwrap_or(start_dir)
+        } else {
+            crate::git::find_repo_root(&start_dir).unwrap_or(start_dir)
+        };
         let fc = FileConfig::load(&repo_root)?;
 
         let default_workers = std::thread::available_parallelism()
             .map(|n| n.get().saturating_sub(1).clamp(1, 6))
             .unwrap_or(4);
 
-        // Explicit CLI flags ALWAYS take precedence over .brakecheck.toml!
         let workers = match cli.workers {
             Some(0) | None => fc.workers.unwrap_or(default_workers).max(1),
             Some(w) => w,
         };
 
-        // Normalize `base = "main"` in config to `main...HEAD` when it's a bare branch name
         let config_range = fc.base.map(|b| {
             if b.contains("..") {
                 b
@@ -192,9 +218,14 @@ impl RunOptions {
             }
         });
 
+        let no_color_env = std::env::var_os("NO_COLOR").is_some();
+        let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
+        let use_color = !cli.no_color && !no_color_env && is_tty;
+
         Ok(Self {
             repo_dir: repo_root,
             range: cli.range.clone().or(config_range),
+            files: cli.files.clone(),
             staged: cli.staged,
             uncommitted: cli.uncommitted,
             max_mutants: cli.max_mutants.or(fc.max_mutants).unwrap_or(40),
@@ -202,6 +233,8 @@ impl RunOptions {
             fail_under: cli.fail_under.or(fc.fail_under),
             fail_on_hollow: cli.fail_on_hollow || fc.fail_on_hollow.unwrap_or(false),
             cmd: cli.cmd.clone().or(fc.cmd),
+            all_tests: cli.all_tests || fc.all_tests.unwrap_or(false),
+            dry_run: cli.dry_run,
             timeout_factor: cli.timeout_factor.or(fc.timeout_factor).unwrap_or(5.0),
             min_timeout_ms: cli.min_timeout_ms.or(fc.min_timeout_ms).unwrap_or(4000),
             baseline_timeout_secs: cli
@@ -209,6 +242,7 @@ impl RunOptions {
                 .or(fc.baseline_timeout_secs)
                 .unwrap_or(120),
             format: cli.format,
+            use_color,
             show_all: cli.all,
             isolated: cli.isolated || fc.isolated.unwrap_or(false),
             no_hollow: cli.no_hollow,
@@ -219,9 +253,11 @@ impl RunOptions {
     pub fn for_mcp(
         dir: PathBuf,
         range: Option<String>,
+        files: Vec<String>,
         max_mutants: Option<usize>,
         cmd: Option<String>,
         fail_under: Option<f64>,
+        dry_run: bool,
     ) -> Result<Self> {
         let start_dir = std::fs::canonicalize(&dir).unwrap_or(dir);
         let repo_root = crate::git::find_repo_root(&start_dir).unwrap_or(start_dir);
@@ -241,6 +277,7 @@ impl RunOptions {
         Ok(Self {
             repo_dir: repo_root,
             range: range.or(config_range),
+            files,
             staged: false,
             uncommitted: false,
             max_mutants: max_mutants.or(fc.max_mutants).unwrap_or(30),
@@ -248,10 +285,13 @@ impl RunOptions {
             fail_under: fail_under.or(fc.fail_under),
             fail_on_hollow: fc.fail_on_hollow.unwrap_or(false),
             cmd: cmd.or(fc.cmd),
+            all_tests: fc.all_tests.unwrap_or(false),
+            dry_run,
             timeout_factor: fc.timeout_factor.unwrap_or(5.0),
             min_timeout_ms: fc.min_timeout_ms.unwrap_or(4000),
             baseline_timeout_secs: fc.baseline_timeout_secs.unwrap_or(120),
             format: OutputFormat::Json,
+            use_color: false,
             show_all: true,
             isolated: fc.isolated.unwrap_or(false),
             no_hollow: false,

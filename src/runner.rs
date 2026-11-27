@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 
 const MAX_CAPTURE_BYTES: usize = 256 * 1024;
 
-/// Track active child process groups so SIGINT/SIGTERM/SIGHUP kills the entire subtree!
 static ACTIVE_PGIDS: OnceLock<Mutex<BTreeSet<i32>>> = OnceLock::new();
 
 fn active_pgids() -> &'static Mutex<BTreeSet<i32>> {
@@ -40,7 +39,6 @@ pub enum ExecPlan {
         args: Vec<String>,
         cwd: PathBuf,
     },
-    /// Compile-once prebuilt test binaries (Rust / Go): execute each binary directly per mutant!
     PrebuiltBinaries {
         label: String,
         binaries: Vec<(PathBuf, Vec<String>, PathBuf)>,
@@ -79,7 +77,6 @@ fn drain_bounded<R: Read + Send + 'static>(mut reader: R) -> std::thread::JoinHa
                         let take = n.min(MAX_CAPTURE_BYTES - collected.len());
                         collected.extend_from_slice(&buf[..take]);
                     }
-                    // Keep draining even after cap so the child process NEVER blocks on a full 64KB pipe!
                 }
             }
         }
@@ -111,7 +108,6 @@ fn run_with_timeout(
     cmd.args(args)
         .current_dir(cwd)
         .env("CI", "1")
-        // Cap inner runner parallelism so N parallel brakecheck workers don't oversubscribe the host
         .env("RUST_TEST_THREADS", "2")
         .env("GOMAXPROCS", "2")
         .stdin(Stdio::null())
@@ -137,7 +133,7 @@ fn run_with_timeout(
                 MutantStatus::CompileError,
                 start.elapsed().as_millis() as u64,
                 format!("spawn error: {e}"),
-            );
+            )
         }
     };
 
@@ -146,7 +142,6 @@ fn run_with_timeout(
         set.insert(pid);
     }
 
-    // Drain stdout & stderr concurrently so noisy test runs (>64KB) never deadlock!
     let out_handle = child.stdout.take().map(drain_bounded);
     let err_handle = child.stderr.take().map(drain_bounded);
 
@@ -199,7 +194,10 @@ pub fn execute_plan(
 ) -> (MutantStatus, u64, String) {
     match plan {
         ExecPlan::Shell {
-            program, args, cwd, ..
+            program,
+            args,
+            cwd,
+            ..
         } => run_with_timeout(Path::new(program), args, cwd, mutant_id, timeout),
         ExecPlan::PrebuiltBinaries { binaries, .. } => {
             let start = Instant::now();
@@ -226,8 +224,6 @@ pub fn execute_plan(
     }
 }
 
-/// Walk up from a changed file to find its nearest sub-project root (e.g. `packages/api/package.json`,
-/// `services/auth/go.mod`, `src-tauri/Cargo.toml`), stopping at `repo_dir`.
 fn find_project_root(repo_dir: &Path, rel_file: &str, family: &str) -> PathBuf {
     let marker = match family {
         "js" => Some("package.json"),
@@ -252,8 +248,6 @@ fn find_project_root(repo_dir: &Path, rel_file: &str, family: &str) -> PathBuf {
     repo_dir.to_path_buf()
 }
 
-/// Group mutants by `(language_family, project_root)` so multi-language repos and monorepos
-/// run every mutant against the exact test runner that owns its file!
 pub fn partition_mutant_groups(
     work_dir: &Path,
     mutants: &[Mutant],
@@ -278,13 +272,13 @@ pub fn partition_mutant_groups(
         .collect()
 }
 
-/// Prepare the fastest execution plan for one `(family, project_root)` mutant group.
 pub fn prepare_plan_for_group(
     work_dir: &Path,
     family: &str,
     project_root: &Path,
     mutants: &[Mutant],
     explicit_cmd: Option<&str>,
+    all_tests: bool,
 ) -> Result<ExecPlan> {
     if let Some(cmd_str) = explicit_cmd {
         return Ok(ExecPlan::Shell {
@@ -307,11 +301,11 @@ pub fn prepare_plan_for_group(
         .collect();
 
     match family {
-        "js" => detect_js_plan(project_root),
-        "python" => detect_python_plan(project_root),
+        "js" => detect_js_plan(work_dir, project_root, &changed_files, all_tests),
+        "python" => detect_python_plan(work_dir, project_root, &changed_files, all_tests),
         "go" => prepare_go_compile_once(work_dir, project_root, &changed_files),
-        "rust" => prepare_rust_compile_once(project_root),
-        _ => detect_python_plan(project_root),
+        "rust" => prepare_rust_compile_once(project_root, all_tests),
+        _ => detect_python_plan(work_dir, project_root, &changed_files, all_tests),
     }
 }
 
@@ -323,7 +317,60 @@ fn bin_name(base: &str) -> String {
     }
 }
 
-fn detect_js_plan(project_root: &Path) -> Result<ExecPlan> {
+fn rel_to_project(work_dir: &Path, project_root: &Path, changed_files: &[String]) -> Vec<String> {
+    changed_files
+        .iter()
+        .map(|f| {
+            let abs = work_dir.join(f);
+            abs.strip_prefix(project_root)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| f.clone())
+        })
+        .collect()
+}
+
+/// Probe `vitest list --related <files>` to check if Vitest finds specific related test files.
+/// Returns `Some(count)` when >= 1 related test is found so big suites (like merge-cafe) run 10x faster!
+fn probe_vitest_related(prog: &str, use_npx: bool, project_root: &Path, rel_files: &[String]) -> Option<usize> {
+    if rel_files.is_empty() || rel_files.len() > 25 {
+        return None;
+    }
+    let mut cmd = Command::new(prog);
+    if use_npx {
+        cmd.arg("vitest");
+    }
+    cmd.args(["list", "--filesOnly", "--related"]);
+    for f in rel_files {
+        cmd.arg(f);
+    }
+    let out = cmd
+        .current_dir(project_root)
+        .env("CI", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let count = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    if count > 0 {
+        Some(count)
+    } else {
+        None
+    }
+}
+
+fn detect_js_plan(
+    work_dir: &Path,
+    project_root: &Path,
+    changed_files: &[String],
+    all_tests: bool,
+) -> Result<ExecPlan> {
     let pkg_raw = std::fs::read_to_string(project_root.join("package.json")).unwrap_or_default();
     let local_vitest = project_root
         .join("node_modules/.bin")
@@ -331,24 +378,39 @@ fn detect_js_plan(project_root: &Path) -> Result<ExecPlan> {
     let local_jest = project_root
         .join("node_modules/.bin")
         .join(bin_name("jest"));
+    let rel_files = rel_to_project(work_dir, project_root, changed_files);
 
     if local_vitest.exists() || pkg_raw.contains("\"vitest\"") {
+        let use_npx = !local_vitest.exists();
+        let prog = if local_vitest.exists() {
+            local_vitest.to_string_lossy().to_string()
+        } else {
+            bin_name("npx")
+        };
+
         let mut args = vec![
             "run".into(),
             "--reporter=dot".into(),
             "--bail=1".into(),
             "--maxWorkers=2".into(),
         ];
-        let prog = if local_vitest.exists() {
-            local_vitest.to_string_lossy().to_string()
-        } else {
-            bin_name("npx")
-        };
-        if !local_vitest.exists() {
+
+        let mut label = "vitest".to_string();
+        if !all_tests
+            && let Some(related_cnt) = probe_vitest_related(&prog, use_npx, project_root, &rel_files)
+        {
+            args.push("--related".into());
+            for f in &rel_files {
+                args.push(f.clone());
+            }
+            label = format!("vitest --related ({related_cnt} file(s))");
+        }
+
+        if use_npx {
             args.insert(0, "vitest".into());
         }
         return Ok(ExecPlan::Shell {
-            label: "vitest".into(),
+            label,
             program: prog,
             args,
             cwd: project_root.to_path_buf(),
@@ -356,17 +418,27 @@ fn detect_js_plan(project_root: &Path) -> Result<ExecPlan> {
     }
 
     if local_jest.exists() || pkg_raw.contains("\"jest\"") {
+        let use_npx = !local_jest.exists();
         let prog = if local_jest.exists() {
             local_jest.to_string_lossy().to_string()
         } else {
             bin_name("npx")
         };
         let mut args = vec!["--bail".into(), "--silent".into(), "--maxWorkers=2".into()];
-        if !local_jest.exists() {
+        let mut label = "jest".to_string();
+        if !all_tests && !rel_files.is_empty() && rel_files.len() <= 25 {
+            args.push("--findRelatedTests".into());
+            args.push("--passWithNoTests".into());
+            for f in &rel_files {
+                args.push(f.clone());
+            }
+            label = "jest --findRelatedTests".to_string();
+        }
+        if use_npx {
             args.insert(0, "jest".into());
         }
         return Ok(ExecPlan::Shell {
-            label: "jest".into(),
+            label,
             program: prog,
             args,
             cwd: project_root.to_path_buf(),
@@ -382,7 +454,6 @@ fn detect_js_plan(project_root: &Path) -> Result<ExecPlan> {
         });
     }
 
-    // If package.json defines a real "test" script (not npm's default placeholder), use `npm test`
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&pkg_raw)
         && let Some(test_script) = val.pointer("/scripts/test").and_then(|v| v.as_str())
         && !test_script.contains("no test specified")
@@ -403,8 +474,110 @@ fn detect_js_plan(project_root: &Path) -> Result<ExecPlan> {
     })
 }
 
-fn detect_python_plan(project_root: &Path) -> Result<ExecPlan> {
-    // Prefer `python -m pytest` over bare `pytest` so the repo root (`cwd`) is always on sys.path.
+/// Find Python test files matching changed module stems when a repo has a large test suite (>12 test files).
+fn find_related_python_tests(project_root: &Path, changed_files: &[String]) -> Option<Vec<String>> {
+    let mut all_test_files = Vec::new();
+    fn scan(root: &Path, dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        if depth > 4 {
+            return;
+        }
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                let name = e.file_name().to_string_lossy().to_string();
+                if p.is_dir() {
+                    if !matches!(
+                        name.as_str(),
+                        ".git" | ".venv" | "venv" | "__pycache__" | "node_modules" | "target"
+                    ) {
+                        scan(root, &p, depth + 1, out);
+                    }
+                } else if name.ends_with(".py")
+                    && (name.starts_with("test_") || name.ends_with("_test.py"))
+                {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    scan(project_root, project_root, 0, &mut all_test_files);
+    if all_test_files.len() <= 12 {
+        return None;
+    }
+
+    let stems: Vec<String> = changed_files
+        .iter()
+        .filter_map(|f| {
+            Path::new(f)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| *s != "__init__")
+                .map(String::from)
+        })
+        .collect();
+    if stems.is_empty() {
+        return None;
+    }
+
+    let mut matched = Vec::new();
+    for tf in &all_test_files {
+        let fname = tf
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let name_hit = stems.iter().any(|st| fname.contains(st));
+        let import_hit = if !name_hit {
+            std::fs::read_to_string(tf)
+                .map(|body| stems.iter().any(|st| body.contains(st)))
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if name_hit || import_hit {
+            if let Ok(rel) = tf.strip_prefix(project_root) {
+                matched.push(rel.to_string_lossy().to_string());
+            }
+        }
+    }
+
+    if !matched.is_empty() && matched.len() < all_test_files.len() {
+        matched.sort();
+        Some(matched)
+    } else {
+        None
+    }
+}
+
+fn detect_python_plan(
+    _work_dir: &Path,
+    project_root: &Path,
+    changed_files: &[String],
+    all_tests: bool,
+) -> Result<ExecPlan> {
+    let related = if all_tests {
+        None
+    } else {
+        find_related_python_tests(project_root, changed_files)
+    };
+
+    let build_pytest = |prog: String, base_label: String| -> ExecPlan {
+        let mut args = vec!["-m".into(), "pytest".into(), "-q".into(), "-x".into()];
+        let label = if let Some(ref rel) = related {
+            for f in rel {
+                args.push(f.clone());
+            }
+            format!("{base_label} ({} matched file(s))", rel.len())
+        } else {
+            base_label
+        };
+        ExecPlan::Shell {
+            label,
+            program: prog,
+            args,
+            cwd: project_root.to_path_buf(),
+        }
+    };
+
     for venv_py in [
         ".venv/bin/python",
         ".venv/Scripts/python.exe",
@@ -421,12 +594,10 @@ fn detect_python_plan(project_root: &Path) -> Result<ExecPlan> {
                 .map(|s| s.success())
                 .unwrap_or(false);
             if has_pytest {
-                return Ok(ExecPlan::Shell {
-                    label: format!("{venv_py} -m pytest"),
-                    program: p.to_string_lossy().to_string(),
-                    args: vec!["-m".into(), "pytest".into(), "-q".into(), "-x".into()],
-                    cwd: project_root.to_path_buf(),
-                });
+                return Ok(build_pytest(
+                    p.to_string_lossy().to_string(),
+                    format!("{venv_py} -m pytest"),
+                ));
             }
         }
     }
@@ -444,20 +615,10 @@ fn detect_python_plan(project_root: &Path) -> Result<ExecPlan> {
         .map(|s| s.success())
         .unwrap_or(false);
     if has_pytest {
-        return Ok(ExecPlan::Shell {
-            label: format!("{py} -m pytest"),
-            program: py.into(),
-            args: vec!["-m".into(), "pytest".into(), "-q".into(), "-x".into()],
-            cwd: project_root.to_path_buf(),
-        });
+        return Ok(build_pytest(py.into(), format!("{py} -m pytest")));
     }
 
-    let mut args = vec![
-        "-m".into(),
-        "unittest".into(),
-        "discover".into(),
-        "-f".into(),
-    ];
+    let mut args = vec!["-m".into(), "unittest".into(), "discover".into(), "-f".into()];
     if project_root.join("tests").is_dir() {
         args.push("-s".into());
         args.push("tests".into());
@@ -470,7 +631,6 @@ fn detect_python_plan(project_root: &Path) -> Result<ExecPlan> {
     })
 }
 
-/// Compile Go test binaries ONCE per affected package using `go test -c`.
 fn prepare_go_compile_once(
     work_dir: &Path,
     project_root: &Path,
@@ -538,11 +698,31 @@ fn prepare_go_compile_once(
     })
 }
 
-/// Compile Rust test binaries ONCE via `cargo test --no-run --message-format=json`,
-/// running each binary from its package manifest directory so relative fixtures work in workspaces!
-fn prepare_rust_compile_once(project_root: &Path) -> Result<ExecPlan> {
+/// Extract `[package] name = "..."` from a Cargo.toml so workspace member runs only build that crate (`-p <pkg>`).
+fn read_cargo_package_name(project_root: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(project_root.join("Cargo.toml")).ok()?;
+    let val: toml::Value = toml::from_str(&raw).ok()?;
+    val.get("package")?
+        .get("name")?
+        .as_str()
+        .map(String::from)
+}
+
+fn prepare_rust_compile_once(project_root: &Path, all_tests: bool) -> Result<ExecPlan> {
+    let pkg_name = if all_tests {
+        None
+    } else {
+        read_cargo_package_name(project_root)
+    };
+
+    let mut args = vec!["test", "--no-run", "--message-format=json"];
+    if let Some(ref name) = pkg_name {
+        args.push("-p");
+        args.push(name);
+    }
+
     let out = Command::new("cargo")
-        .args(["test", "--no-run", "--message-format=json"])
+        .args(&args)
         .current_dir(project_root)
         .output()
         .context("run cargo test --no-run")?;
@@ -550,7 +730,6 @@ fn prepare_rust_compile_once(project_root: &Path) -> Result<ExecPlan> {
     let stdout_str = String::from_utf8_lossy(&out.stdout);
 
     if !out.status.success() {
-        // Extract rendered compiler error messages from JSON stdout (stderr only has cargo's summary!)
         let mut rendered_errors = Vec::new();
         for line in stdout_str.lines() {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(line)
@@ -577,8 +756,9 @@ fn prepare_rust_compile_once(project_root: &Path) -> Result<ExecPlan> {
                 .pointer("/profile/test")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if is_test && let Some(exe) = val.get("executable").and_then(|e| e.as_str()) {
-                // Run test binary from its owning Cargo.toml directory (matches `cargo test` CWD in workspaces!)
+            if is_test
+                && let Some(exe) = val.get("executable").and_then(|e| e.as_str())
+            {
                 let pkg_dir = val
                     .get("manifest_path")
                     .and_then(|m| m.as_str())
@@ -599,14 +779,18 @@ fn prepare_rust_compile_once(project_root: &Path) -> Result<ExecPlan> {
         });
     }
 
+    let label = match pkg_name {
+        Some(n) => format!("cargo test -p {n} (compiled once: {} bin)", binaries.len()),
+        None => format!("cargo test (compiled once: {} bin)", binaries.len()),
+    };
+
     Ok(ExecPlan::PrebuiltBinaries {
-        label: format!("cargo test (compiled once: {} bin)", binaries.len()),
+        label,
         binaries,
         _keepalive_dir: None,
     })
 }
 
-/// Run baseline check, then execute all mutants across a bounded parallel thread pool.
 pub fn run_mutants(
     plan: &ExecPlan,
     mutants: &[Mutant],
@@ -615,11 +799,8 @@ pub fn run_mutants(
     min_timeout_ms: u64,
     baseline_timeout_secs: u64,
 ) -> Result<(u64, Vec<MutantOutcome>)> {
-    let (base_status, base_ms, base_out) = execute_plan(
-        plan,
-        None,
-        Duration::from_secs(baseline_timeout_secs.max(5)),
-    );
+    let (base_status, base_ms, base_out) =
+        execute_plan(plan, None, Duration::from_secs(baseline_timeout_secs.max(5)));
     if base_status != MutantStatus::Survived {
         let tail: String = base_out
             .chars()

@@ -4,15 +4,9 @@ Brake-check your tests before you ship.
 
 `brakecheck` is a fast, single-binary, zero-config diff mutation tester and test-integrity gate for **TypeScript / JavaScript**, **Python**, **Go**, and **Rust**.
 
-When a coding agent (or a human) opens a PR with "all tests pass", `brakecheck` deliberately breaks only the logic changed in the git diff, re-runs your tests in seconds, and shows you every guard, return value, side-effect call, or boundary check whose removal left the test suite green.
+When a coding agent (or a teammate) opens a PR with "all tests pass", `brakecheck` deliberately breaks only the logic changed in the git diff, re-runs the affected tests in seconds, and shows you every guard, return value, side-effect call, or boundary check whose removal left the test suite green.
 
-In the same pass, it audits changed test files for coverage theater and test tampering: zero-assertion tests, weak-only assertions (`toBeDefined`, `not.toThrow`), mock-only tests, empty `catch` blocks, newly skipped/focused tests (`.skip`, `.only`, `#[ignore]`, `t.Skip`), and deleted tests or deleted test files.
-
-## Install from source
-
-```bash
-cargo install --locked --path .
-```
+In the same pass, it audits changed test files for coverage theater and test tampering: zero-assertion tests, weak-only assertions (`toBeDefined`, `not.toThrow`), mock-only tests, empty `catch` blocks, newly skipped or focused tests (`.skip`, `.only`, `#[ignore]`, `t.Skip`), and deleted tests or deleted test files.
 
 ## Try it in 3 seconds
 
@@ -22,29 +16,49 @@ brakecheck --demo
 
 Spins up a temporary repository with a simulated refund-approval diff and weak tests, breaks the changed guards one by one, and prints the live report.
 
+## Install
+
+```bash
+# Build from source (requires Rust toolchain)
+cargo install --locked --path .
+
+# Or download a prebuilt binary (once tagged releases are published)
+curl -fsSL https://raw.githubusercontent.com/btsouth/brakecheck/main/scripts/install.sh | bash
+```
+
 ## Quick start
 
 ```bash
-# Auto-detects git diff, language, and test runner
+# Auto-detects git diff, language, and affected test runner
 brakecheck
+
+# Preview planned mutants and hollow-test findings without touching files or running tests
+brakecheck --dry-run
 
 # Check a specific PR range and enforce an 80% score gate
 brakecheck main...HEAD --fail-under 80 --fail-on-hollow
+
+# Audit specific critical files directly (no git diff needed)
+brakecheck --files src/auth.ts,src/billing.ts
 
 # Output Markdown for a PR comment or SARIF for GitHub Code Scanning
 brakecheck main...HEAD --format markdown
 brakecheck main...HEAD --format sarif > brakecheck.sarif
 
-# Override the test runner explicitly
-brakecheck HEAD~1..HEAD --cmd "python3 -m pytest -q"
+# Run the entire test suite instead of targeting affected tests/crates
+brakecheck --all-tests
 ```
 
-## Connect to coding agents (MCP)
+## Connect to coding agents (MCP + Agent Skill)
 
-`brakecheck mcp` runs a stdio JSON-RPC 2.0 MCP server exposing `verify_diff_tests` and `audit_tests`, so Claude Code, Codex, Cursor, OpenCode, and T3 Code can check their own tests and fix surviving gaps before handing work back.
+`brakecheck mcp` runs a stdio JSON-RPC 2.0 MCP server exposing `verify_diff_tests` and `audit_tests`, so Claude Code, Codex, Cursor, OpenCode, and T3 Code can check their own tests and kill surviving mutants before saying "done".
 
 ```bash
+# Print MCP config JSON
 brakecheck init --mcp
+
+# Write .agents/skills/brakecheck/SKILL.md so coding agents know the loop
+brakecheck init --skill
 ```
 
 ```json
@@ -58,12 +72,39 @@ brakecheck init --mcp
 }
 ```
 
+## Suppressing intentional or equivalent mutants
+
+`brakecheck` respects inline suppression comments on the same line or the immediately preceding line across all 4 languages (plus existing `#[mutants::skip]` and `# pragma: no mutate` pragmas):
+
+```ts
+// brakecheck:ignore
+if (cache.has(key)) return cache.get(key);
+```
+
+```python
+if not items:  # brakecheck:ignore
+    return []
+```
+
+Add `// brakecheck:ignore-file` (or `# brakecheck:ignore-file`) near the top of a file to skip it entirely.
+
 ## How it stays fast and safe
 
-- **Diff-scoped Tree-sitter AST:** Only executable logic on changed lines is mutated. Comments, imports, type annotations, and logger/tracing calls are skipped deterministically.
-- **High-impact mutations plus boundary/logic flips:** Prioritizes guard deletions (`if (!auth) return 403`), side-effect call deletions, return-value corruptions, branch forcing, boundary/equality/logic flips, and React JSX prop flips. Same-span and nested expression mutants coexist in a single schemata pass.
-- **Compile-once mutant schemata:** Instruments changed files once behind an environment switch (`__BC_M`). Rust (`cargo test --no-run`) and Go (`go test -c`) compile once and run the prebuilt test binary per mutant in parallel. Multi-language repos and workspace monorepos run each changed file against its own sub-project runner.
-- **Crash-safe in-place restore:** Acquires an exclusive lock (`.brakecheck/lock`), saves backups in `.brakecheck/backups/` with content hashes in `.brakecheck/journal.json`, restores atomically on normal exit, panic, `SIGINT`, `SIGTERM`, and `SIGHUP`, and refuses to clobber files edited externally during a run. Pass `--isolated` to run in a temp shadow workspace instead.
+- **Diff-scoped Tree-sitter AST:** Parses TS/TSX/JS/JSX, Python, Go, and Rust natively. Skips comments, imports, type annotations, logger/tracing calls, `const fn` / `#![no_std]`, and platform `cfg!(...)` guards.
+- **High-impact mutations plus boundary/logic flips:** Guard deletions (`if (!auth) return 403`), side-effect call deletions, return-value corruptions, branch forcing, boundary/equality/logic flips, and React JSX prop flips. Same-span and nested mutants coexist in a single schemata pass.
+- **Compile-once schemata + affected-test targeting:** Instruments changed files once behind `__BC_M`. Uses `vitest --related`, `jest --findRelatedTests`, matched `pytest` files, `go test -c` per package, and `cargo test --no-run -p <crate>` so large repos stay fast.
+- **Automatic compile-error quarantine:** If an edge-case mutant breaks compilation or strict type-checking while uninstrumented code passes, `brakecheck` bisects and marks only the unviable mutant as `unviable` instead of aborting the run.
+- **Crash-safe in-place restore:** Acquires `.brakecheck/lock`, saves backups with SHA-256 hashes in `.brakecheck/journal.json`, preserves executable file permissions, restores atomically on normal exit, panic, `SIGINT`, `SIGTERM`, and `SIGHUP`, and refuses to clobber files edited externally mid-run. Pass `--isolated` to use a temp shadow workspace instead.
+
+## Honest comparison
+
+| Capability | `brakecheck` | StrykerJS / `mutmut` | `cargo-mutants` | Static linters |
+|---|---|---|---|---|
+| **Languages** | TS/JS, Python, Go, Rust | Single language | Rust only | Varies |
+| **Scope** | Git diff or `--files` (seconds) | Full repo or incremental | Full crate or `--in-diff` | Static only |
+| **Hollow-test & skip/delete tampering audit** | Yes | No | No | Partial |
+| **Closed-loop agent MCP + Skill** | Yes | No | No | No |
+| **Where alternatives win** | Fast diff & PR feedback loop | Deeper whole-repo operator catalog for one language | Deep Rust-specific type/trait mutators across whole crates | Millisecond static checks without running tests |
 
 ## GitHub Actions
 
@@ -80,6 +121,7 @@ base = "main"
 max_mutants = 40
 fail_under = 80
 fail_on_hollow = true
+all_tests = false
 baseline_timeout_secs = 120
 ignore = ["src/generated/", "**/*.stories.tsx"]
 ```

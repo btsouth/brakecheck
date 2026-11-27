@@ -1,12 +1,9 @@
 use crate::config::RunOptions;
 use anyhow::Result;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
-/// Spec-compliant stdio JSON-RPC 2.0 MCP server exposing:
-/// - `verify_diff_tests`: run diff-only AST mutation testing + hollow-test audit
-/// - `audit_tests`: instant static hollow-test & test-tampering check (no test execution)
 pub fn serve_stdio() -> Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -38,7 +35,6 @@ pub fn serve_stdio() -> Result<()> {
         let id = req.get("id").cloned();
         let method = req.get("method").and_then(|m| m.as_str());
 
-        // Notifications (no id) and client responses (id with no method) expect no reply
         let Some(method) = method else {
             continue;
         };
@@ -71,15 +67,17 @@ pub fn serve_stdio() -> Result<()> {
                     "tools": [
                         {
                             "name": "verify_diff_tests",
-                            "description": "Run fast AST diff-only mutation testing and hollow-test auditing on a git repo to prove newly written tests actually catch logic regressions.",
+                            "description": "Run fast AST diff-only mutation testing and hollow-test auditing on a git repo (or explicit files) to prove newly written tests actually catch logic regressions.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
                                     "dir": { "type": "string", "description": "Path to repository root or subdirectory (default: current directory)" },
                                     "range": { "type": "string", "description": "Optional git diff range (e.g. main...HEAD, HEAD~1..HEAD). Auto-detected if omitted." },
+                                    "files": { "type": "array", "items": { "type": "string" }, "description": "Optional explicit file paths to audit instead of git diff" },
                                     "max_mutants": { "type": "integer", "description": "Max mutants to test (default: 30)" },
                                     "cmd": { "type": "string", "description": "Optional test command override" },
-                                    "fail_under": { "type": "number", "description": "Minimum mutation score percentage (e.g. 80)" }
+                                    "fail_under": { "type": "number", "description": "Minimum mutation score percentage (e.g. 80)" },
+                                    "dry_run": { "type": "boolean", "description": "List planned mutants without modifying files or running tests" }
                                 }
                             }
                         },
@@ -156,14 +154,28 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String> {
 
     match name {
         "verify_diff_tests" => {
+            let files: Vec<String> = args
+                .get("files")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
             let max_mutants = args
                 .get("max_mutants")
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize);
             let cmd = args.get("cmd").and_then(|v| v.as_str()).map(String::from);
             let fail_under = args.get("fail_under").and_then(|v| v.as_f64());
+            let dry_run = args
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
-            let opts = RunOptions::for_mcp(dir, range, max_mutants, cmd, fail_under)?;
+            let opts =
+                RunOptions::for_mcp(dir, range, files, max_mutants, cmd, fail_under, dry_run)?;
             let report = crate::run_pipeline(&opts)?;
             Ok(crate::report::render_json(&report))
         }

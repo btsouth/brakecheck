@@ -3,9 +3,7 @@ use crate::report::render_terminal;
 use anyhow::{Context, Result};
 use std::process::Command;
 
-/// Self-contained demo in a temp git repo so anyone can try `brakecheck --demo`
-/// with zero setup and immediately see real surviving guards + hollow tests caught!
-pub fn run_demo() -> Result<()> {
+pub fn run_demo(use_color: bool) -> Result<()> {
     let tmp = tempfile::tempdir().context("create temp demo dir")?;
     let root = tmp.path();
 
@@ -83,6 +81,7 @@ class TestRefunds(unittest.TestCase):
     let opts = RunOptions {
         repo_dir: root.to_path_buf(),
         range: None,
+        files: Vec::new(),
         staged: false,
         uncommitted: true,
         max_mutants: 30,
@@ -90,10 +89,13 @@ class TestRefunds(unittest.TestCase):
         fail_under: Some(80.0),
         fail_on_hollow: true,
         cmd: None,
+        all_tests: false,
+        dry_run: false,
         timeout_factor: 5.0,
         min_timeout_ms: 4000,
         baseline_timeout_secs: 60,
         format: OutputFormat::Terminal,
+        use_color,
         show_all: true,
         isolated: false,
         no_hollow: false,
@@ -101,6 +103,6 @@ class TestRefunds(unittest.TestCase):
     };
 
     let report = crate::run_pipeline(&opts)?;
-    print!("{}", render_terminal(&report, true));
+    print!("{}", render_terminal(&report, true, use_color));
     Ok(())
 }

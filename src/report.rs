@@ -8,12 +8,14 @@ pub struct RunReport {
     pub repo: String,
     pub diff_range: String,
     pub runner: String,
+    pub dry_run: bool,
     pub source_files: usize,
     pub test_files: usize,
     pub total_candidates: usize,
     pub tested: usize,
     pub killed: usize,
     pub timed_out: usize,
+    pub unviable: usize,
     pub survived_count: usize,
     pub score_pct: f64,
     pub baseline_ms: u64,
@@ -39,6 +41,7 @@ pub struct ReportInput {
     pub workers: usize,
     pub fail_under: Option<f64>,
     pub fail_on_hollow: bool,
+    pub dry_run: bool,
 }
 
 impl RunReport {
@@ -57,8 +60,13 @@ impl RunReport {
             workers,
             fail_under,
             fail_on_hollow,
+            dry_run,
         } = input;
-        let tested = outcomes.len();
+
+        let unviable = outcomes
+            .iter()
+            .filter(|o| o.status == MutantStatus::CompileError)
+            .count();
         let killed = outcomes
             .iter()
             .filter(|o| o.status == MutantStatus::Killed)
@@ -74,13 +82,20 @@ impl RunReport {
         let survived_count = survivors.len();
 
         let effective_killed = killed + timed_out;
-        let score_pct = if tested == 0 {
+        let tested = effective_killed + survived_count;
+
+        // Unviable (compile-error quarantined) mutants are excluded from the denominator
+        let score_pct = if tested == 0 || dry_run {
             100.0
         } else {
             ((effective_killed as f64 / tested as f64) * 1000.0).round() / 10.0
         };
 
-        let score_ok = fail_under.map(|min| score_pct >= min).unwrap_or(true);
+        let score_ok = if dry_run {
+            true
+        } else {
+            fail_under.map(|min| score_pct >= min).unwrap_or(true)
+        };
         let hollow_ok = if fail_on_hollow {
             !hollow_findings
                 .iter()
@@ -93,12 +108,14 @@ impl RunReport {
             repo,
             diff_range,
             runner,
+            dry_run,
             source_files,
             test_files,
             total_candidates,
             tested,
             killed: effective_killed,
             timed_out,
+            unviable,
             survived_count,
             score_pct,
             baseline_ms,
@@ -112,133 +129,216 @@ impl RunReport {
     }
 }
 
-pub fn render_terminal(report: &RunReport, show_all: bool) -> String {
+fn c_bold(s: &str, color: bool) -> String {
+    if color { s.bold().to_string() } else { s.to_string() }
+}
+fn c_dim(s: &str, color: bool) -> String {
+    if color { s.dimmed().to_string() } else { s.to_string() }
+}
+fn c_cyan_bold(s: &str, color: bool) -> String {
+    if color { s.bold().cyan().to_string() } else { s.to_string() }
+}
+fn c_red_bold(s: &str, color: bool) -> String {
+    if color { s.red().bold().to_string() } else { s.to_string() }
+}
+fn c_red(s: &str, color: bool) -> String {
+    if color { s.red().to_string() } else { s.to_string() }
+}
+fn c_green_bold(s: &str, color: bool) -> String {
+    if color { s.green().bold().to_string() } else { s.to_string() }
+}
+fn c_green(s: &str, color: bool) -> String {
+    if color { s.green().to_string() } else { s.to_string() }
+}
+fn c_yellow_bold(s: &str, color: bool) -> String {
+    if color { s.yellow().bold().to_string() } else { s.to_string() }
+}
+fn c_cyan(s: &str, color: bool) -> String {
+    if color { s.cyan().to_string() } else { s.to_string() }
+}
+
+pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "\n{} {} {}\n",
-        "brakecheck".bold().cyan(),
-        report.repo.bold(),
-        format!("({})", report.diff_range).dimmed()
+        c_cyan_bold("brakecheck", color),
+        c_bold(&report.repo, color),
+        c_dim(&format!("({})", report.diff_range), color)
     ));
     out.push_str(&format!(
         "  {}   {} source file(s), {} test file(s)\n",
-        "diff".dimmed(),
+        c_dim("diff", color),
         report.source_files,
         report.test_files
     ));
-    out.push_str(&format!(
-        "  {}    {} AST candidates -> {} tested ({})\n",
-        "ast".dimmed(),
-        report.total_candidates,
-        report.tested,
-        report.runner
-    ));
-    out.push_str(&format!(
-        "  {}    {:.2}s total (baseline {}ms, {} workers)\n",
-        "time".dimmed(),
-        report.total_ms as f64 / 1000.0,
-        report.baseline_ms,
-        report.workers
-    ));
 
-    let score_str = format!("{:.1}%", report.score_pct);
-    let score_colored = if report.score_pct >= 80.0 {
-        score_str.green().bold().to_string()
-    } else if report.score_pct >= 50.0 {
-        score_str.yellow().bold().to_string()
-    } else {
-        score_str.red().bold().to_string()
-    };
-
-    out.push_str(&format!(
-        "  {}  {} ({}/{} killed, {} survived)\n",
-        "score".dimmed(),
-        score_colored,
-        report.killed,
-        report.tested,
-        report.survived_count
-    ));
-
-    if report.tested == 0 && report.hollow_findings.is_empty() {
+    if report.dry_run {
         out.push_str(&format!(
-            "\n  {} No executable logic changes found in diff.\n",
-            "OK".green().bold()
-        ));
-        return out;
-    }
-
-    if !report.survivors.is_empty() {
-        out.push_str(&format!(
-            "\n{} {}\n",
-            format!("SURVIVED ({})", report.survivors.len())
-                .yellow()
-                .bold(),
-            "Tests stayed green even after breaking these lines:".dimmed()
-        ));
-        let limit = if show_all {
+            "  {}    {} AST candidates -> {} selected (dry-run: no files modified, no tests executed)\n",
+            c_dim("ast", color),
+            report.total_candidates,
             report.survivors.len()
+        ));
+        if !report.survivors.is_empty() {
+            out.push_str(&format!(
+                "\n{}\n",
+                c_yellow_bold(&format!("PLANNED MUTANTS ({})", report.survivors.len()), color)
+            ));
+            let limit = if show_all {
+                report.survivors.len()
+            } else {
+                20.min(report.survivors.len())
+            };
+            for s in &report.survivors[..limit] {
+                let sev = match s.impact {
+                    Impact::Critical => c_red_bold(s.impact.label(), color),
+                    Impact::High => c_yellow_bold(s.impact.label(), color),
+                    Impact::Medium => c_cyan(s.impact.label(), color),
+                };
+                out.push_str(&format!(
+                    "  {}  {:<14} {}:{}\n        {} {}\n        {} {}\n",
+                    sev,
+                    c_dim(s.kind.as_str(), color),
+                    c_bold(&s.file, color),
+                    s.line,
+                    c_red("-", color),
+                    c_red(&s.original, color),
+                    c_green("+", color),
+                    c_dim(&s.replacement, color)
+                ));
+            }
+        }
+    } else {
+        out.push_str(&format!(
+            "  {}    {} AST candidates -> {} tested ({})\n",
+            c_dim("ast", color),
+            report.total_candidates,
+            report.tested,
+            report.runner
+        ));
+        out.push_str(&format!(
+            "  {}    {:.2}s total (baseline {}ms, {} workers)\n",
+            c_dim("time", color),
+            report.total_ms as f64 / 1000.0,
+            report.baseline_ms,
+            report.workers
+        ));
+
+        if report.tested == 0 {
+            out.push_str(&format!(
+                "  {}  {}\n",
+                c_dim("score", color),
+                c_dim("N/A (no executable logic mutations tested)", color)
+            ));
         } else {
-            12.min(report.survivors.len())
-        };
-        for s in &report.survivors[..limit] {
-            let sev = match s.impact {
-                Impact::Critical => s.impact.label().red().bold().to_string(),
-                Impact::High => s.impact.label().yellow().bold().to_string(),
-                Impact::Medium => s.impact.label().cyan().to_string(),
+            let score_str = format!("{:.1}%", report.score_pct);
+            let score_colored = if report.score_pct >= 80.0 {
+                c_green_bold(&score_str, color)
+            } else if report.score_pct >= 50.0 {
+                c_yellow_bold(&score_str, color)
+            } else {
+                c_red_bold(&score_str, color)
+            };
+            let unviable_note = if report.unviable > 0 {
+                format!(", {} unviable skipped", report.unviable)
+            } else {
+                String::new()
             };
             out.push_str(&format!(
-                "\n  {}  {:<14} {}:{}\n",
-                sev,
-                s.kind.as_str().dimmed(),
-                s.file.bold(),
-                s.line
-            ));
-            out.push_str(&format!("        {} {}\n", "-".red(), s.original.red()));
-            out.push_str(&format!(
-                "        {} {}\n",
-                "+".green(),
-                s.replacement.dimmed()
+                "  {}  {} ({}/{} killed, {} survived{unviable_note})\n",
+                c_dim("score", color),
+                score_colored,
+                report.killed,
+                report.tested,
+                report.survived_count
             ));
         }
-        if !show_all && report.survivors.len() > limit {
+
+        if report.tested == 0 && report.hollow_findings.is_empty() {
             out.push_str(&format!(
-                "\n  {}\n",
-                format!(
-                    "... +{} more survivors (re-run with --all to show every line)",
-                    report.survivors.len() - limit
-                )
-                .dimmed()
+                "\n  {} No executable logic changes found in diff.\n",
+                c_green_bold("OK", color)
             ));
+            return out;
+        }
+
+        if !report.survivors.is_empty() {
+            out.push_str(&format!(
+                "\n{} {}\n",
+                c_yellow_bold(&format!("SURVIVED ({})", report.survivors.len()), color),
+                c_dim("Tests stayed green even after breaking these lines:", color)
+            ));
+            let limit = if show_all {
+                report.survivors.len()
+            } else {
+                12.min(report.survivors.len())
+            };
+            for s in &report.survivors[..limit] {
+                let sev = match s.impact {
+                    Impact::Critical => c_red_bold(s.impact.label(), color),
+                    Impact::High => c_yellow_bold(s.impact.label(), color),
+                    Impact::Medium => c_cyan(s.impact.label(), color),
+                };
+                out.push_str(&format!(
+                    "\n  {}  {:<14} {}:{}\n",
+                    sev,
+                    c_dim(s.kind.as_str(), color),
+                    c_bold(&s.file, color),
+                    s.line
+                ));
+                out.push_str(&format!("        {} {}\n", c_red("-", color), c_red(&s.original, color)));
+                out.push_str(&format!(
+                    "        {} {}\n",
+                    c_green("+", color),
+                    c_dim(&s.replacement, color)
+                ));
+            }
+            if !show_all && report.survivors.len() > limit {
+                out.push_str(&format!(
+                    "\n  {}\n",
+                    c_dim(
+                        &format!(
+                            "... +{} more survivors (re-run with --all to show every line)",
+                            report.survivors.len() - limit
+                        ),
+                        color
+                    )
+                ));
+            }
         }
     }
 
     if report.hollow_findings.is_empty() {
         out.push_str(&format!(
             "\n{} {}\n",
-            "TEST INTEGRITY (0 issues)".green().bold(),
-            "No skipped/deleted tests, assertion-free tests, or swallowed errors in diff.".dimmed()
+            c_green_bold("TEST INTEGRITY (0 issues)", color),
+            c_dim(
+                "No skipped/deleted tests, assertion-free tests, or swallowed errors in diff.",
+                color
+            )
         ));
     } else {
         out.push_str(&format!(
             "\n{}\n",
-            format!("TEST INTEGRITY ({} issue(s))", report.hollow_findings.len())
-                .red()
-                .bold()
+            c_red_bold(
+                &format!("TEST INTEGRITY ({} issue(s))", report.hollow_findings.len()),
+                color
+            )
         ));
         for h in &report.hollow_findings {
             let sev = match h.severity {
-                FindingSeverity::High => h.severity.label().red().bold().to_string(),
-                FindingSeverity::Medium => h.severity.label().yellow().bold().to_string(),
-                FindingSeverity::Low => h.severity.label().dimmed().to_string(),
+                FindingSeverity::High => c_red_bold(h.severity.label(), color),
+                FindingSeverity::Medium => c_yellow_bold(h.severity.label(), color),
+                FindingSeverity::Low => c_dim(h.severity.label(), color),
             };
             out.push_str(&format!(
                 "  {}  {:<18} {}:{} \"{}\"\n        {}\n",
                 sev,
-                h.kind.as_str().dimmed(),
-                h.file.bold(),
+                c_dim(h.kind.as_str(), color),
+                c_bold(&h.file, color),
                 h.line,
                 h.test_name,
-                h.detail.dimmed()
+                c_dim(&h.detail, color)
             ));
         }
     }
@@ -247,14 +347,14 @@ pub fn render_terminal(report: &RunReport, show_all: bool) -> String {
         if report.gate_passed {
             out.push_str(&format!(
                 "\n{} Score {:.1}% meets gate {:.1}%.\n",
-                "PASS".green().bold(),
+                c_green_bold("PASS", color),
                 report.score_pct,
                 min
             ));
         } else {
             out.push_str(&format!(
                 "\n{} Gate failed (score {:.1}%, threshold {:.1}%).\n",
-                "FAIL".red().bold(),
+                c_red_bold("FAIL", color),
                 report.score_pct,
                 min
             ));
@@ -267,6 +367,8 @@ pub fn render_terminal(report: &RunReport, show_all: bool) -> String {
 pub fn render_markdown(report: &RunReport) -> String {
     let status_badge = if !report.gate_passed {
         "FAIL"
+    } else if report.tested == 0 && report.hollow_findings.is_empty() {
+        "N/A"
     } else if report.score_pct >= 80.0 && report.hollow_findings.is_empty() {
         "PASS"
     } else {
@@ -277,14 +379,31 @@ pub fn render_markdown(report: &RunReport) -> String {
     let bar = format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled));
 
     let mut md = String::new();
-    md.push_str(&format!(
-        "## brakecheck · `{status_badge}` · **{:.1}%** (`{}`)\n\n",
-        report.score_pct, report.diff_range
-    ));
-    md.push_str(&format!("`{bar}` **{}/{}** mutants killed · **{}** survived · **{}** hollow/tampering issue(s) · **{:.2}s** (`{}`)\n\n",
-        report.killed, report.tested, report.survived_count, report.hollow_findings.len(),
-        report.total_ms as f64 / 1000.0, report.runner
-    ));
+    if report.tested == 0 {
+        md.push_str(&format!(
+            "## brakecheck · `{status_badge}` · No mutable logic in `{}`\n\n",
+            report.diff_range
+        ));
+    } else {
+        md.push_str(&format!(
+            "## brakecheck · `{status_badge}` · **{:.1}%** (`{}`)\n\n",
+            report.score_pct, report.diff_range
+        ));
+        let unviable_str = if report.unviable > 0 {
+            format!(" · **{}** unviable skipped", report.unviable)
+        } else {
+            String::new()
+        };
+        md.push_str(&format!(
+            "`{bar}` **{}/{}** mutants killed · **{}** survived{unviable_str} · **{}** hollow/tampering issue(s) · **{:.2}s** (`{}`)\n\n",
+            report.killed,
+            report.tested,
+            report.survived_count,
+            report.hollow_findings.len(),
+            report.total_ms as f64 / 1000.0,
+            report.runner
+        ));
+    }
 
     if !report.survivors.is_empty() {
         md.push_str("### Surviving mutations (tests stayed green)\n\n");

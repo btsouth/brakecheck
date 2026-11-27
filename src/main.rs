@@ -18,7 +18,7 @@ fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
 
     if cli.demo {
-        brakecheck::demo::run_demo()?;
+        brakecheck::demo::run_demo(!cli.no_color && std::env::var_os("NO_COLOR").is_none() && std::io::IsTerminal::is_terminal(&std::io::stdout()))?;
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -32,8 +32,9 @@ fn run() -> Result<ExitCode> {
                 github_action,
                 mcp,
                 config,
+                skill,
             } => {
-                brakecheck::init::run_init(&cli.dir, *github_action, *mcp, *config)?;
+                brakecheck::init::run_init(&cli.dir, *github_action, *mcp, *config, *skill)?;
                 return Ok(ExitCode::SUCCESS);
             }
             Commands::Recover { dir } => {
@@ -47,7 +48,7 @@ fn run() -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             Commands::Demo => {
-                brakecheck::demo::run_demo()?;
+                brakecheck::demo::run_demo(!cli.no_color && std::env::var_os("NO_COLOR").is_none() && std::io::IsTerminal::is_terminal(&std::io::stdout()))?;
                 return Ok(ExitCode::SUCCESS);
             }
         }
@@ -57,7 +58,7 @@ fn run() -> Result<ExitCode> {
     let report = brakecheck::run_pipeline(&opts)?;
 
     let rendered = match opts.format {
-        OutputFormat::Terminal => render_terminal(&report, opts.show_all),
+        OutputFormat::Terminal => render_terminal(&report, opts.show_all, opts.use_color),
         OutputFormat::Json => render_json(&report),
         OutputFormat::Markdown => render_markdown(&report),
         OutputFormat::Sarif => render_sarif(&report),

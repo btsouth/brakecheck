@@ -583,3 +583,141 @@ fn fail_on_hollow_blocks_skipped_tests() {
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["hollow_findings"][0]["kind"], "test-skipped");
 }
+
+#[test]
+fn inline_suppression_dry_run_and_explicit_files_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(root.join("pkg/__init__.py"), "").unwrap();
+    std::fs::write(
+        root.join("pkg/rules.py"),
+        "\
+def check(x):
+    # brakecheck:ignore
+    if x == 0:
+        return 0
+    if x < 0:
+        return -1
+    return x
+",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/test_rules.py"),
+        "import unittest\nfrom pkg.rules import check\nclass T(unittest.TestCase):\n    def test_pos(self):\n        self.assertEqual(check(5), 5)\n",
+    )
+    .unwrap();
+
+    // Note: NOT even a git repo! `--files` works standalone without git.
+    let dry = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "pkg/rules.py",
+            "--dry-run",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "stderr: {}", String::from_utf8_lossy(&dry.stderr));
+    let dry_report: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_report["dry_run"], true);
+    let survivors = dry_report["survivors"].as_array().unwrap();
+    // Line 3 (`if x == 0:`) was suppressed by `# brakecheck:ignore`, while line 5 (`if x < 0:`) remains!
+    assert!(!survivors.iter().any(|s| s["line"].as_u64() == Some(3)));
+    assert!(survivors.iter().any(|s| s["line"].as_u64() == Some(5)));
+
+    // Real execution with `--files` (no git repo) catches the untested `x < 0` guard!
+    let real = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "pkg/rules.py",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(real.status.success(), "stderr: {}", String::from_utf8_lossy(&real.stderr));
+    let real_report: serde_json::Value = serde_json::from_slice(&real.stdout).unwrap();
+    assert!(real_report["survived_count"].as_u64().unwrap() >= 1);
+    assert!(!root.join(".brakecheck").exists());
+}
+
+#[test]
+fn no_color_produces_clean_plain_text_output() {
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args(["--demo", "--no-color"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("\x1b["), "found ANSI escape in --no-color output:\n{stdout}");
+}
+
+#[test]
+fn go_compile_once_schemata_catches_untested_guard() {
+    let has_go = StdCmd::new("go")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_go {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("go.mod"), "module example.com/mini\n\ngo 1.21\n").unwrap();
+    std::fs::write(
+        root.join("calc.go"),
+        "package mini\n\nfunc Clamp(x int) int {\n\treturn x\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("calc_test.go"),
+        "package mini\n\nimport \"testing\"\n\nfunc TestClamp(t *testing.T) {\n\tif got := Clamp(5); got != 5 {\n\t\tt.Fatalf(\"got %d\", got)\n\t}\n}\n",
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    let new_go = "\
+package mini
+
+func Clamp(x int) int {
+\tif x < 0 {
+\t\treturn 0
+\t}
+\tif x > 100 {
+\t\treturn 100
+\t}
+\treturn x
+}
+";
+    std::fs::write(root.join("calc.go"), new_go).unwrap();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        report["runner"].as_str().unwrap().contains("compiled once"),
+        "runner: {}",
+        report["runner"]
+    );
+    assert!(report["survived_count"].as_u64().unwrap() >= 2, "report: {report}");
+    assert_eq!(std::fs::read_to_string(root.join("calc.go")).unwrap(), new_go);
+}
