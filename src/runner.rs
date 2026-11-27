@@ -135,9 +135,7 @@ fn run_with_timeout(
         use std::os::windows::process::CommandExt;
         if program == Path::new("cmd") && args.len() == 2 && args[0] == "/C" {
             // Pass the raw command string to `cmd /S /C "..."` without Rust escaping inner quotes.
-            cmd.arg("/S")
-                .arg("/C")
-                .raw_arg(format!("\"{}\"", args[1]));
+            cmd.arg("/S").arg("/C").raw_arg(format!("\"{}\"", args[1]));
         } else {
             cmd.args(args);
         }

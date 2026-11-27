@@ -851,9 +851,8 @@ fn all_unviable_mutants_fail_gate_and_do_not_report_ok_h2() {
 
     // Fails whenever instrumented (`__BC_M` present), passes uninstrumented -> every mutant quarantined!
     let py = if cfg!(windows) { "python" } else { "python3" };
-    let cmd = format!(
-        "{py} -c \"import sys; sys.exit(1 if '__BC_M' in open('app.py').read() else 0)\""
-    );
+    let cmd =
+        format!("{py} -c \"import sys; sys.exit(1 if '__BC_M' in open('app.py').read() else 0)\"");
     let out = Command::cargo_bin("brakecheck")
         .unwrap()
         .args([
