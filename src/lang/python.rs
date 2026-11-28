@@ -514,15 +514,27 @@ fn py_node_contains_assertion(node: Node<'_>, source: &str) -> bool {
     false
 }
 
+fn py_is_helper_call(func_node: Node<'_>, source: &str, helpers: &BTreeSet<String>) -> bool {
+    // Only match bare identifier calls (`helper(...)`) or `self.helper(...)`, NEVER unrelated
+    // module/method calls like `subprocess.run(...)` colliding with a local `def run()`.
+    let ft = node_text(func_node, source);
+    if func_node.kind() == "identifier" {
+        return helpers.contains(ft);
+    }
+    if let Some(method) = ft.strip_prefix("self.")
+        && !method.contains('.')
+    {
+        return helpers.contains(method);
+    }
+    false
+}
+
 fn py_node_calls_helper(node: Node<'_>, source: &str, helpers: &BTreeSet<String>) -> bool {
     if node.kind() == "call"
         && let Some(f) = node.child_by_field_name("function")
+        && py_is_helper_call(f, source, helpers)
     {
-        let ft = node_text(f, source);
-        let method = ft.rsplit('.').next().unwrap_or(ft);
-        if helpers.contains(ft) || helpers.contains(method) {
-            return true;
-        }
+        return true;
     }
     let mut c = node.walk();
     for ch in node.children(&mut c) {
@@ -558,7 +570,7 @@ fn collect_py_assertion_helpers(root: Node<'_>, source: &str) -> BTreeSet<String
             helpers.insert(name.clone());
         }
     }
-    for _ in 0..4 {
+    loop {
         let mut added = false;
         for (name, body) in &funcs {
             if !helpers.contains(name) && py_node_calls_helper(*body, source, &helpers) {
@@ -665,15 +677,36 @@ fn contains_exact_decorator_marker(dt: &str, marker: &str) -> bool {
     false
 }
 
-fn py_decorator_skip_severity(dt: &str) -> Option<FindingSeverity> {
+fn py_call_has_strict_true_kwarg(call_node: Node<'_>, source: &str) -> bool {
+    let Some(args) = call_node.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut c = args.walk();
+    for ch in args.named_children(&mut c) {
+        if ch.kind() == "keyword_argument"
+            && let Some(name) = ch.child_by_field_name("name")
+            && let Some(val) = ch.child_by_field_name("value")
+            && node_text(name, source) == "strict"
+            && val.kind() == "true"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn py_decorator_skip_severity(dec_node: Node<'_>, source: &str) -> Option<FindingSeverity> {
+    let dt = node_text(dec_node, source);
     if contains_exact_decorator_marker(dt, "pytest.mark.skip")
         || contains_exact_decorator_marker(dt, "unittest.skip")
     {
         return Some(FindingSeverity::High);
     }
     if contains_exact_decorator_marker(dt, "pytest.mark.xfail") {
-        let compact: String = dt.chars().filter(|c| !c.is_whitespace()).collect();
-        if compact.contains("strict=True") {
+        if let Some(call) = dec_node.named_child(0)
+            && call.kind() == "call"
+            && py_call_has_strict_true_kwarg(call, source)
+        {
             return None;
         }
         return Some(FindingSeverity::Medium);
@@ -738,7 +771,6 @@ pub fn audit_hollow_tests_detailed(
             "call" => {
                 if let Some(f) = node.child_by_field_name("function") {
                     let ft = node_text(f, source);
-                    let method = ft.rsplit('.').next().unwrap_or(ft);
                     if audit_skips
                         && !now_cond
                         && matches!(
@@ -767,7 +799,7 @@ pub fn audit_hollow_tests_detailed(
                         if is_strong {
                             *strong += 1;
                         }
-                    } else if helpers.contains(ft) || helpers.contains(method) {
+                    } else if py_is_helper_call(f, source, helpers) {
                         *asserts += 1;
                         *strong += 1;
                     }
@@ -832,8 +864,8 @@ pub fn audit_hollow_tests_detailed(
                     let mut dc = parent.walk();
                     for ch in parent.named_children(&mut dc) {
                         if ch.kind() == "decorator" {
-                            let dt = node_text(ch, source);
-                            if audit_skips && let Some(sev) = py_decorator_skip_severity(dt) {
+                            if audit_skips && let Some(sev) = py_decorator_skip_severity(ch, source)
+                            {
                                 skip_sev = Some(match skip_sev {
                                     Some(prev) => prev.min(sev),
                                     None => sev,

@@ -550,8 +550,29 @@ fn is_rust_test_attr(attr_text: &str) -> bool {
         || trimmed.starts_with("test_case::test_case")
 }
 
-/// True if a node contains an explicit assertion macro (used to identify same-file assertion helpers
-/// without mistakenly treating any utility function that happens to call `.unwrap()` as an assertion helper).
+/// True if a node contains an explicit test assertion macro (excluding `debug_assert!`, `panic!`,
+/// and `unreachable!` which are normal production invariants and shouldn't make helpers count as assertions).
+fn rust_has_test_assertion_macro(node: Node<'_>, source: &str) -> bool {
+    if node.kind() == "macro_invocation"
+        && let Some(m) = node.child_by_field_name("macro")
+    {
+        let name = node_text(m, source);
+        let tail = name.rsplit("::").next().unwrap_or(name);
+        if tail.starts_with("assert")
+            || matches!(tail, "check" | "expect" | "proptest" | "quickcheck")
+        {
+            return true;
+        }
+    }
+    let mut cursor = node.walk();
+    for ch in node.children(&mut cursor) {
+        if rust_has_test_assertion_macro(ch, source) {
+            return true;
+        }
+    }
+    false
+}
+
 fn rust_has_explicit_assertion_macro(node: Node<'_>, source: &str) -> bool {
     if node.kind() == "macro_invocation"
         && let Some(m) = node.child_by_field_name("macro")
@@ -603,15 +624,32 @@ fn rust_has_direct_assertion(node: Node<'_>, source: &str) -> bool {
     false
 }
 
+fn rust_is_free_helper_call(func_node: Node<'_>, source: &str, helpers: &BTreeSet<String>) -> bool {
+    // Only match bare identifier calls (`helper(...)`) or `self::helper` / `super::helper`,
+    // NEVER type-associated calls like `Vec::new()` colliding with an unrelated `Foo::new`!
+    match func_node.kind() {
+        "identifier" => helpers.contains(node_text(func_node, source)),
+        "scoped_identifier" => {
+            let txt = node_text(func_node, source);
+            if let Some(rest) = txt
+                .strip_prefix("self::")
+                .or_else(|| txt.strip_prefix("super::"))
+                && !rest.contains("::")
+            {
+                return helpers.contains(rest);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 fn rust_body_calls_any_helper(node: Node<'_>, source: &str, helpers: &BTreeSet<String>) -> bool {
     if node.kind() == "call_expression"
         && let Some(f) = node.child_by_field_name("function")
+        && rust_is_free_helper_call(f, source, helpers)
     {
-        let ft = node_text(f, source);
-        let tail = ft.rsplit("::").next().unwrap_or(ft);
-        if helpers.contains(tail) {
-            return true;
-        }
+        return true;
     }
     let mut c = node.walk();
     for ch in node.children(&mut c) {
@@ -622,10 +660,36 @@ fn rust_body_calls_any_helper(node: Node<'_>, source: &str, helpers: &BTreeSet<S
     false
 }
 
-fn collect_rust_assertion_helpers(root: Node<'_>, source: &str) -> BTreeSet<String> {
+fn is_inside_impl_block(node: Node<'_>) -> bool {
+    let mut cur = node.parent();
+    while let Some(p) = cur {
+        if p.kind() == "impl_item" {
+            return true;
+        }
+        if matches!(p.kind(), "mod_item" | "source_file") {
+            return false;
+        }
+        cur = p.parent();
+    }
+    false
+}
+
+fn collect_rust_assertion_helpers(
+    root: Node<'_>,
+    rel_path: &str,
+    source: &str,
+) -> BTreeSet<String> {
+    let file_is_test = crate::git::is_test_file(rel_path);
     let mut funcs: Vec<(String, Node<'_>)> = Vec::new();
-    fn collect_fns<'a>(node: Node<'a>, source: &str, out: &mut Vec<(String, Node<'a>)>) {
+    fn collect_fns<'a>(
+        node: Node<'a>,
+        source: &str,
+        file_is_test: bool,
+        out: &mut Vec<(String, Node<'a>)>,
+    ) {
         if node.kind() == "function_item"
+            && !is_inside_impl_block(node)
+            && (file_is_test || is_inside_cfg_test_mod(node, source))
             && let Some(name_n) = node.child_by_field_name("name")
             && let Some(body) = node.child_by_field_name("body")
         {
@@ -633,19 +697,19 @@ fn collect_rust_assertion_helpers(root: Node<'_>, source: &str) -> BTreeSet<Stri
         }
         let mut c = node.walk();
         for ch in node.children(&mut c) {
-            collect_fns(ch, source, out);
+            collect_fns(ch, source, file_is_test, out);
         }
     }
-    collect_fns(root, source, &mut funcs);
+    collect_fns(root, source, file_is_test, &mut funcs);
 
     let mut helpers = BTreeSet::new();
     for (name, body) in &funcs {
-        if rust_has_explicit_assertion_macro(*body, source) {
+        if rust_has_test_assertion_macro(*body, source) {
             helpers.insert(name.clone());
         }
     }
-    // Fixed-point propagation for multi-hop assertion helpers (e.g. test -> helper_a -> helper_b -> assert!)
-    for _ in 0..6 {
+    // True fixed-point propagation for multi-hop test assertion helpers inside test modules/files.
+    loop {
         let mut added = false;
         for (name, body) in &funcs {
             if !helpers.contains(name) && rust_body_calls_any_helper(*body, source, &helpers) {
@@ -658,6 +722,48 @@ fn collect_rust_assertion_helpers(root: Node<'_>, source: &str) -> BTreeSet<Stri
         }
     }
     helpers
+}
+
+/// Classify a Rust `attribute_item` AST node for `#[ignore]`, `#[ignore = "reason"]`, or `#[cfg(any())]`,
+/// ignoring comments like `#[ignore /* x */]` inside the attribute.
+fn classify_rust_ignore_attr(attr_item: Node<'_>, source: &str) -> Option<FindingSeverity> {
+    let mut c = attr_item.walk();
+    for ch in attr_item.named_children(&mut c) {
+        if ch.kind() == "attribute" {
+            let mut ac = ch.walk();
+            let mut ident: Option<&str> = None;
+            let mut has_value = false;
+            let mut args_txt: Option<&str> = None;
+            for part in ch.named_children(&mut ac) {
+                match part.kind() {
+                    "identifier" if ident.is_none() => ident = Some(node_text(part, source)),
+                    "token_tree" => args_txt = Some(node_text(part, source)),
+                    "comment" | "line_comment" | "block_comment" => {}
+                    _ => {
+                        if ident.is_some() {
+                            has_value = true;
+                        }
+                    }
+                }
+            }
+            if ident == Some("ignore") {
+                return Some(if has_value {
+                    FindingSeverity::Low
+                } else {
+                    FindingSeverity::High
+                });
+            }
+            if ident == Some("cfg")
+                && let Some(a) = args_txt
+            {
+                let compact: String = a.chars().filter(|ch| !ch.is_whitespace()).collect();
+                if compact == "(any())" {
+                    return Some(FindingSeverity::High);
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn audit_hollow_tests(
@@ -678,7 +784,7 @@ pub fn audit_hollow_tests_detailed(
     let tree = parser
         .parse(source, None)
         .context("failed to parse Rust file for test audit")?;
-    let assertion_helpers = collect_rust_assertion_helpers(tree.root_node(), source);
+    let assertion_helpers = collect_rust_assertion_helpers(tree.root_node(), rel_path, source);
     let mut findings = Vec::new();
     let mut tests_scanned = 0usize;
     let mut inline_test_lines = 0usize;
@@ -689,12 +795,9 @@ pub fn audit_hollow_tests_detailed(
         }
         if node.kind() == "call_expression"
             && let Some(f) = node.child_by_field_name("function")
+            && rust_is_free_helper_call(f, source, helpers)
         {
-            let ft = node_text(f, source);
-            let tail = ft.rsplit("::").next().unwrap_or(ft);
-            if helpers.contains(tail) {
-                return true;
-            }
+            return true;
         }
         let mut cursor = node.walk();
         for ch in node.children(&mut cursor) {
@@ -731,15 +834,11 @@ pub fn audit_hollow_tests_detailed(
                     if attr.contains("should_panic") {
                         is_should_panic = true;
                     }
-                    let compact: String = attr.chars().filter(|c| !c.is_whitespace()).collect();
-                    if compact == "#[ignore]" || compact == "#[cfg(any())]" {
-                        ignore_sev = Some(FindingSeverity::High);
-                    } else if compact.starts_with("#[ignore=") {
-                        // Documented `#[ignore = "reason"]` (benchmarks, manual/live tests) is Low
-                        // rather than HIGH so opt-in tests don't break whole-repo `--fail-on-hollow`.
-                        if ignore_sev.is_none() {
-                            ignore_sev = Some(FindingSeverity::Low);
-                        }
+                    if let Some(sev) = classify_rust_ignore_attr(sib, source) {
+                        ignore_sev = Some(match ignore_sev {
+                            Some(prev) => prev.min(sev),
+                            None => sev,
+                        });
                     }
                     prev = sib.prev_sibling();
                 } else if matches!(sib.kind(), "line_comment" | "block_comment") {

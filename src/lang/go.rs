@@ -462,11 +462,93 @@ pub fn audit_hollow_tests_detailed(
         false
     }
 
-    /// Standard Go subprocess test helper pattern (`GO_WANT_HELPER_PROCESS` / `os.Getenv` + `os.Exit`),
-    /// invoked via `exec.Command(os.Args[0], "-test.run=^Test...Helper$")`.
+    fn go_node_calls_fn(node: Node<'_>, source: &str, target: &str) -> bool {
+        if node.kind() == "func_literal" {
+            return false;
+        }
+        if node.kind() == "call_expression"
+            && let Some(f) = node.child_by_field_name("function")
+            && node_text(f, source) == target
+        {
+            return true;
+        }
+        let mut c = node.walk();
+        for ch in node.children(&mut c) {
+            if go_node_calls_fn(ch, source, target) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn go_node_has_return(node: Node<'_>) -> bool {
+        if node.kind() == "func_literal" {
+            return false;
+        }
+        if node.kind() == "return_statement" {
+            return true;
+        }
+        let mut c = node.walk();
+        for ch in node.children(&mut c) {
+            if go_node_has_return(ch) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn go_has_getenv_return_guard(node: Node<'_>, source: &str) -> bool {
+        if node.kind() == "func_literal" {
+            return false;
+        }
+        if node.kind() == "if_statement" {
+            let init_or_cond_has_getenv = node
+                .child_by_field_name("initializer")
+                .is_some_and(|n| go_node_calls_fn(n, source, "os.Getenv"))
+                || node
+                    .child_by_field_name("condition")
+                    .is_some_and(|n| go_node_calls_fn(n, source, "os.Getenv"));
+            let cons_returns = node
+                .child_by_field_name("consequence")
+                .is_some_and(go_node_has_return);
+            if init_or_cond_has_getenv && cons_returns {
+                return true;
+            }
+        }
+        // Also support `marker := os.Getenv(...); if marker == "" { return }`
+        let mut c = node.walk();
+        let children: Vec<Node<'_>> = node.named_children(&mut c).collect();
+        let mut getenv_vars: BTreeSet<String> = BTreeSet::new();
+        for ch in &children {
+            if matches!(ch.kind(), "short_var_declaration" | "var_declaration")
+                && go_node_calls_fn(*ch, source, "os.Getenv")
+                && let Some(lhs) = ch.child_by_field_name("left")
+            {
+                getenv_vars.insert(node_text(lhs, source).trim().to_string());
+            } else if ch.kind() == "if_statement"
+                && !getenv_vars.is_empty()
+                && let Some(cond) = ch.child_by_field_name("condition")
+                && let Some(cons) = ch.child_by_field_name("consequence")
+                && go_node_has_return(cons)
+            {
+                let cond_txt = node_text(cond, source);
+                if getenv_vars.iter().any(|v| cond_txt.contains(v.as_str())) {
+                    return true;
+                }
+            }
+        }
+        for ch in children {
+            if go_has_getenv_return_guard(ch, source) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Standard Go subprocess test helper pattern (`GO_WANT_HELPER_PROCESS`), matched via AST:
+    /// an `if` guard on `os.Getenv(...)` that returns early, plus a real `os.Exit(...)` call.
     fn is_go_subprocess_helper(body: Node<'_>, source: &str) -> bool {
-        let txt = node_text(body, source);
-        txt.contains("os.Exit(") && txt.contains("os.Getenv(")
+        go_has_getenv_return_guard(body, source) && go_node_calls_fn(body, source, "os.Exit")
     }
 
     fn has_unconditional_go_skip(
@@ -476,6 +558,11 @@ pub fn audit_hollow_tests_detailed(
         inside_cond: bool,
         saw_return: &mut bool,
     ) -> bool {
+        // Never descend into closures or `defer func() { ... }()` — returns inside closures
+        // do not exit the enclosing test function!
+        if node.kind() == "func_literal" {
+            return false;
+        }
         if node.kind() == "return_statement" {
             *saw_return = true;
             return false;

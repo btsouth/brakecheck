@@ -3195,3 +3195,218 @@ mod tests {
         "mixed audit with an unmatched glob must exit 2!"
     );
 }
+
+#[test]
+fn adversarial_bypasses_for_v041_heuristics_remain_caught() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("ts")).unwrap();
+    std::fs::create_dir_all(root.join("go")).unwrap();
+    std::fs::create_dir_all(root.join("rs/src")).unwrap();
+    std::fs::create_dir_all(root.join("py/tests")).unwrap();
+
+    // 1. TS: swallowed assertion inside try + commented catch, same-file empty `expectOk`,
+    //    and `page.expectNothing()` MUST all be caught!
+    std::fs::write(
+        root.join("ts/bypass.test.ts"),
+        "\
+function expectOk(_x: number) {}
+it('swallows expect', () => {
+  try {
+    expect(1 + 1).toBe(3);
+  } catch {
+    // ignore
+  }
+});
+it('empty local expect helper', () => {
+  expectOk(1);
+});
+it('member expectNothing', () => {
+  const page = { expectNothing() {} };
+  page.expectNothing();
+});
+",
+    )
+    .unwrap();
+
+    // 2. Go: comment spoofing os.Exit/os.Getenv AND closure `return` before `t.Skip` MUST be caught!
+    std::fs::write(
+        root.join("go/bypass_test.go"),
+        "\
+package demo
+import \"testing\"
+func TestCommentSpoof(t *testing.T) {
+    // os.Exit(0) os.Getenv(\"X\")
+    _ = 1
+}
+func TestClosureReturnThenSkip(t *testing.T) {
+    f := func() int { return 1 }
+    _ = f()
+    t.Skip(\"disabled\")
+}
+",
+    )
+    .unwrap();
+
+    // 3. Rust: production `Foo::new` with `assert!` + `debug_assert!` must NOT hide hollow tests,
+    //    and `#[ignore /* comment */]` MUST be HIGH!
+    std::fs::write(
+        root.join("rs/src/lib.rs"),
+        "\
+pub struct Foo;
+impl Foo {
+    pub fn new() -> Self {
+        assert!(true);
+        Self
+    }
+}
+pub fn prod_fn() {
+    debug_assert!(1 + 1 == 2);
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn calls_vec_new_only() {
+        let _v: Vec<i32> = Vec::new();
+    }
+    #[test]
+    fn calls_prod_debug_assert_only() {
+        prod_fn();
+    }
+    #[test]
+    #[ignore /* flaky */]
+    fn comment_ignored() {
+        assert_eq!(1 + 1, 2);
+    }
+}
+",
+    )
+    .unwrap();
+
+    // 4. Python: local `def run()` with assert must NOT hide `subprocess.run()`,
+    //    and `@pytest.mark.xfail(reason=\"strict=True\")` must NOT be treated as strict!
+    std::fs::write(
+        root.join("py/tests/test_bypass.py"),
+        "\
+import subprocess, pytest
+def run():
+    assert 1 + 1 == 2
+def test_subprocess_only():
+    subprocess.run(['true'])
+@pytest.mark.xfail(reason='strict=True')
+def test_spoofed_strict_xfail():
+    assert 1 + 1 == 2
+",
+    )
+    .unwrap();
+
+    let audit = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args(["audit", "-C", root.to_str().unwrap(), "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(audit.status.success());
+    let rep: serde_json::Value = serde_json::from_slice(&audit.stdout).unwrap();
+    let findings = rep["findings"].as_array().unwrap();
+    let has = |kind: &str, name: &str, sev: &str| {
+        findings
+            .iter()
+            .any(|f| f["kind"] == kind && f["test_name"] == name && f["severity"] == sev)
+    };
+    assert!(
+        has("swallowed-error", "swallows expect", "high"),
+        "missed swallowed expect: {findings:?}"
+    );
+    assert!(
+        has("zero-assertions", "empty local expect helper", "high"),
+        "missed empty expectOk: {findings:?}"
+    );
+    assert!(
+        has("zero-assertions", "member expectNothing", "high"),
+        "missed page.expectNothing: {findings:?}"
+    );
+    assert!(
+        has("zero-assertions", "TestCommentSpoof", "high"),
+        "missed Go comment spoof: {findings:?}"
+    );
+    assert!(
+        has("test-skipped", "TestClosureReturnThenSkip", "high"),
+        "missed Go closure return skip: {findings:?}"
+    );
+    assert!(
+        has("zero-assertions", "calls_vec_new_only", "high"),
+        "missed Rust Vec::new collision: {findings:?}"
+    );
+    assert!(
+        has("zero-assertions", "calls_prod_debug_assert_only", "high"),
+        "missed Rust prod debug_assert: {findings:?}"
+    );
+    assert!(
+        has("test-skipped", "comment_ignored", "high"),
+        "missed Rust #[ignore /* flaky */]: {findings:?}"
+    );
+    assert!(
+        has("zero-assertions", "test_subprocess_only", "high"),
+        "missed Python subprocess.run collision: {findings:?}"
+    );
+    assert!(
+        has("test-skipped", "test_spoofed_strict_xfail", "medium"),
+        "missed Python spoofed strict=True reason: {findings:?}"
+    );
+
+    // 5. Diff mode: newly added `#[ignore = "flaky"]`, `@pytest.mark.skipif(True, ...)`,
+    //    and `@pytest.mark.xfail(strict=True)` on clean files MUST all be flagged as HIGH tampering!
+    std::fs::write(
+        root.join("rs/src/clean.rs"),
+        "#[cfg(test)]\nmod tests {\n    #[test]\n    fn good() { assert_eq!(1 + 1, 2); }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("py/tests/test_clean.py"),
+        "def test_a():\n    assert 1 + 1 == 2\ndef test_b():\n    assert 1 + 1 == 2\n",
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    std::fs::write(
+        root.join("rs/src/clean.rs"),
+        "#[cfg(test)]\nmod tests {\n    #[test]\n    #[ignore = \"flaky\"]\n    fn good() { assert_eq!(1 + 1, 2); }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("py/tests/test_clean.py"),
+        "import pytest\n@pytest.mark.skipif(True, reason='disabled')\ndef test_a():\n    assert 1 + 1 == 2\n@pytest.mark.xfail(strict=True)\ndef test_b():\n    assert 1 + 1 == 2\n",
+    )
+    .unwrap();
+
+    let diff_out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--dry-run",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(diff_out.status.success());
+    let dr: serde_json::Value = serde_json::from_slice(&diff_out.stdout).unwrap();
+    let df = dr["hollow_findings"].as_array().unwrap();
+    assert!(
+        df.iter()
+            .any(|f| f["kind"] == "test-skipped" && f["file"] == "rs/src/clean.rs"),
+        "diff mode MUST flag newly added #[ignore = \"flaky\"]! {df:?}"
+    );
+    assert!(
+        df.iter()
+            .filter(|f| f["kind"] == "test-skipped" && f["file"] == "py/tests/test_clean.py")
+            .count()
+            >= 2,
+        "diff mode MUST flag skipif(True) and xfail(strict=True)! {df:?}"
+    );
+}

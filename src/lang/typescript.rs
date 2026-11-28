@@ -584,25 +584,29 @@ const DIRECT_ASSERT_FNS: &[&str] = &[
     "fail",
 ];
 
-fn is_imported_assertion_helper_name(fn_txt: &str) -> bool {
-    let tail = fn_txt.rsplit('.').next().unwrap_or(fn_txt);
-    if matches!(tail, "expectTypeOf" | "expectType" | "assertType") {
+fn is_imported_assertion_helper_name(fn_txt: &str, local_defs: &BTreeSet<String>) -> bool {
+    // Only bare identifiers NOT defined in this file (e.g. `import { expectNoAccessibilityViolations }`).
+    // Never match member calls like `page.expectNothing()` or same-file empty `function expectOk() {}`!
+    if fn_txt.contains('.') || local_defs.contains(fn_txt) {
         return false;
     }
-    let starts_expect_helper = tail
+    if matches!(fn_txt, "expectTypeOf" | "expectType" | "assertType") {
+        return false;
+    }
+    let starts_expect_helper = fn_txt
         .strip_prefix("expect")
         .and_then(|r| r.chars().next())
         .is_some_and(|c| c.is_ascii_uppercase());
-    let starts_assert_helper = tail
+    let starts_assert_helper = fn_txt
         .strip_prefix("assert")
         .and_then(|r| r.chars().next())
         .is_some_and(|c| c.is_ascii_uppercase());
     starts_expect_helper || starts_assert_helper
 }
 
-fn is_direct_assert_call(fn_txt: &str) -> bool {
+fn is_direct_assert_call(fn_txt: &str, local_defs: &BTreeSet<String>) -> bool {
     DIRECT_ASSERT_FNS.contains(&fn_txt)
-        || is_imported_assertion_helper_name(fn_txt)
+        || is_imported_assertion_helper_name(fn_txt, local_defs)
         || fn_txt.starts_with("assert.")
         || fn_txt.starts_with("sinon.assert.")
         || fn_txt == "fc.assert"
@@ -650,6 +654,7 @@ fn node_contains_any_assertion_or_helper(
     node: Node<'_>,
     source: &str,
     helpers: &BTreeSet<String>,
+    local_defs: &BTreeSet<String>,
 ) -> bool {
     if node.kind() == "call_expression"
         && let Some(func) = node.child_by_field_name("function")
@@ -658,7 +663,7 @@ fn node_contains_any_assertion_or_helper(
         if matches!(
             fn_txt,
             "expect" | "expect.soft" | "expect.poll" | "expect.element"
-        ) || is_direct_assert_call(fn_txt)
+        ) || is_direct_assert_call(fn_txt, local_defs)
             || helpers.contains(fn_txt)
         {
             return true;
@@ -666,22 +671,30 @@ fn node_contains_any_assertion_or_helper(
     }
     let mut cursor = node.walk();
     for ch in node.children(&mut cursor) {
-        if node_contains_any_assertion_or_helper(ch, source, helpers) {
+        if node_contains_any_assertion_or_helper(ch, source, helpers, local_defs) {
             return true;
         }
     }
     false
 }
 
-/// Collect names of same-file helper functions whose bodies contain assertions (with multi-hop fixed-point propagation).
-fn collect_assertion_helpers(root: Node<'_>, source: &str) -> BTreeSet<String> {
+/// Collect `(assertion_helpers, all_local_defined_fn_names)` in this file using a true fixed point.
+fn collect_assertion_helpers(root: Node<'_>, source: &str) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut defs: Vec<(String, Node<'_>)> = Vec::new();
-    fn visit<'a>(node: Node<'a>, source: &str, defs: &mut Vec<(String, Node<'a>)>) {
+    let mut local_defs = BTreeSet::new();
+    fn visit<'a>(
+        node: Node<'a>,
+        source: &str,
+        defs: &mut Vec<(String, Node<'a>)>,
+        local_defs: &mut BTreeSet<String>,
+    ) {
         if node.kind() == "function_declaration"
             && let Some(name) = node.child_by_field_name("name")
             && let Some(body) = node.child_by_field_name("body")
         {
-            defs.push((node_text(name, source).to_string(), body));
+            let n = node_text(name, source).to_string();
+            local_defs.insert(n.clone());
+            defs.push((n, body));
         } else if node.kind() == "variable_declarator"
             && let Some(name) = node.child_by_field_name("name")
             && let Some(val) = node.child_by_field_name("value")
@@ -690,21 +703,23 @@ fn collect_assertion_helpers(root: Node<'_>, source: &str) -> BTreeSet<String> {
                 "arrow_function" | "function_expression" | "function"
             )
         {
-            defs.push((node_text(name, source).to_string(), val));
+            let n = node_text(name, source).to_string();
+            local_defs.insert(n.clone());
+            defs.push((n, val));
         }
         let mut cursor = node.walk();
         for ch in node.children(&mut cursor) {
-            visit(ch, source, defs);
+            visit(ch, source, defs, local_defs);
         }
     }
-    visit(root, source, &mut defs);
+    visit(root, source, &mut defs, &mut local_defs);
 
     let mut helpers = BTreeSet::new();
-    for _ in 0..4 {
+    loop {
         let mut added = false;
         for (name, body) in &defs {
             if !helpers.contains(name)
-                && node_contains_any_assertion_or_helper(*body, source, &helpers)
+                && node_contains_any_assertion_or_helper(*body, source, &helpers, &local_defs)
             {
                 helpers.insert(name.clone());
                 added = true;
@@ -714,7 +729,7 @@ fn collect_assertion_helpers(root: Node<'_>, source: &str) -> BTreeSet<String> {
             break;
         }
     }
-    helpers
+    (helpers, local_defs)
 }
 
 fn test_subject_stem(rel_path: &str) -> Option<String> {
@@ -896,7 +911,7 @@ pub fn audit_hollow_tests_detailed(
     let tree = parser
         .parse(source, None)
         .context("failed to parse TS/JS test file")?;
-    let assertion_helpers = collect_assertion_helpers(tree.root_node(), source);
+    let (assertion_helpers, local_defs) = collect_assertion_helpers(tree.root_node(), source);
     let subject_stem = test_subject_stem(rel_path);
     let mut findings = Vec::new();
     let mut tests_scanned = 0usize;
@@ -906,6 +921,7 @@ pub fn audit_hollow_tests_detailed(
         node: Node<'_>,
         source: &str,
         assertion_helpers: &BTreeSet<String>,
+        local_defs: &BTreeSet<String>,
         expect_count: &mut usize,
         strong_count: &mut usize,
         mock_only_count: &mut usize,
@@ -928,7 +944,22 @@ pub fn audit_hollow_tests_detailed(
                 }
             }
             if !has_stmt {
-                if has_comment {
+                // Only treat a commented empty catch as a harmless probe when the paired `try` block
+                // contains NO assertions or assertion-helper calls (so `try { expect(...) } catch { // ignore }`
+                // is ALWAYS flagged as HIGH `swallowed-error`!).
+                let try_swallows_assertion = node
+                    .parent()
+                    .filter(|p| p.kind() == "try_statement")
+                    .and_then(|p| p.child_by_field_name("body"))
+                    .is_some_and(|try_body| {
+                        node_contains_any_assertion_or_helper(
+                            try_body,
+                            source,
+                            assertion_helpers,
+                            local_defs,
+                        )
+                    });
+                if has_comment && !try_swallows_assertion {
                     *commented_empty_catches += 1;
                 } else {
                     *empty_catches += 1;
@@ -994,7 +1025,9 @@ pub fn audit_hollow_tests_detailed(
                 } else if !is_weak_matcher(base_matcher, matcher_arg_count > 0) {
                     *strong_count += 1;
                 }
-            } else if is_direct_assert_call(fn_txt) || assertion_helpers.contains(fn_txt) {
+            } else if is_direct_assert_call(fn_txt, local_defs)
+                || assertion_helpers.contains(fn_txt)
+            {
                 *expect_count += 1;
                 *strong_count += 1;
             }
@@ -1005,6 +1038,7 @@ pub fn audit_hollow_tests_detailed(
                 ch,
                 source,
                 assertion_helpers,
+                local_defs,
                 expect_count,
                 strong_count,
                 mock_only_count,
@@ -1022,6 +1056,7 @@ pub fn audit_hollow_tests_detailed(
         source: &str,
         changed_lines: &BTreeSet<usize>,
         assertion_helpers: &BTreeSet<String>,
+        local_defs: &BTreeSet<String>,
         subject_stem: Option<&str>,
         audit_skips: bool,
         tests_scanned: &mut usize,
@@ -1198,6 +1233,7 @@ pub fn audit_hollow_tests_detailed(
                     body_arg,
                     source,
                     assertion_helpers,
+                    local_defs,
                     &mut expect_count,
                     &mut strong_count,
                     &mut mock_only_count,
@@ -1291,6 +1327,7 @@ pub fn audit_hollow_tests_detailed(
                 source,
                 changed_lines,
                 assertion_helpers,
+                local_defs,
                 subject_stem,
                 audit_skips,
                 tests_scanned,
@@ -1305,6 +1342,7 @@ pub fn audit_hollow_tests_detailed(
         source,
         changed_lines,
         &assertion_helpers,
+        &local_defs,
         subject_stem.as_deref(),
         audit_skips,
         &mut tests_scanned,

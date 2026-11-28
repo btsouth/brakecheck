@@ -770,11 +770,13 @@ fn contains_exact_word_marker(haystack: &str, needle: &str) -> bool {
     false
 }
 
+fn looks_like_constant_true_py_skipif(t: &str) -> bool {
+    let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.contains("pytest.mark.skipif(True") || compact.contains("unittest.skipIf(True")
+}
+
 fn looks_like_skip_or_focus(line: &str) -> bool {
     let t = line.trim();
-    let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
-    let is_strict_xfail =
-        contains_exact_word_marker(t, "@pytest.mark.xfail") && compact.contains("strict=True");
     contains_word_prefix(t, "it.skip(")
         || contains_word_prefix(t, "test.skip(")
         || contains_word_prefix(t, "test.fixme(")
@@ -806,7 +808,8 @@ fn looks_like_skip_or_focus(line: &str) -> bool {
         || contains_word_prefix(t, "fit(")
         || contains_word_prefix(t, "fdescribe(")
         || contains_exact_word_marker(t, "@pytest.mark.skip")
-        || (contains_exact_word_marker(t, "@pytest.mark.xfail") && !is_strict_xfail)
+        || contains_exact_word_marker(t, "@pytest.mark.xfail")
+        || looks_like_constant_true_py_skipif(t)
         || (t.contains("pytestmark")
             && (contains_exact_word_marker(t, "skip") || contains_exact_word_marker(t, "xfail")))
         || contains_word_prefix(t, "pytest.skip(")
@@ -815,7 +818,7 @@ fn looks_like_skip_or_focus(line: &str) -> bool {
         || t.contains("unittest.SkipTest")
         || contains_word_prefix(t, "SkipTest(")
         || contains_word_prefix(t, "skipTest(")
-        || compact == "#[ignore]"
+        || t.contains("#[ignore")
         || t.contains("#[cfg(any())]")
         || contains_word_prefix(t, "t.Skip(")
         || contains_word_prefix(t, "t.Skipf(")
