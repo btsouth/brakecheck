@@ -443,15 +443,24 @@ fn go_after_package_offset(source: &str) -> Option<usize> {
     None
 }
 
+fn js_env_expr(lang: LanguageId) -> String {
+    match lang {
+        LanguageId::TypeScript | LanguageId::Tsx => format!(
+            "((globalThis as any).process?.env?.{ENV_VAR}??(globalThis as any).Deno?.env?.get?.(\"{ENV_VAR}\"))"
+        ),
+        _ => format!(
+            "(globalThis.process?.env?.{ENV_VAR}??globalThis.Deno?.env?.get?.(\"{ENV_VAR}\"))"
+        ),
+    }
+}
+
 fn wrap_expr_chain(lang: LanguageId, go_helper: &str, orig: &str, group: &[&Mutant]) -> String {
     match lang {
         LanguageId::TypeScript | LanguageId::Tsx | LanguageId::JavaScript | LanguageId::Jsx => {
+            let env_expr = js_env_expr(lang);
             let mut acc = format!("({orig})");
             for m in group.iter().rev() {
-                acc = format!(
-                    "((globalThis.process?.env?.{ENV_VAR}??globalThis.Deno?.env?.get?.(\"{ENV_VAR}\"))===\"{}\"?({}):{acc})",
-                    m.id, m.replacement
-                );
+                acc = format!("({env_expr}===\"{}\"?({}):{acc})", m.id, m.replacement);
             }
             acc
         }
@@ -580,10 +589,8 @@ pub fn instrument_source(
                     | LanguageId::JavaScript
                     | LanguageId::Jsx => {
                         // Outer `{ ... }` prevents dangling-else capture in `if (x) foo(); else bar();`!
-                        format!(
-                            "{{ if ((globalThis.process?.env?.{ENV_VAR}??globalThis.Deno?.env?.get?.(\"{ENV_VAR}\")) !== \"{}\") {{ {orig} }} }}",
-                            m.id
-                        )
+                        let env_expr = js_env_expr(lang);
+                        format!("{{ if ({env_expr} !== \"{}\") {{ {orig} }} }}", m.id)
                     }
                     LanguageId::Python => {
                         let indent = line_indent_before(&out, start);
@@ -825,9 +832,10 @@ mod tests {
             hint: String::new(),
         };
         let inst = instrument_source("a.ts", LanguageId::TypeScript, src, &[m1, m2]);
-        assert!(inst.contains("__BC_M??globalThis.Deno?.env?.get?.(\"__BC_M\")) !== \"1\""));
+        assert!(inst.contains("(globalThis as any).process?.env?.__BC_M"));
+        assert!(inst.contains("(globalThis as any).Deno?.env?.get?.(\"__BC_M\")) !== \"1\""));
         assert!(inst.contains(
-            "__BC_M??globalThis.Deno?.env?.get?.(\"__BC_M\"))===\"2\"?((a > b)):(a >= b)"
+            "(globalThis as any).Deno?.env?.get?.(\"__BC_M\"))===\"2\"?((a > b)):(a >= b)"
         ));
     }
 

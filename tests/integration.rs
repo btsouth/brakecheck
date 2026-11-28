@@ -1105,18 +1105,23 @@ fn output_file_and_github_annotations_emit_inline_commands() {
 }
 
 #[test]
-fn zero_matching_tests_short_circuits_immediately() {
+fn zero_matching_tests_short_circuits_only_for_builtin_plans() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
     std::fs::write(
         root.join("app.py"),
         "def f(x):\n    if x < 0:\n        return 0\n    if x > 10:\n        return 10\n    return x\n",
     )
     .unwrap();
 
+    // Custom `--cmd` that prints "No test files found" for one subpackage MUST NOT falsely skip
+    // mutation runs when another subpackage actually kills the mutant!
     let py = if cfg!(windows) { "python" } else { "python3" };
-    let cmd = format!("{py} -c \"print('No test files found, exiting with code 0')\"");
-    let out = Command::cargo_bin("brakecheck")
+    let cmd = format!(
+        "{py} -c \"import os, sys; print('No test files found'); sys.exit(1 if os.environ.get('__BC_M') else 0)\""
+    );
+    let custom_out = Command::cargo_bin("brakecheck")
         .unwrap()
         .args([
             "-C",
@@ -1131,18 +1136,37 @@ fn zero_matching_tests_short_circuits_immediately() {
         .output()
         .unwrap();
     assert!(
-        out.status.success(),
+        custom_out.status.success(),
         "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+        String::from_utf8_lossy(&custom_out.stderr)
     );
-    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(report["survived_count"].as_u64().unwrap() >= 2);
-    assert_eq!(report["killed"].as_u64().unwrap(), 0);
+    let custom_report: serde_json::Value = serde_json::from_slice(&custom_out.stdout).unwrap();
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("0 matching tests ran"),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+        custom_report["killed"].as_u64().unwrap() >= 2,
+        "custom --cmd must not short-circuit on substring! report: {custom_report}"
     );
+
+    // Built-in `python -m unittest` with an empty tests/ dir reports `Ran 0 tests in ...` and
+    // short-circuits immediately when pytest is not overriding it.
+    let builtin_out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "app.py",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    // On machines with pytest installed, pytest exits 5 (no tests collected) on empty tests/;
+    // on machines with unittest, it exits 0 with 0 killed and short-circuit note.
+    if builtin_out.status.success() {
+        let rep: serde_json::Value = serde_json::from_slice(&builtin_out.stdout).unwrap();
+        assert_eq!(rep["killed"].as_u64().unwrap(), 0);
+        assert!(String::from_utf8_lossy(&builtin_out.stderr).contains("0 matching tests ran"));
+    }
 }
 
 #[test]

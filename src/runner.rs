@@ -51,6 +51,7 @@ pub enum ExecPlan {
         program: String,
         args: Vec<String>,
         cwd: PathBuf,
+        allow_zero_test_fast_path: bool,
     },
     PrebuiltBinaries {
         label: String,
@@ -333,6 +334,7 @@ pub fn prepare_plan_for_group(
                 vec!["-c".into(), cmd_str.into()]
             },
             cwd: work_dir.to_path_buf(),
+            allow_zero_test_fast_path: false,
         });
     }
 
@@ -401,14 +403,41 @@ fn detect_js_plan(
     } else {
         String::new()
     };
-    let local_vitest = find_hoisted_node_bin(project_root, work_dir, "vitest");
-    let local_jest = find_hoisted_node_bin(project_root, work_dir, "jest");
+
+    let own_vitest = project_root
+        .join("node_modules/.bin")
+        .join(bin_name("vitest"))
+        .exists();
+    let own_jest = project_root
+        .join("node_modules/.bin")
+        .join(bin_name("jest"))
+        .exists();
+
+    let pkg_declares_vitest = own_vitest || pkg_raw.contains("\"vitest\"");
+    let pkg_declares_jest = own_jest || pkg_raw.contains("\"jest\"");
+
+    // Package's own declared runner always wins in mixed monorepos; only fall back to root
+    // workspace detection when the package declares neither Vitest nor Jest.
+    let chosen_runner = if pkg_declares_vitest {
+        Some("vitest")
+    } else if pkg_declares_jest {
+        Some("jest")
+    } else if root_pkg_raw.contains("\"vitest\"")
+        || find_hoisted_node_bin(project_root, work_dir, "vitest").is_some()
+    {
+        Some("vitest")
+    } else if root_pkg_raw.contains("\"jest\"")
+        || find_hoisted_node_bin(project_root, work_dir, "jest").is_some()
+    {
+        Some("jest")
+    } else {
+        None
+    };
+
     let rel_files = rel_to_project(work_dir, project_root, changed_files);
 
-    if local_vitest.is_some()
-        || pkg_raw.contains("\"vitest\"")
-        || root_pkg_raw.contains("\"vitest\"")
-    {
+    if chosen_runner == Some("vitest") {
+        let local_vitest = find_hoisted_node_bin(project_root, work_dir, "vitest");
         let use_npx = local_vitest.is_none();
         let prog = local_vitest
             .as_ref()
@@ -417,30 +446,36 @@ fn detect_js_plan(
 
         // `vitest related <files> --run --passWithNoTests` works across Vitest v1-v5 and traces the
         // full ESM/CJS import graph, keeping huge repos fast!
-        let (mut args, label) = if !all_tests && !rel_files.is_empty() && rel_files.len() <= 25 {
-            let mut a = vec!["related".to_string()];
-            for f in &rel_files {
-                a.push(f.clone());
-            }
-            a.extend([
-                "--run".into(),
-                "--reporter=dot".into(),
-                "--bail=1".into(),
-                "--maxWorkers=2".into(),
-                "--passWithNoTests".into(),
-            ]);
-            (a, format!("vitest related ({} file(s))", rel_files.len()))
-        } else {
-            (
-                vec![
-                    "run".into(),
+        let (mut args, label, zero_fast) =
+            if !all_tests && !rel_files.is_empty() && rel_files.len() <= 25 {
+                let mut a = vec!["related".to_string()];
+                for f in &rel_files {
+                    a.push(f.clone());
+                }
+                a.extend([
+                    "--run".into(),
                     "--reporter=dot".into(),
                     "--bail=1".into(),
                     "--maxWorkers=2".into(),
-                ],
-                "vitest".to_string(),
-            )
-        };
+                    "--passWithNoTests".into(),
+                ]);
+                (
+                    a,
+                    format!("vitest related ({} file(s))", rel_files.len()),
+                    true,
+                )
+            } else {
+                (
+                    vec![
+                        "run".into(),
+                        "--reporter=dot".into(),
+                        "--bail=1".into(),
+                        "--maxWorkers=2".into(),
+                    ],
+                    "vitest".to_string(),
+                    false,
+                )
+            };
 
         if use_npx {
             args.insert(0, "vitest".into());
@@ -450,10 +485,12 @@ fn detect_js_plan(
             program: prog,
             args,
             cwd: project_root.to_path_buf(),
+            allow_zero_test_fast_path: zero_fast,
         });
     }
 
-    if local_jest.is_some() || pkg_raw.contains("\"jest\"") || root_pkg_raw.contains("\"jest\"") {
+    if chosen_runner == Some("jest") {
+        let local_jest = find_hoisted_node_bin(project_root, work_dir, "jest");
         let use_npx = local_jest.is_none();
         let prog = local_jest
             .as_ref()
@@ -461,6 +498,7 @@ fn detect_js_plan(
             .unwrap_or_else(|| bin_name("npx"));
         let mut args = vec!["--bail".into(), "--silent".into(), "--maxWorkers=2".into()];
         let mut label = "jest".to_string();
+        let mut zero_fast = false;
         if !all_tests && !rel_files.is_empty() && rel_files.len() <= 25 {
             args.push("--findRelatedTests".into());
             args.push("--passWithNoTests".into());
@@ -468,6 +506,7 @@ fn detect_js_plan(
                 args.push(f.clone());
             }
             label = "jest --findRelatedTests".to_string();
+            zero_fast = true;
         }
         if use_npx {
             args.insert(0, "jest".into());
@@ -477,6 +516,7 @@ fn detect_js_plan(
             program: prog,
             args,
             cwd: project_root.to_path_buf(),
+            allow_zero_test_fast_path: zero_fast,
         });
     }
 
@@ -486,6 +526,7 @@ fn detect_js_plan(
             program: "bun".into(),
             args: vec!["test".into(), "--bail".into()],
             cwd: project_root.to_path_buf(),
+            allow_zero_test_fast_path: false,
         });
     }
 
@@ -498,6 +539,7 @@ fn detect_js_plan(
             program: bin_name("npm"),
             args: vec!["test".into(), "--silent".into()],
             cwd: project_root.to_path_buf(),
+            allow_zero_test_fast_path: false,
         });
     }
 
@@ -506,6 +548,7 @@ fn detect_js_plan(
         program: "node".into(),
         args: vec!["--test".into()],
         cwd: project_root.to_path_buf(),
+        allow_zero_test_fast_path: false,
     })
 }
 
@@ -581,7 +624,7 @@ fn find_related_python_tests(project_root: &Path, changed_files: &[String]) -> O
 }
 
 fn detect_python_plan(
-    _work_dir: &Path,
+    work_dir: &Path,
     project_root: &Path,
     changed_files: &[String],
     all_tests: bool,
@@ -607,6 +650,7 @@ fn detect_python_plan(
             program: prog,
             args,
             cwd: project_root.to_path_buf(),
+            allow_zero_test_fast_path: false,
         }
     };
 
@@ -634,7 +678,7 @@ fn detect_python_plan(
         }
     }
 
-    if (project_root.join("uv.lock").exists() || _work_dir.join("uv.lock").exists())
+    if (project_root.join("uv.lock").exists() || work_dir.join("uv.lock").exists())
         && which_exists("uv")
     {
         let has_uv_pytest = Command::new("uv")
@@ -666,11 +710,12 @@ fn detect_python_plan(
                 program: "uv".into(),
                 args,
                 cwd: project_root.to_path_buf(),
+                allow_zero_test_fast_path: false,
             });
         }
     }
 
-    if (project_root.join("poetry.lock").exists() || _work_dir.join("poetry.lock").exists())
+    if (project_root.join("poetry.lock").exists() || work_dir.join("poetry.lock").exists())
         && which_exists("poetry")
     {
         let has_poetry_pytest = Command::new("poetry")
@@ -696,6 +741,7 @@ fn detect_python_plan(
                 program: "poetry".into(),
                 args,
                 cwd: project_root.to_path_buf(),
+                allow_zero_test_fast_path: false,
             });
         }
     }
@@ -731,6 +777,7 @@ fn detect_python_plan(
         program: py.into(),
         args,
         cwd: project_root.to_path_buf(),
+        allow_zero_test_fast_path: true,
     })
 }
 
@@ -746,6 +793,7 @@ fn prepare_go_compile_once(
             program: "go".into(),
             args: vec!["test".into(), "-failfast".into(), "./...".into()],
             cwd: project_root.to_path_buf(),
+            allow_zero_test_fast_path: false,
         });
     }
 
@@ -766,6 +814,7 @@ fn prepare_go_compile_once(
             program: "go".into(),
             args: vec!["test".into(), "-failfast".into(), "./...".into()],
             cwd: project_root.to_path_buf(),
+            allow_zero_test_fast_path: false,
         });
     }
 
@@ -808,6 +857,7 @@ fn prepare_go_compile_once(
             program: "go".into(),
             args: vec!["test".into(), "-failfast".into(), "./...".into()],
             cwd: project_root.to_path_buf(),
+            allow_zero_test_fast_path: false,
         });
     }
 
@@ -891,6 +941,7 @@ fn prepare_rust_compile_once(project_root: &Path, all_tests: bool) -> Result<Exe
             program: "cargo".into(),
             args: vec!["test".into(), "--quiet".into()],
             cwd: project_root.to_path_buf(),
+            allow_zero_test_fast_path: false,
         });
     }
 
@@ -903,6 +954,15 @@ fn prepare_rust_compile_once(project_root: &Path, all_tests: bool) -> Result<Exe
         label,
         binaries,
         _keepalive_dir: None,
+    })
+}
+
+fn output_reports_zero_tests(out: &str) -> bool {
+    out.lines().any(|line| {
+        let t = line.trim();
+        t.starts_with("No test files found")
+            || t.starts_with("No tests found, exiting with code 0")
+            || t.starts_with("Ran 0 tests in ")
     })
 }
 
@@ -935,12 +995,16 @@ pub fn run_mutants(
         );
     }
 
-    // Fast path: if the test runner itself explicitly reported 0 tests executed (e.g. vitest/jest
-    // `--passWithNoTests` or python unittest), don't waste time running N mutants against 0 tests!
-    if base_out.contains("No test files found")
-        || base_out.contains("No tests found, exiting with code 0")
-        || base_out.contains("Ran 0 tests")
-    {
+    // Fast path: only for built-in related-test / unittest plans (never custom `--cmd` or
+    // multi-package workspace scripts) when the runner's summary line reports 0 tests executed.
+    let allow_fast = matches!(
+        plan,
+        ExecPlan::Shell {
+            allow_zero_test_fast_path: true,
+            ..
+        }
+    );
+    if allow_fast && output_reports_zero_tests(&base_out) {
         eprintln!(
             "brakecheck: note: 0 matching tests ran for {} ({} mutant(s) survived immediately; pass --all-tests to run the full suite)",
             plan.label(),
@@ -1043,4 +1107,48 @@ pub fn run_mutants(
 #[allow(dead_code)]
 pub fn detect_primary_family(mutants: &[Mutant]) -> Option<LanguageId> {
     mutants.first().map(|m| m.language)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_monorepo_jest_package_keeps_jest_even_when_root_has_vitest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+        std::fs::write(root.join("node_modules/.bin").join(bin_name("vitest")), "").unwrap();
+        std::fs::write(root.join("node_modules/.bin").join(bin_name("jest")), "").unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"workspaces":["packages/*"],"devDependencies":{"vitest":"^3.0.0"}}"#,
+        )
+        .unwrap();
+
+        let pkg = root.join("packages/legacy");
+        std::fs::create_dir_all(pkg.join("src")).unwrap();
+        std::fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"legacy","devDependencies":{"jest":"^29.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(pkg.join("src/a.ts"), "export const x = 1;\n").unwrap();
+
+        let plan =
+            detect_js_plan(root, &pkg, &["packages/legacy/src/a.ts".to_string()], false).unwrap();
+        assert!(
+            plan.label().starts_with("jest"),
+            "expected jest for legacy package, got {}",
+            plan.label()
+        );
+        if let ExecPlan::Shell { program, .. } = plan {
+            assert!(
+                program.contains("node_modules"),
+                "expected hoisted jest bin, got {program}"
+            );
+        } else {
+            panic!("expected Shell plan");
+        }
+    }
 }

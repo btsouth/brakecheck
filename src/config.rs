@@ -286,7 +286,7 @@ impl RunOptions {
 
         let no_color_env = no_color_env_set();
         let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
-        let use_color = !cli.no_color && !no_color_env && is_tty;
+        let use_color = !cli.no_color && !no_color_env && is_tty && cli.output.is_none();
 
         Ok(Self {
             repo_dir: repo_root,
