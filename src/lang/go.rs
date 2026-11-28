@@ -462,8 +462,22 @@ pub fn audit_hollow_tests_detailed(
         false
     }
 
-    fn has_go_skip(node: Node<'_>, source: &str, t_names: &BTreeSet<String>) -> bool {
-        if node.kind() == "call_expression"
+    fn has_unconditional_go_skip(
+        node: Node<'_>,
+        source: &str,
+        t_names: &BTreeSet<String>,
+        inside_cond: bool,
+    ) -> bool {
+        let now_cond = inside_cond
+            || matches!(
+                node.kind(),
+                "if_statement"
+                    | "expression_switch_statement"
+                    | "type_switch_statement"
+                    | "select_statement"
+            );
+        if !now_cond
+            && node.kind() == "call_expression"
             && let Some(f) = node.child_by_field_name("function")
         {
             let ft = node_text(f, source);
@@ -475,7 +489,7 @@ pub fn audit_hollow_tests_detailed(
         }
         let mut c = node.walk();
         for ch in node.children(&mut c) {
-            if has_go_skip(ch, source, t_names) {
+            if has_unconditional_go_skip(ch, source, t_names, now_cond) {
                 return true;
             }
         }
@@ -522,15 +536,16 @@ pub fn audit_hollow_tests_detailed(
                     None
                 };
 
-                if audit_skips && has_go_skip(body, source, &t_names) {
+                if audit_skips && has_unconditional_go_skip(body, source, &t_names, false) {
                     findings.push(HollowFinding {
                         file: rel_path.to_string(),
                         line: node_line(node),
                         test_name: name.to_string(),
                         severity: FindingSeverity::High,
                         kind: FindingKind::TestSkipped,
-                        detail: "Go test calls t.Skip*/t.SkipNow().".to_string(),
-                        hint: "Verify this skip is intentional or re-enable the test.".to_string(),
+                        detail: "Go test unconditionally calls t.Skip*/t.SkipNow().".to_string(),
+                        hint: "Re-enable the skipped test or guard it with an explicit condition."
+                            .to_string(),
                     });
                 }
                 if !has_go_assertion(body, source, &t_names, suite_recv.as_deref()) {

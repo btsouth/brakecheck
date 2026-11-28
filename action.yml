@@ -202,9 +202,12 @@ runs:
           const existing = await github.paginate(github.rest.pulls.listReviewComments, {
             owner, repo, pull_number, per_page: 100
           });
+          const existingInlineCount = existing.filter(
+            c => c.body && c.body.includes('<!-- brakecheck-inline:')
+          ).length;
           let posted = 0;
           for (const s of survivors) {
-            if (posted >= 10) break;
+            if (existingInlineCount + posted >= 10) break;
             const key = s.key || `${s.file}:${s.line}:${s.kind}`;
             const marker = `<!-- brakecheck-inline:${key} -->`;
             if (existing.some(c => c.body && c.body.includes(marker))) continue;

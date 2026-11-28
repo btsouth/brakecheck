@@ -257,13 +257,124 @@ fn vite_config_exclude_is_in_test_block(content: &str, line_1based: usize) -> bo
     false
 }
 
-fn looks_like_accept_key_line(line: &str) -> bool {
-    let t = line.trim();
-    if t.starts_with('#') {
-        return false;
+fn resolve_accept_base_rev(repo_dir: &Path, label: &str, staged: bool) -> Option<String> {
+    if staged || label == "uncommitted" || label == "working-tree" {
+        return git_ref_exists(repo_dir, "HEAD").then(|| "HEAD".to_string());
     }
-    let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
-    compact.starts_with("key=\"") || compact.starts_with("key='")
+    if label == "HEAD (initial)" {
+        return None;
+    }
+    if let Some((left, right)) = label.split_once("...") {
+        let right_ref = if right.trim().is_empty() {
+            "HEAD"
+        } else {
+            right.trim()
+        };
+        if let Ok(out) = git_cmd(repo_dir, &["merge-base", left.trim(), right_ref])
+            && out.status.success()
+        {
+            let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !sha.is_empty() {
+                return Some(sha);
+            }
+        }
+        return Some(left.trim().to_string());
+    }
+    if let Some((left, _right)) = label.split_once("..") {
+        let l = left.trim();
+        if !l.is_empty() {
+            return Some(l.to_string());
+        }
+    }
+    git_ref_exists(repo_dir, label).then(|| label.to_string())
+}
+
+fn read_git_blob(repo_dir: &Path, spec: &str) -> Option<String> {
+    let out = git_cmd(repo_dir, &["show", spec]).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn audit_accept_file_diff(
+    repo_dir: &Path,
+    rel: &str,
+    base_rev: Option<&str>,
+    staged: bool,
+    tampering_findings: &mut Vec<HollowFinding>,
+) {
+    let new_raw = if staged {
+        read_git_blob(repo_dir, &format!(":{rel}"))
+    } else {
+        std::fs::read_to_string(repo_dir.join(rel)).ok()
+    };
+    let Some(new_raw) = new_raw else {
+        return;
+    };
+    let new_parsed = match toml::from_str::<crate::config::AcceptedSurvivorsFile>(&new_raw) {
+        Ok(f) => f,
+        Err(e) => {
+            tampering_findings.push(HollowFinding {
+                file: rel.to_string(),
+                line: 1,
+                test_name: rel.to_string(),
+                severity: FindingSeverity::High,
+                kind: FindingKind::SuppressionAdded,
+                detail: format!("Modified `{rel}` is not valid TOML ({e})."),
+                hint: "Fix the TOML syntax in .brakecheck-accept.toml.".to_string(),
+            });
+            return;
+        }
+    };
+
+    let old_keys: BTreeSet<String> = base_rev
+        .and_then(|rev| read_git_blob(repo_dir, &format!("{rev}:{rel}")))
+        .and_then(|raw| toml::from_str::<crate::config::AcceptedSurvivorsFile>(&raw).ok())
+        .map(|f| {
+            f.accept
+                .into_iter()
+                .map(|e| e.key.trim().to_ascii_lowercase())
+                .filter(|k| !k.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut seen_new = BTreeSet::new();
+    for entry in &new_parsed.accept {
+        let k = entry.key.trim().to_ascii_lowercase();
+        if k.is_empty() || old_keys.contains(&k) || !seen_new.insert(k.clone()) {
+            continue;
+        }
+        let has_reason = !entry.reason.trim().is_empty();
+        let line_no = new_raw
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.to_ascii_lowercase().contains(&k))
+            .map(|(i, _)| i + 1)
+            .unwrap_or(1);
+        tampering_findings.push(HollowFinding {
+            file: rel.to_string(),
+            line: line_no,
+            test_name: format!("accept[{k}]"),
+            severity: if has_reason {
+                FindingSeverity::Medium
+            } else {
+                FindingSeverity::High
+            },
+            kind: FindingKind::SuppressionAdded,
+            detail: if has_reason {
+                format!(
+                    "Added accepted mutant `{k}` in `{rel}` (reason: {}).",
+                    entry.reason.trim()
+                )
+            } else {
+                format!("Added accepted mutant `{k}` in `{rel}` with an empty reason.")
+            },
+            hint: "Verify this mutant is genuinely equivalent or intentionally accepted rather than bypassing a missing test."
+                .to_string(),
+        });
+    }
 }
 
 /// Find the enclosing TOML section header (e.g. `[[bench]]`, `[[test]]`, `[lib]`) above `line_1based`.
@@ -483,25 +594,11 @@ pub fn resolve_diff(
             let check_skip = is_test_file(&rel) || rel.ends_with(".rs");
             let is_code = crate::mutant::LanguageId::from_path(&rel).is_some();
             let is_bc_cfg = is_bc_config_file(&rel);
-            let is_bc_accept = is_bc_accept_file(&rel);
             let is_runner_cfg = is_runner_config_file(&rel);
             let mut cfg_lines = Vec::new();
 
             for (idx, line) in content.lines().enumerate() {
                 let ln = idx + 1;
-                if is_bc_accept && looks_like_accept_key_line(line) {
-                    tampering_findings.push(HollowFinding {
-                        file: rel.clone(),
-                        line: ln,
-                        test_name: line.trim().chars().take(60).collect(),
-                        severity: FindingSeverity::Medium,
-                        kind: FindingKind::SuppressionAdded,
-                        detail: "New .brakecheck-accept.toml entry accepts a surviving mutant."
-                            .to_string(),
-                        hint: "Verify this mutant is genuinely equivalent or intentionally accepted rather than bypassing a missing test."
-                            .to_string(),
-                    });
-                }
                 if check_skip && looks_like_skip_or_focus(line) {
                     tampering_findings.push(HollowFinding {
                         file: rel.clone(),
@@ -587,6 +684,24 @@ pub fn resolve_diff(
                 });
             }
         }
+    }
+
+    // Audit any changed or newly added `.brakecheck-accept.toml` files by parsing old vs new TOML
+    // key sets (catches inline tables, quoted keys, and in-place key swaps).
+    let accept_base_rev = resolve_accept_base_rev(repo_dir, &label, staged);
+    let accept_paths: Vec<String> = changed_lines
+        .keys()
+        .filter(|rel| is_bc_accept_file(rel))
+        .cloned()
+        .collect();
+    for rel in accept_paths {
+        audit_accept_file_diff(
+            repo_dir,
+            &rel,
+            accept_base_rev.as_deref(),
+            staged,
+            &mut tampering_findings,
+        );
     }
 
     Ok(DiffScope {
@@ -909,16 +1024,8 @@ fn parse_unified_diff_with_root(
             let check_skip = is_test_file(f) || f.ends_with(".rs");
             let is_code_file = crate::mutant::LanguageId::from_path(f).is_some();
             let is_bc_config = is_bc_config_file(f);
-            let is_bc_accept = is_bc_accept_file(f);
             let is_runner_cfg = is_runner_config_file(f);
             if let Some(added) = line.strip_prefix('+') {
-                if is_bc_accept && looks_like_accept_key_line(added) {
-                    hunk_added_inline_suppress.push((
-                        f.clone(),
-                        cur_new_line.max(1),
-                        added.trim().to_string(),
-                    ));
-                }
                 if check_skip && looks_like_skip_or_focus(added) {
                     hunk_added_skips.push((
                         f.clone(),
@@ -988,9 +1095,6 @@ fn parse_unified_diff_with_root(
                 }
                 cur_new_line += 1;
             } else if let Some(removed) = line.strip_prefix('-') {
-                if is_bc_accept && looks_like_accept_key_line(removed) {
-                    hunk_removed_inline_suppress += 1;
-                }
                 if check_skip && looks_like_skip_or_focus(removed) {
                     hunk_removed_skips += 1;
                 }

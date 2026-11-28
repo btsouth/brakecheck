@@ -2696,3 +2696,339 @@ fn vite_config_test_exclude_is_flagged_while_optimizedeps_exclude_is_clean() {
         "expected vite.config.ts test.exclude to be flagged! {findings:?}"
     );
 }
+
+#[test]
+fn stable_keys_match_between_partial_diff_and_whole_file_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::write(
+        root.join("pkg/limits.py"),
+        "def check_a(amount, limit):\n    if amount > limit:\n        return False\n    return True\n",
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    // Add a second identical `if amount > limit:` at line 7
+    std::fs::write(
+        root.join("pkg/limits.py"),
+        "def check_a(amount, limit):\n    if amount > limit:\n        return False\n    return True\n\ndef check_b(amount, limit):\n    if amount > limit:\n        return False\n    return True\n",
+    )
+    .unwrap();
+
+    // Diff run sees only lines 6..9
+    let diff_out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--dry-run",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(diff_out.status.success());
+    let dr: serde_json::Value = serde_json::from_slice(&diff_out.stdout).unwrap();
+    let diff_line7_key = dr["survivors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["line"] == 7 && m["kind"] == "boundary-flip")
+        .unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Whole-file `--files` run sees both line 2 and line 7; line 7's key MUST match diff_line7_key,
+    // and line 2 MUST have a DIFFERENT key!
+    let full_out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "pkg/limits.py",
+            "--dry-run",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(full_out.status.success());
+    let fr: serde_json::Value = serde_json::from_slice(&full_out.stdout).unwrap();
+    let full_line2_key = fr["survivors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["line"] == 2 && m["kind"] == "boundary-flip")
+        .unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let full_line7_key = fr["survivors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["line"] == 7 && m["kind"] == "boundary-flip")
+        .unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert_eq!(
+        diff_line7_key, full_line7_key,
+        "line 7 key drifted between diff and --files!"
+    );
+    assert_ne!(
+        full_line2_key, full_line7_key,
+        "line 2 and line 7 must have distinct keys!"
+    );
+}
+
+#[test]
+fn audit_errors_on_unmatched_paths_and_handles_conditional_skips_and_idiomatic_mocks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src/routes")).unwrap();
+    std::fs::create_dir_all(root.join("py/tests")).unwrap();
+    std::fs::create_dir_all(root.join("go")).unwrap();
+
+    // TS: mocking `../models/user` from `src/routes/user.test.ts` is NOT self-mock;
+    // Playwright conditional `test.skip(browserName !== 'firefox', ...)` and `it.todo` are NOT HIGH!
+    std::fs::write(
+        root.join("src/routes/user.test.ts"),
+        "\
+vi.mock('../models/user', () => ({ getUser: vi.fn() }));
+test('conditional pw', ({ browserName }) => {
+  test.skip(browserName !== 'firefox', 'firefox only');
+  expect(1 + 1).toBe(2);
+});
+it.todo('planned later');
+",
+    )
+    .unwrap();
+
+    // Python: `@patch('app.db.get_user')` in `test_routes.py`, `@pytest.mark.skipif`,
+    // `@pytest.mark.xfail(strict=True)`, and guarded `if cond: pytest.skip()` are NOT HIGH!
+    std::fs::write(
+        root.join("py/tests/test_routes.py"),
+        "\
+import pytest
+from unittest.mock import patch
+
+@patch('app.db.get_user')
+def test_get_user(m):
+    assert m is not None
+    assert 1 + 1 == 2
+
+@pytest.mark.skipif(True, reason='os specific')
+def test_os_only():
+    assert 1 + 1 == 2
+
+@pytest.mark.xfail(strict=True, reason='known bug')
+def test_strict_xfail():
+    assert 1 + 1 == 2
+
+def test_guarded_skip(flag):
+    if flag:
+        pytest.skip('needs flag')
+    assert len('abc') == 3
+",
+    )
+    .unwrap();
+
+    // Go: `if testing.Short() { t.Skip() }` is idiomatic conditional skip -> NOT HIGH!
+    std::fs::write(
+        root.join("go/short_test.go"),
+        "\
+package demo
+import \"testing\"
+func TestShort(t *testing.T) {
+    if testing.Short() {
+        t.Skip(\"short mode\")
+    }
+    if 1+1 != 2 {
+        t.Fatal(\"bad\")
+    }
+}
+",
+    )
+    .unwrap();
+
+    // 1. Typo path MUST fail with exit 2 (never PASS 100%!)
+    let typo = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "audit",
+            "typo/",
+            "-C",
+            root.to_str().unwrap(),
+            "--fail-on-hollow",
+            "--fail-under",
+            "90",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(typo.status.code(), Some(2), "typo path must exit 2");
+
+    // 2. Global `--fail-on-hollow` before `audit` works, and conditional skips / idiomatic mocks produce 0 HIGH!
+    let clean = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "--fail-on-hollow",
+            "audit",
+            "-C",
+            root.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        clean.status.success(),
+        "conditional skips / idiomatic mocks must NOT fail --fail-on-hollow! stdout: {}",
+        String::from_utf8_lossy(&clean.stdout)
+    );
+    let rep: serde_json::Value = serde_json::from_slice(&clean.stdout).unwrap();
+    assert_eq!(
+        rep["high_count"].as_u64().unwrap(),
+        0,
+        "unexpected HIGH findings: {rep}"
+    );
+
+    // 3. Cwd-relative path from subdirectory (`-C root/src audit routes/`)
+    let sub = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "audit",
+            "routes/",
+            "-C",
+            root.join("src").to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sub.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&sub.stderr)
+    );
+    let sub_rep: serde_json::Value = serde_json::from_slice(&sub.stdout).unwrap();
+    assert_eq!(sub_rep["files_scanned"].as_u64().unwrap(), 1);
+
+    // 4. Absolute path works cleanly
+    let abs = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "audit",
+            root.join("src/routes").to_str().unwrap(),
+            "-C",
+            root.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        abs.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&abs.stderr)
+    );
+}
+
+#[test]
+fn accept_toml_inline_tables_and_key_swaps_are_caught_and_brace_globs_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src/billing")).unwrap();
+    std::fs::write(
+        root.join("src/billing/a.ts"),
+        "export const f = (x: number) => x > 0 ? x : 0;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/billing/b.py"),
+        "def g(x):\n    return x if x > 0 else 0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".brakecheck-accept.toml"),
+        "accept = [{ key = \"11111111\", reason = \"initial\" }]\n",
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    // Swap `11111111` -> `22222222` in inline-table syntax AND add quoted `"key"` entry!
+    std::fs::write(
+        root.join(".brakecheck-accept.toml"),
+        "accept = [{ reason = \"swapped\", \"key\" = \"22222222\" }]\n",
+    )
+    .unwrap();
+
+    let diff_out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--dry-run",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(diff_out.status.success());
+    let dr: serde_json::Value = serde_json::from_slice(&diff_out.stdout).unwrap();
+    assert!(
+        dr["hollow_findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["kind"] == "suppression-added" && f["test_name"] == "accept[22222222]"),
+        "inline-table key swap must be flagged! {dr}"
+    );
+
+    // Brace glob + cwd-relative glob in `--files` from subdirectory `src`
+    let glob_out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.join("src").to_str().unwrap(),
+            "--files",
+            "billing/**/*.{ts,py}",
+            "--dry-run",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        glob_out.status.success(),
+        "brace/cwd glob failed! stderr: {}",
+        String::from_utf8_lossy(&glob_out.stderr)
+    );
+    let gr: serde_json::Value = serde_json::from_slice(&glob_out.stdout).unwrap();
+    assert_eq!(gr["source_files"].as_u64().unwrap(), 2);
+
+    // `accept` rejects non-8-char keys
+    let short_key = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "accept",
+            "dead",
+            "--reason",
+            "too short",
+            "-C",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(short_key.status.code(), Some(2));
+}

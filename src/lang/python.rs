@@ -535,7 +535,21 @@ fn collect_py_assertion_helpers(root: Node<'_>, source: &str) -> BTreeSet<String
     helpers
 }
 
-fn extract_patch_target_leaf(call_node: Node<'_>, source: &str) -> Option<String> {
+fn py_test_file_module_stem(rel_path: &str) -> Option<String> {
+    let fname = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    let low = fname.to_ascii_lowercase();
+    let stem = low.strip_suffix(".py")?;
+    let subj = stem
+        .strip_prefix("test_")
+        .or_else(|| stem.strip_suffix("_test"))?;
+    if subj.len() < 3 {
+        return None;
+    }
+    Some(subj.to_string())
+}
+
+/// Extract `(module_segments_lower, leaf_lower)` from `patch("pkg.mod.fn")` calls.
+fn extract_patch_target(call_node: Node<'_>, source: &str) -> Option<(Vec<String>, String)> {
     let f = call_node.child_by_field_name("function")?;
     let ft = node_text(f, source);
     let is_patch = ft == "patch"
@@ -554,12 +568,79 @@ fn extract_patch_target_leaf(call_node: Node<'_>, source: &str) -> Option<String
     let raw = node_text(first, source)
         .trim()
         .trim_matches(|c| c == '\'' || c == '"');
-    let leaf = raw.rsplit('.').next()?;
-    if leaf.len() >= 4 {
-        Some(leaf.to_ascii_lowercase())
+    let parts: Vec<String> = raw
+        .split('.')
+        .filter(|p| !p.is_empty())
+        .map(|p| p.to_ascii_lowercase())
+        .collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let leaf = parts.last()?.clone();
+    if leaf.len() < 4 {
+        return None;
+    }
+    let mod_parts = parts[..parts.len() - 1].to_vec();
+    Some((mod_parts, leaf))
+}
+
+/// True when a Python `@patch("pkg.mod.fn")` targets the module under test (matching the test file stem)
+/// AND patches the exact function named in `test_<fn>`, avoiding false positives on dependency mocks
+/// like `@patch("app.db.get_user")` inside `test_routes.py`.
+fn is_python_self_mock(
+    call_node: Node<'_>,
+    source: &str,
+    file_module_stem: Option<&str>,
+    test_subject_lower: &str,
+) -> Option<String> {
+    if test_subject_lower.is_empty() {
+        return None;
+    }
+    let (mod_parts, leaf) = extract_patch_target(call_node, source)?;
+    if leaf != test_subject_lower {
+        return None;
+    }
+    let target_mod = mod_parts.last().map(String::as_str).unwrap_or("");
+    let file_stem = file_module_stem?;
+    if target_mod == file_stem {
+        Some(leaf)
     } else {
         None
     }
+}
+
+fn contains_exact_decorator_marker(dt: &str, marker: &str) -> bool {
+    let bytes = dt.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = dt[start..].find(marker) {
+        let abs = start + pos;
+        let after = abs + marker.len();
+        let before_ok =
+            abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
+        let after_ok =
+            after >= bytes.len() || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn py_decorator_skip_severity(dt: &str) -> Option<FindingSeverity> {
+    if contains_exact_decorator_marker(dt, "pytest.mark.skip")
+        || contains_exact_decorator_marker(dt, "unittest.skip")
+    {
+        return Some(FindingSeverity::High);
+    }
+    if contains_exact_decorator_marker(dt, "pytest.mark.xfail") {
+        let compact: String = dt.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.contains("strict=True") {
+            return None;
+        }
+        return Some(FindingSeverity::Medium);
+    }
+    None
 }
 
 pub fn audit_hollow_tests(
@@ -581,6 +662,7 @@ pub fn audit_hollow_tests_detailed(
         .parse(source, None)
         .context("failed to parse Python test file")?;
     let assertion_helpers = collect_py_assertion_helpers(tree.root_node(), source);
+    let file_module_stem = py_test_file_module_stem(rel_path);
     let mut findings = Vec::new();
     let mut tests_scanned = 0usize;
 
@@ -589,15 +671,22 @@ pub fn audit_hollow_tests_detailed(
         node: Node<'_>,
         source: &str,
         helpers: &BTreeSet<String>,
+        file_module_stem: Option<&str>,
         test_subject_lower: &str,
         audit_skips: bool,
+        inside_cond: bool,
         asserts: &mut usize,
         strong: &mut usize,
         tautologies: &mut usize,
         swallowed: &mut usize,
         self_mocks: &mut Vec<(usize, String)>,
-        skipped: &mut bool,
+        skip_sev: &mut Option<FindingSeverity>,
     ) {
+        let now_cond = inside_cond
+            || matches!(
+                node.kind(),
+                "if_statement" | "try_statement" | "match_statement"
+            );
         match node.kind() {
             "assert_statement" => {
                 *asserts += 1;
@@ -613,16 +702,24 @@ pub fn audit_hollow_tests_detailed(
                     let ft = node_text(f, source);
                     let method = ft.rsplit('.').next().unwrap_or(ft);
                     if audit_skips
+                        && !now_cond
                         && matches!(
                             ft,
                             "pytest.skip" | "pytest.xfail" | "self.skipTest" | "unittest.SkipTest"
                         )
                     {
-                        *skipped = true;
+                        let sev = if ft == "pytest.xfail" {
+                            FindingSeverity::Medium
+                        } else {
+                            FindingSeverity::High
+                        };
+                        *skip_sev = Some(match *skip_sev {
+                            Some(prev) => prev.min(sev),
+                            None => sev,
+                        });
                     }
-                    if !test_subject_lower.is_empty()
-                        && let Some(leaf) = extract_patch_target_leaf(node, source)
-                        && leaf == test_subject_lower
+                    if let Some(leaf) =
+                        is_python_self_mock(node, source, file_module_stem, test_subject_lower)
                     {
                         self_mocks.push((node_line(node), leaf));
                     }
@@ -649,14 +746,16 @@ pub fn audit_hollow_tests_detailed(
                 ch,
                 source,
                 helpers,
+                file_module_stem,
                 test_subject_lower,
                 audit_skips,
+                now_cond,
                 asserts,
                 strong,
                 tautologies,
                 swallowed,
                 self_mocks,
-                skipped,
+                skip_sev,
             );
         }
     }
@@ -668,6 +767,7 @@ pub fn audit_hollow_tests_detailed(
         source: &str,
         changed_lines: &BTreeSet<usize>,
         helpers: &BTreeSet<String>,
+        file_module_stem: Option<&str>,
         audit_skips: bool,
         tests_scanned: &mut usize,
         findings: &mut Vec<HollowFinding>,
@@ -685,7 +785,7 @@ pub fn audit_hollow_tests_detailed(
                 let mut tautologies = 0;
                 let mut swallowed = 0;
                 let mut self_mocks = Vec::new();
-                let mut skipped = false;
+                let mut skip_sev: Option<FindingSeverity> = None;
 
                 // Inspect enclosing `decorated_definition` decorators for skip/xfail & self-patch!
                 if let Some(parent) = node.parent()
@@ -695,17 +795,20 @@ pub fn audit_hollow_tests_detailed(
                     for ch in parent.named_children(&mut dc) {
                         if ch.kind() == "decorator" {
                             let dt = node_text(ch, source);
-                            if audit_skips
-                                && (dt.contains("pytest.mark.skip")
-                                    || dt.contains("pytest.mark.xfail")
-                                    || dt.contains("unittest.skip"))
-                            {
-                                skipped = true;
+                            if audit_skips && let Some(sev) = py_decorator_skip_severity(dt) {
+                                skip_sev = Some(match skip_sev {
+                                    Some(prev) => prev.min(sev),
+                                    None => sev,
+                                });
                             }
                             if let Some(call) = ch.named_child(0)
                                 && call.kind() == "call"
-                                && let Some(leaf) = extract_patch_target_leaf(call, source)
-                                && leaf == test_subject_lower
+                                && let Some(leaf) = is_python_self_mock(
+                                    call,
+                                    source,
+                                    file_module_stem,
+                                    &test_subject_lower,
+                                )
                             {
                                 self_mocks.push((node_line(ch), leaf));
                             }
@@ -718,26 +821,32 @@ pub fn audit_hollow_tests_detailed(
                         body,
                         source,
                         helpers,
+                        file_module_stem,
                         &test_subject_lower,
                         audit_skips,
+                        false,
                         &mut asserts,
                         &mut strong,
                         &mut tautologies,
                         &mut swallowed,
                         &mut self_mocks,
-                        &mut skipped,
+                        &mut skip_sev,
                     );
                 }
                 let line = node_line(node);
-                if audit_skips && skipped {
+                if audit_skips && let Some(sev) = skip_sev {
                     findings.push(HollowFinding {
                         file: rel_path.to_string(),
                         line,
                         test_name: name.to_string(),
-                        severity: FindingSeverity::High,
+                        severity: sev,
                         kind: FindingKind::TestSkipped,
-                        detail: "Python test is marked skipped/xfail.".to_string(),
-                        hint: "Re-enable the skipped test and fix the underlying issue."
+                        detail: if sev == FindingSeverity::High {
+                            "Python test is unconditionally skipped.".to_string()
+                        } else {
+                            "Python test is marked xfail (non-strict).".to_string()
+                        },
+                        hint: "Re-enable the skipped test or use strict=True / an explicit skipif condition."
                             .to_string(),
                     });
                 }
@@ -748,14 +857,12 @@ pub fn audit_hollow_tests_detailed(
                         test_name: name.to_string(),
                         severity: FindingSeverity::High,
                         kind: FindingKind::SelfMock,
-                        detail: format!(
-                            "Test `{name}` patches `{leaf}`, which matches the function under test."
-                        ),
+                        detail: format!("Test `{name}` patches `{leaf}` on the module under test."),
                         hint: "Patch external I/O dependencies, not the target function itself."
                             .to_string(),
                     });
                 }
-                if !skipped {
+                if skip_sev.is_none() {
                     if asserts == 0 {
                         findings.push(HollowFinding {
                             file: rel_path.to_string(),
@@ -816,6 +923,7 @@ pub fn audit_hollow_tests_detailed(
                 source,
                 changed_lines,
                 helpers,
+                file_module_stem,
                 audit_skips,
                 tests_scanned,
                 findings,
@@ -829,6 +937,7 @@ pub fn audit_hollow_tests_detailed(
         source,
         changed_lines,
         &assertion_helpers,
+        file_module_stem.as_deref(),
         audit_skips,
         &mut tests_scanned,
         &mut findings,

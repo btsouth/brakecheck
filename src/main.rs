@@ -51,26 +51,37 @@ fn run() -> Result<ExitCode> {
                     } else {
                         dir.clone()
                     };
+                let eff_fail_on_hollow = *fail_on_hollow || cli.fail_on_hollow;
+                let eff_fail_under = (*fail_under).or(cli.fail_under);
+                let eff_github_annotations = *github_annotations || cli.github_annotations;
+                let eff_all = *all || cli.all;
+                let eff_output = output.as_ref().or(cli.output.as_ref());
+                let eff_format =
+                    if *format == OutputFormat::Terminal && cli.format != OutputFormat::Terminal {
+                        cli.format
+                    } else {
+                        *format
+                    };
                 let report = brakecheck::run_whole_repo_audit(&WholeRepoAuditOptions {
                     dir: audit_dir,
                     paths: paths.clone(),
-                    fail_on_hollow: *fail_on_hollow,
-                    fail_under: *fail_under,
+                    fail_on_hollow: eff_fail_on_hollow,
+                    fail_under: eff_fail_under,
                     include_suppressions: *include_suppressions,
                 })?;
                 let use_color = !*no_color
                     && !cli.no_color
                     && !brakecheck::config::no_color_env_set()
                     && std::io::IsTerminal::is_terminal(&std::io::stdout())
-                    && output.is_none();
-                let rendered = match format {
-                    OutputFormat::Terminal => render_audit_terminal(&report, *all, use_color),
+                    && eff_output.is_none();
+                let rendered = match eff_format {
+                    OutputFormat::Terminal => render_audit_terminal(&report, eff_all, use_color),
                     OutputFormat::Json => render_audit_json(&report),
                     OutputFormat::Markdown => render_audit_markdown(&report),
                     OutputFormat::Sarif => render_audit_sarif(&report),
                     OutputFormat::Github => render_audit_github_annotations(&report),
                 };
-                if let Some(out_path) = output {
+                if let Some(out_path) = eff_output {
                     if let Some(parent) = out_path.parent()
                         && !parent.as_os_str().is_empty()
                     {
@@ -80,9 +91,9 @@ fn run() -> Result<ExitCode> {
                 } else {
                     print!("{rendered}");
                 }
-                if *github_annotations && *format != OutputFormat::Github {
+                if eff_github_annotations && eff_format != OutputFormat::Github {
                     let annotations = render_audit_github_annotations(&report);
-                    if output.is_some() {
+                    if eff_output.is_some() {
                         print!("{annotations}");
                     } else {
                         eprint!("{annotations}");

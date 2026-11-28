@@ -1659,7 +1659,11 @@ fn target_key_matches_host(
 /// (walking ancestors from `project_root` and `orig_repo_dir` plus `$CARGO_HOME` / `~/.cargo`,
 /// supporting `[target.<triple>]`, `[target.'cfg(...)']`, and `[build] rustflags`) so setting
 /// `CARGO_ENCODED_RUSTFLAGS` never discards project-configured `--cfg` or linker flags!
-fn read_cargo_config_rustflags(project_root: &Path, orig_repo_dir: &Path) -> Vec<String> {
+fn read_cargo_config_rustflags(
+    project_root: &Path,
+    work_dir: &Path,
+    orig_repo_dir: &Path,
+) -> Vec<String> {
     let host = rustc_host_triple();
     let mut target_flags: Vec<String> = Vec::new();
     let mut build_flags: Option<Vec<String>> = None;
@@ -1689,14 +1693,23 @@ fn read_cargo_config_rustflags(project_root: &Path, orig_repo_dir: &Path) -> Vec
         build_flags = Some(v.split_whitespace().map(String::from).collect());
     }
 
+    // Walk in-repo configs from `project_root` up to `work_dir`, then strictly ABOVE `orig_repo_dir`
+    // (avoiding reading the repo's own `.cargo/config.toml` twice in isolated shadow mode!).
     let mut config_files: Vec<PathBuf> = Vec::new();
-    for start in [project_root, orig_repo_dir] {
-        let mut cur = Some(start);
-        while let Some(d) = cur {
-            config_files.push(d.join(".cargo/config.toml"));
-            config_files.push(d.join(".cargo/config"));
-            cur = d.parent();
+    let mut cur = Some(project_root);
+    while let Some(d) = cur {
+        config_files.push(d.join(".cargo/config.toml"));
+        config_files.push(d.join(".cargo/config"));
+        if d == work_dir {
+            break;
         }
+        cur = d.parent();
+    }
+    let mut anc = orig_repo_dir.parent();
+    while let Some(d) = anc {
+        config_files.push(d.join(".cargo/config.toml"));
+        config_files.push(d.join(".cargo/config"));
+        anc = d.parent();
     }
     let cargo_home = std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
@@ -1749,7 +1762,11 @@ fn read_cargo_config_rustflags(project_root: &Path, orig_repo_dir: &Path) -> Vec
 
 /// Build `CARGO_ENCODED_RUSTFLAGS` preserving existing env OR `.cargo/config.toml` rustflags
 /// and appending `--cap-lints=warn` so `#![deny(warnings)]` / `-D warnings` never quarantine valid mutants.
-fn cargo_encoded_rustflags_cap_lints(project_root: &Path, orig_repo_dir: &Path) -> String {
+fn cargo_encoded_rustflags_cap_lints(
+    project_root: &Path,
+    work_dir: &Path,
+    orig_repo_dir: &Path,
+) -> String {
     let mut flags: Vec<String> = if let Ok(enc) = std::env::var("CARGO_ENCODED_RUSTFLAGS")
         && !enc.is_empty()
     {
@@ -1759,7 +1776,7 @@ fn cargo_encoded_rustflags_cap_lints(project_root: &Path, orig_repo_dir: &Path) 
     {
         rf.split_whitespace().map(String::from).collect()
     } else {
-        read_cargo_config_rustflags(project_root, orig_repo_dir)
+        read_cargo_config_rustflags(project_root, work_dir, orig_repo_dir)
     };
     flags.push("--cap-lints=warn".to_string());
     flags.join("\x1f")
@@ -1787,7 +1804,7 @@ fn prepare_rust_compile_once(
         args.push(name);
     }
 
-    let cap_rustflags = cargo_encoded_rustflags_cap_lints(project_root, orig_repo_dir);
+    let cap_rustflags = cargo_encoded_rustflags_cap_lints(project_root, work_dir, orig_repo_dir);
     let mut cargo_cmd = Command::new("cargo");
     cargo_cmd
         .args(&args)

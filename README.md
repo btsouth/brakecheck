@@ -52,6 +52,7 @@ Spins up a temporary repository with a simulated refund-approval diff and weak t
 # Scan an entire repository for hollow, skipped, tautological, and self-mocking tests (<1s)
 brakecheck audit
 brakecheck audit src/auth/ --fail-on-hollow --fail-under 90
+brakecheck audit --include-suppressions
 
 # Auto-detects git diff, language, and affected test runner for mutation testing
 brakecheck
@@ -64,7 +65,7 @@ brakecheck main...HEAD --fail-under 80 --fail-on-hollow
 
 # Mutation-test specific critical files, directories, or globs (no git diff needed)
 brakecheck --files src/auth/
-brakecheck --files "src/billing/**/*.ts"
+brakecheck --files "src/billing/**/*.{ts,py}"
 
 # Re-verify a single fixed survivor by its 8-char stable key
 brakecheck --only a1b2c3d4
@@ -98,7 +99,7 @@ brakecheck init --skill
 brakecheck init --mcp
 ```
 
-`brakecheck mcp` runs a stdio JSON-RPC 2.0 MCP server exposing `verify_diff_tests` and `audit_tests`.
+`brakecheck mcp` runs a stdio JSON-RPC 2.0 MCP server exposing `verify_diff_tests` (diff/file mutation testing) and `audit_tests` (static diff audit, or whole-repo audit with `all: true` / `paths: [...]` and optional `include_suppressions: true`).
 
 ```json
 {
@@ -139,6 +140,14 @@ For equivalent or intentional surviving mutants, prefer recording a documented r
 
 ```bash
 brakecheck accept 439733fc --reason "cache hit fast path produces identical return value"
+```
+
+This writes `.brakecheck-accept.toml` at the repo root:
+
+```toml
+[[accept]]
+key = "439733fc"
+reason = "cache hit fast path produces identical return value"
 ```
 
 `brakecheck` also respects inline suppression comments on the same line or the immediately preceding line across all 4 languages (plus existing `#[mutants::skip]` and `# pragma: no mutate` pragmas):

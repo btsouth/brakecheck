@@ -197,20 +197,38 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String> {
         }
         "audit_tests" => {
             let repo_dir = std::fs::canonicalize(&dir).unwrap_or(dir);
-            let audit_all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
-            let paths: Vec<String> = args
-                .get("paths")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let include_suppressions = args
-                .get("include_suppressions")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let audit_all = match args.get("all") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(other) => {
+                    anyhow::bail!("invalid `all` argument: expected boolean, got {other}")
+                }
+            };
+            let paths: Vec<String> = match args.get("paths") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(arr)) => {
+                    let mut v = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let s = item.as_str().ok_or_else(|| {
+                            anyhow::anyhow!("invalid `paths` entry: expected string, got {item}")
+                        })?;
+                        v.push(s.to_string());
+                    }
+                    v
+                }
+                Some(other) => {
+                    anyhow::bail!(
+                        "invalid `paths` argument: expected array of strings, got {other}"
+                    )
+                }
+            };
+            let include_suppressions = match args.get("include_suppressions") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(other) => anyhow::bail!(
+                    "invalid `include_suppressions` argument: expected boolean, got {other}"
+                ),
+            };
             if audit_all || !paths.is_empty() {
                 let report = crate::run_whole_repo_audit(&crate::WholeRepoAuditOptions {
                     dir: repo_dir,

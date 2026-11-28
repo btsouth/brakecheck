@@ -716,23 +716,109 @@ fn test_subject_stem(rel_path: &str) -> Option<String> {
     Some(stem.to_string())
 }
 
-fn mocked_relative_stem(specifier: &str) -> Option<String> {
+fn normalize_rel_parts(parts: &[&str]) -> Vec<String> {
+    let mut stack: Vec<String> = Vec::new();
+    for &seg in parts {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !stack.is_empty() && stack.last().map(String::as_str) != Some("..") {
+                    stack.pop();
+                } else {
+                    stack.push("..".to_string());
+                }
+            }
+            other => stack.push(other.to_ascii_lowercase()),
+        }
+    }
+    stack
+}
+
+fn strip_js_ext(s: &str) -> &str {
+    s.strip_suffix(".ts")
+        .or_else(|| s.strip_suffix(".tsx"))
+        .or_else(|| s.strip_suffix(".js"))
+        .or_else(|| s.strip_suffix(".jsx"))
+        .or_else(|| s.strip_suffix(".mjs"))
+        .or_else(|| s.strip_suffix(".cjs"))
+        .unwrap_or(s)
+}
+
+/// True when `vi.mock(spec)` / `jest.mock(spec)` resolves to the module under test for `rel_path`
+/// (sibling `foo.ts` for `foo.test.ts`, parent-of-`__tests__` `../foo` for `__tests__/foo.test.ts`,
+/// or mirrored `src/.../foo` for `tests/.../foo.test.ts`) rather than an unrelated module like `../models/user`.
+fn is_ts_self_mock_specifier(rel_path: &str, subject_stem: &str, specifier: &str) -> bool {
     let s = specifier
         .trim()
         .trim_matches(|c| c == '\'' || c == '"' || c == '`');
     if !s.starts_with("./") && !s.starts_with("../") {
-        return None;
+        return false;
     }
-    let last = s.rsplit('/').next()?.to_ascii_lowercase();
-    let stem = last
-        .strip_suffix(".ts")
-        .or_else(|| last.strip_suffix(".tsx"))
-        .or_else(|| last.strip_suffix(".js"))
-        .or_else(|| last.strip_suffix(".jsx"))
-        .or_else(|| last.strip_suffix(".mjs"))
-        .or_else(|| last.strip_suffix(".cjs"))
-        .unwrap_or(&last);
-    Some(stem.to_string())
+    let test_dir = rel_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let mut combined: Vec<&str> = test_dir.split('/').filter(|p| !p.is_empty()).collect();
+    combined.extend(s.split('/').filter(|p| !p.is_empty()));
+    let mut resolved = normalize_rel_parts(&combined);
+    let Some(last) = resolved.pop() else {
+        return false;
+    };
+    let mock_stem = strip_js_ext(&last).to_string();
+    if mock_stem != subject_stem {
+        return false;
+    }
+
+    let test_dir_norm = normalize_rel_parts(&test_dir.split('/').collect::<Vec<_>>());
+    // 1. Sibling module: `src/routes/user.test.ts` mocking `./user` -> `src/routes`
+    if resolved == test_dir_norm {
+        return true;
+    }
+    // 2. `__tests__` subdir: `src/routes/__tests__/user.test.ts` mocking `../user` -> `src/routes`
+    if test_dir_norm.last().map(String::as_str) == Some("__tests__") {
+        let mut parent = test_dir_norm.clone();
+        parent.pop();
+        if resolved == parent {
+            return true;
+        }
+    }
+    // 3. Top-level `tests/` or `test/` mirroring `src/` or `lib/`:
+    //    `tests/routes/user.test.ts` mocking `../../src/routes/user` -> `src/routes`
+    if let Some(first) = test_dir_norm.first().map(String::as_str)
+        && matches!(first, "tests" | "test")
+    {
+        let tail = &test_dir_norm[1..];
+        let mut mirror_src = vec!["src".to_string()];
+        mirror_src.extend_from_slice(tail);
+        let mut mirror_lib = vec!["lib".to_string()];
+        mirror_lib.extend_from_slice(tail);
+        if resolved == tail || resolved == mirror_src || resolved == mirror_lib {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_enclosing_conditional(node: Node<'_>) -> bool {
+    let mut cur = node.parent();
+    while let Some(p) = cur {
+        if matches!(
+            p.kind(),
+            "if_statement" | "ternary_expression" | "switch_statement"
+        ) {
+            return true;
+        }
+        // Stop walking up once we hit a function boundary (test callback).
+        if matches!(
+            p.kind(),
+            "arrow_function" | "function_expression" | "function_declaration"
+        ) {
+            break;
+        }
+        cur = p.parent();
+    }
+    false
+}
+
+fn is_string_like_arg(node: Node<'_>) -> bool {
+    matches!(node.kind(), "string" | "template_string")
 }
 
 pub fn audit_hollow_tests(
@@ -896,7 +982,7 @@ pub fn audit_hollow_tests_detailed(
                 let full_call = node_text(node, source);
                 let is_partial =
                     full_call.contains("importOriginal") || full_call.contains("requireActual");
-                if !is_partial && mocked_relative_stem(mod_txt).as_deref() == Some(subj) {
+                if !is_partial && is_ts_self_mock_specifier(rel_path, subj, mod_txt) {
                     findings.push(HollowFinding {
                         file: rel_path.to_string(),
                         line: node_line(node),
@@ -904,7 +990,7 @@ pub fn audit_hollow_tests_detailed(
                         severity: FindingSeverity::High,
                         kind: FindingKind::SelfMock,
                         detail: format!(
-                            "Test file mocks `{mod_txt}`, which matches the module under test (`{subj}`)."
+                            "Test file mocks `{mod_txt}`, which resolves to the module under test (`{subj}`)."
                         ),
                         hint: "Mock external boundaries (DB/HTTP/clock), not the module under test — or use importOriginal for partial spies."
                             .to_string(),
@@ -914,7 +1000,8 @@ pub fn audit_hollow_tests_detailed(
 
             // Detect existing skipped/disabled/focused tests during whole-repo `brakecheck audit`.
             if audit_skips {
-                let is_skipped_call = matches!(
+                let is_todo_call = matches!(fname, "it.todo" | "test.todo" | "describe.todo");
+                let is_unconditional_skip_or_focus = matches!(
                     fname,
                     "it.skip"
                         | "test.skip"
@@ -942,31 +1029,53 @@ pub fn audit_hollow_tests_detailed(
                         | "xdescribe"
                         | "fit"
                         | "fdescribe"
-                        | "it.todo"
-                        | "test.todo"
-                        | "describe.todo"
                 );
-                if is_skipped_call {
-                    *tests_scanned += 1;
-                    let tname = node
-                        .child_by_field_name("arguments")
-                        .and_then(|a| a.named_child(0))
-                        .map(|n| {
-                            node_text(n, source)
-                                .trim_matches(|c| c == '\'' || c == '"' || c == '`')
-                                .to_string()
-                        })
-                        .unwrap_or_else(|| fname.to_string());
-                    findings.push(HollowFinding {
-                        file: rel_path.to_string(),
-                        line: node_line(node),
-                        test_name: tname,
-                        severity: FindingSeverity::High,
-                        kind: FindingKind::TestSkipped,
-                        detail: format!("Test/suite is disabled or focused via `{fname}(...)`."),
-                        hint: "Re-enable the skipped test or remove `.only` and verify it passes."
-                            .to_string(),
-                    });
+                if is_todo_call || is_unconditional_skip_or_focus {
+                    let args_node = node.child_by_field_name("arguments");
+                    let first_arg = args_node.and_then(|a| a.named_child(0));
+                    // Playwright supports conditional runtime skips inside test bodies like
+                    // `test.skip(browserName !== 'firefox', 'reason')` or `if (cond) test.skip()`.
+                    // Only flag `test.skip` / `test.fixme` / `test.fail` when unconditional and
+                    // declaring a skipped test (first arg is a string test name) or unconditional 0-arg call.
+                    let is_playwright_conditional =
+                        matches!(fname, "test.skip" | "test.fixme" | "test.fail")
+                            && (has_enclosing_conditional(node)
+                                || first_arg.is_some_and(|a| !is_string_like_arg(a)));
+
+                    if !is_playwright_conditional {
+                        *tests_scanned += 1;
+                        let tname = first_arg
+                            .map(|n| {
+                                node_text(n, source)
+                                    .trim_matches(|c| c == '\'' || c == '"' || c == '`')
+                                    .to_string()
+                            })
+                            .unwrap_or_else(|| fname.to_string());
+                        let (severity, detail, hint) = if is_todo_call {
+                            (
+                                FindingSeverity::Low,
+                                format!("Placeholder todo test `{fname}(...)`."),
+                                "Implement this pending test case when the feature is ready."
+                                    .to_string(),
+                            )
+                        } else {
+                            (
+                                FindingSeverity::High,
+                                format!("Test/suite is disabled or focused via `{fname}(...)`."),
+                                "Re-enable the skipped test or remove `.only` and verify it passes."
+                                    .to_string(),
+                            )
+                        };
+                        findings.push(HollowFinding {
+                            file: rel_path.to_string(),
+                            line: node_line(node),
+                            test_name: tname,
+                            severity,
+                            kind: FindingKind::TestSkipped,
+                            detail,
+                            hint,
+                        });
+                    }
                 }
             }
 

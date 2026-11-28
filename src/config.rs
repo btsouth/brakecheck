@@ -24,7 +24,7 @@ pub struct Cli {
     pub dir: PathBuf,
 
     /// Audit specific file(s), directories, or globs instead of a git diff (repeatable or comma-separated)
-    #[arg(long, value_delimiter = ',')]
+    #[arg(long)]
     pub files: Vec<String>,
 
     /// Diff only staged changes (--cached)
@@ -284,11 +284,13 @@ impl AcceptedSurvivorsFile {
     }
 
     pub fn is_accepted(&self, key: &str, rel_file: &str) -> bool {
-        let k_low = key.to_ascii_lowercase();
+        let k_low = key.trim().to_ascii_lowercase();
+        if k_low.len() != 8 {
+            return false;
+        }
         self.accept.iter().any(|entry| {
             let ek = entry.key.trim().to_ascii_lowercase();
-            let key_ok =
-                !ek.is_empty() && (ek == k_low || (ek.len() >= 4 && k_low.starts_with(&ek)));
+            let key_ok = ek.len() == 8 && ek == k_low;
             let file_ok = entry
                 .file
                 .as_deref()
@@ -306,9 +308,9 @@ impl AcceptedSurvivorsFile {
         reason: &str,
     ) -> Result<PathBuf> {
         let k = key.trim().to_ascii_lowercase();
-        if k.len() < 4 || !k.chars().all(|c| c.is_ascii_hexdigit()) {
+        if k.len() != 8 || !k.chars().all(|c| c.is_ascii_hexdigit()) {
             anyhow::bail!(
-                "invalid mutant key '{key}': expected an 8-character hex key shown in brakecheck output"
+                "invalid mutant key '{key}': expected an exact 8-character hex key shown in brakecheck output"
             );
         }
         let r = reason.trim();
@@ -440,8 +442,43 @@ fn collect_source_files_under_dir(
     Ok(())
 }
 
+/// Split comma-separated `--files` values ONLY outside `{...}` brace groups so brace globs like
+/// `src/**/*.{ts,py}` stay intact while `--files a.ts,b.ts` continues to work.
+fn split_commas_outside_braces(raw_files: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in raw_files {
+        let mut depth = 0usize;
+        let mut cur = String::new();
+        for ch in raw.chars() {
+            match ch {
+                '{' => {
+                    depth += 1;
+                    cur.push(ch);
+                }
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    cur.push(ch);
+                }
+                ',' if depth == 0 => {
+                    let t = cur.trim();
+                    if !t.is_empty() {
+                        out.push(t.to_string());
+                    }
+                    cur.clear();
+                }
+                _ => cur.push(ch),
+            }
+        }
+        let t = cur.trim();
+        if !t.is_empty() {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
 /// Resolve explicit `--files` entries supporting regular files, directories (recursively expanded),
-/// and glob patterns (e.g. `src/auth/**/*.ts`).
+/// and glob patterns (including cwd-relative globs and brace globs like `src/**/*.{ts,py}`).
 fn resolve_explicit_files(
     start_dir: &Path,
     repo_root: &Path,
@@ -450,16 +487,21 @@ fn resolve_explicit_files(
     no_default_ignore: bool,
 ) -> Result<Vec<String>> {
     let repo_canon = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let start_canon = std::fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
+    let start_rel = start_canon
+        .strip_prefix(&repo_canon)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .filter(|s| !s.is_empty());
     let mut resolved = BTreeSet::new();
     let mut all_repo_source_files: Option<BTreeSet<String>> = None;
 
-    for raw in raw_files {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.contains('*') || trimmed.contains('?') {
-            let norm_pat = trimmed.replace('\\', "/");
+    for trimmed in split_commas_outside_braces(raw_files) {
+        if trimmed.contains('*') || trimmed.contains('?') || trimmed.contains('{') {
+            let norm_pat = trimmed
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_string();
             let pool = match &all_repo_source_files {
                 Some(p) => p,
                 None => {
@@ -475,11 +517,26 @@ fn resolve_explicit_files(
                     all_repo_source_files.as_ref().unwrap()
                 }
             };
+            // Try cwd-relative glob first when run from a subdirectory, then fall back to repo-root-relative.
             let mut matched_any = false;
-            for rel in pool {
-                if crate::glob_matches(&norm_pat, rel) {
-                    resolved.insert(rel.clone());
-                    matched_any = true;
+            if let Some(ref sub) = start_rel
+                && !norm_pat.starts_with(&format!("{sub}/"))
+                && norm_pat != *sub
+            {
+                let sub_pat = format!("{sub}/{norm_pat}");
+                for rel in pool {
+                    if crate::glob_matches(&sub_pat, rel) {
+                        resolved.insert(rel.clone());
+                        matched_any = true;
+                    }
+                }
+            }
+            if !matched_any {
+                for rel in pool {
+                    if crate::glob_matches(&norm_pat, rel) {
+                        resolved.insert(rel.clone());
+                        matched_any = true;
+                    }
                 }
             }
             if !matched_any {
@@ -491,7 +548,7 @@ fn resolve_explicit_files(
             continue;
         }
 
-        let p = Path::new(trimmed);
+        let p = Path::new(&trimmed);
         let candidate = if p.is_absolute() {
             p.to_path_buf()
         } else {

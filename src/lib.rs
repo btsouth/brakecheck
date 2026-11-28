@@ -102,13 +102,36 @@ fn match_path_segments(pat_segs: &[&str], path_segs: &[&str]) -> bool {
     match_segment(pat_segs[0], path_segs[0]) && match_path_segments(&pat_segs[1..], &path_segs[1..])
 }
 
+fn expand_brace_globs(pattern: &str) -> Vec<String> {
+    if let Some(open) = pattern.find('{')
+        && let Some(rel_close) = pattern[open + 1..].find('}')
+    {
+        let close = open + 1 + rel_close;
+        let prefix = &pattern[..open];
+        let body = &pattern[open + 1..close];
+        let suffix = &pattern[close + 1..];
+        let mut out = Vec::new();
+        for alt in body.split(',') {
+            let expanded = format!("{prefix}{alt}{suffix}");
+            out.extend(expand_brace_globs(&expanded));
+        }
+        return out;
+    }
+    vec![pattern.to_string()]
+}
+
 /// Segment-aware glob matcher: `*` matches within a single path segment (never crossing `/`),
-/// `?` matches one character, and `**` matches zero or more path segments anywhere in the pattern.
+/// `?` matches one character, `{a,b}` expands alternatives, and `**` matches zero or more path segments.
 pub fn glob_matches(pattern: &str, path: &str) -> bool {
     let pat = pattern.trim().replace('\\', "/");
     let path_norm = path.trim().replace('\\', "/");
     if pat.is_empty() || path_norm.is_empty() {
         return false;
+    }
+    if pat.contains('{') && pat.contains('}') {
+        return expand_brace_globs(&pat)
+            .iter()
+            .any(|sub| glob_matches(sub, &path_norm));
     }
     if !pat.contains('*') && !pat.contains('?') {
         let clean = pat.trim_end_matches('/');
@@ -267,6 +290,73 @@ fn path_matches_audit_filter(rel: &str, filters: &[String]) -> bool {
     })
 }
 
+fn resolve_audit_filters(
+    start_dir: &Path,
+    repo_root: &Path,
+    raw_paths: &[String],
+) -> Result<Vec<String>> {
+    let repo_canon = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let start_canon = std::fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
+    let start_rel = start_canon
+        .strip_prefix(&repo_canon)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .filter(|s| !s.is_empty());
+
+    let mut out = Vec::new();
+    for raw in raw_paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_glob = trimmed.contains('*') || trimmed.contains('?') || trimmed.contains('{');
+        if is_glob {
+            let norm = trimmed
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_string();
+            if let Some(ref sub) = start_rel
+                && !norm.starts_with(&format!("{sub}/"))
+                && norm != *sub
+            {
+                out.push(format!("{sub}/{norm}"));
+            }
+            out.push(norm);
+            continue;
+        }
+        let p = Path::new(trimmed);
+        let candidate = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            let from_start = start_canon.join(p);
+            if from_start.exists() {
+                from_start
+            } else {
+                repo_canon.join(p)
+            }
+        };
+        if !candidate.exists() {
+            anyhow::bail!("audit path not found: {}", trimmed);
+        }
+        let canon = std::fs::canonicalize(&candidate)
+            .with_context(|| format!("resolve {}", candidate.display()))?;
+        let rel = canon.strip_prefix(&repo_canon).map_err(|_| {
+            anyhow::anyhow!(
+                "audit path '{}' is outside repository root '{}'",
+                trimmed,
+                repo_canon.display()
+            )
+        })?;
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if rel_str.is_empty() {
+            out.push(".".to_string());
+        } else {
+            out.push(rel_str);
+        }
+    }
+    Ok(out)
+}
+
 /// Whole-repo (or path-filtered) sub-second static test-integrity audit across JS/TS, Python, Go, and Rust.
 /// Runs with zero test execution and zero file modifications.
 pub fn run_whole_repo_audit(opts: &WholeRepoAuditOptions) -> Result<AuditReport> {
@@ -275,9 +365,14 @@ pub fn run_whole_repo_audit(opts: &WholeRepoAuditOptions) -> Result<AuditReport>
     let repo_root = git::find_repo_root(&start_dir).unwrap_or_else(|_| start_dir.clone());
     let fc = FileConfig::load(&repo_root).unwrap_or_default();
 
+    let explicit_filters = !opts.paths.is_empty();
+    let mut effective_filters = if explicit_filters {
+        resolve_audit_filters(&start_dir, &repo_root, &opts.paths)?
+    } else {
+        Vec::new()
+    };
     // If invoked from a subdirectory with no explicit paths, scope to that subdirectory automatically.
-    let mut effective_filters = opts.paths.clone();
-    if effective_filters.is_empty()
+    if !explicit_filters
         && let Ok(sub) = start_dir.strip_prefix(&repo_root)
         && !sub.as_os_str().is_empty()
     {
@@ -299,6 +394,13 @@ pub fn run_whole_repo_audit(opts: &WholeRepoAuditOptions) -> Result<AuditReport>
             }
         })
         .collect();
+
+    if explicit_filters && candidate_files.is_empty() {
+        anyhow::bail!(
+            "audit path/pattern {:?} matched 0 supported test files",
+            opts.paths
+        );
+    }
 
     let per_file: Vec<(usize, usize, usize, Vec<HollowFinding>)> = candidate_files
         .par_iter()
@@ -1024,6 +1126,44 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                 hollow_findings.append(&mut inline_res.findings);
             }
             let mut file_mutants = lang::collect_mutants(rel_path, lang_id, &src, lines)?;
+            if !file_mutants.is_empty() {
+                // Compute occurrence indices across the ENTIRE file (not only changed lines)
+                // so stable mutant keys stay identical between diff runs, `--files`, `--only`,
+                // and `.brakecheck-accept.toml`!
+                let line_count = src.lines().count().max(1);
+                let is_whole_file = lines.len() >= line_count;
+                if is_whole_file {
+                    mutant::assign_stable_keys(&mut file_mutants);
+                } else {
+                    let all_lines: BTreeSet<usize> = (1..=line_count).collect();
+                    if let Ok(mut full_mutants) =
+                        lang::collect_mutants(rel_path, lang_id, &src, &all_lines)
+                    {
+                        mutant::assign_stable_keys(&mut full_mutants);
+                        let key_map: BTreeMap<(usize, usize, &'static str, String), String> =
+                            full_mutants
+                                .into_iter()
+                                .map(|m| {
+                                    (
+                                        (m.start_byte, m.end_byte, m.kind.as_str(), m.replacement),
+                                        m.key,
+                                    )
+                                })
+                                .collect();
+                        for m in &mut file_mutants {
+                            if let Some(k) = key_map.get(&(
+                                m.start_byte,
+                                m.end_byte,
+                                m.kind.as_str(),
+                                m.replacement.clone(),
+                            )) {
+                                m.key = k.clone();
+                            }
+                        }
+                    }
+                    mutant::assign_stable_keys(&mut file_mutants);
+                }
+            }
             candidates.append(&mut file_mutants);
         }
     }
