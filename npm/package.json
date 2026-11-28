@@ -1,6 +1,6 @@
 {
   "name": "brakecheck",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Fast polyglot diff-only mutation tester and test-integrity gate for AI-assisted development",
   "license": "MIT",
   "type": "module",
