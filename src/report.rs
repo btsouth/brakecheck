@@ -610,9 +610,7 @@ fn escape_gha_data(s: &str) -> String {
 }
 
 fn escape_gha_prop(s: &str) -> String {
-    escape_gha_data(s)
-        .replace(':', "%3A")
-        .replace(',', "%2C")
+    escape_gha_data(s).replace(':', "%3A").replace(',', "%2C")
 }
 
 /// Render GitHub Actions workflow commands (`::error` / `::warning`) that appear inline on PR diffs.
@@ -623,7 +621,11 @@ pub fn render_github_annotations(report: &RunReport) -> String {
             Impact::Critical => "error",
             Impact::High | Impact::Medium => "warning",
         };
-        let title = escape_gha_prop(&format!("brakecheck: {} ({})", s.kind.as_str(), s.impact.label()));
+        let title = escape_gha_prop(&format!(
+            "brakecheck: {} ({})",
+            s.kind.as_str(),
+            s.impact.label()
+        ));
         let file = escape_gha_prop(&s.file);
         let msg = escape_gha_data(&format!(
             "Surviving {} mutation left tests green: `{}` -> `{}`. {}",

@@ -826,7 +826,9 @@ mod tests {
         };
         let inst = instrument_source("a.ts", LanguageId::TypeScript, src, &[m1, m2]);
         assert!(inst.contains("__BC_M??globalThis.Deno?.env?.get?.(\"__BC_M\")) !== \"1\""));
-        assert!(inst.contains("__BC_M??globalThis.Deno?.env?.get?.(\"__BC_M\"))===\"2\"?((a > b)):(a >= b)"));
+        assert!(inst.contains(
+            "__BC_M??globalThis.Deno?.env?.get?.(\"__BC_M\"))===\"2\"?((a > b)):(a >= b)"
+        ));
     }
 
     #[cfg(unix)]

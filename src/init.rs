@@ -144,8 +144,7 @@ fn write_init_file(path: &Path, content: &str, force: bool, executable: bool) ->
         );
     }
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create {}", parent.display()))?;
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     std::fs::write(path, content).with_context(|| format!("write {}", path.display()))?;
     #[cfg(unix)]
@@ -219,7 +218,13 @@ fn install_claude_hook(repo_dir: &Path, force: bool) -> Result<()> {
 
 fn resolve_git_hooks_dir(repo_dir: &Path) -> Result<PathBuf> {
     let out = std::process::Command::new("git")
-        .args(["-C", &repo_dir.to_string_lossy(), "rev-parse", "--git-path", "hooks"])
+        .args([
+            "-C",
+            &repo_dir.to_string_lossy(),
+            "rev-parse",
+            "--git-path",
+            "hooks",
+        ])
         .output()
         .context("run git rev-parse --git-path hooks")?;
     if !out.status.success() {
