@@ -194,8 +194,7 @@ fn write_init_file(path: &Path, content: &str, force: bool, executable: bool) ->
         );
     }
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create {}", parent.display()))?;
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     std::fs::write(path, content).with_context(|| format!("write {}", path.display()))?;
     #[cfg(unix)]
@@ -232,9 +231,7 @@ fn install_claude_hook(repo_dir: &Path, force: bool) -> Result<()> {
         .entry("hooks")
         .or_insert_with(|| serde_json::json!({}))
         .as_object_mut()
-        .ok_or_else(|| {
-            anyhow::anyhow!("hooks in {} must be an object", settings_path.display())
-        })?;
+        .ok_or_else(|| anyhow::anyhow!("hooks in {} must be an object", settings_path.display()))?;
     let stop_arr = hooks_obj
         .entry("Stop")
         .or_insert_with(|| serde_json::json!([]))
@@ -290,16 +287,17 @@ fn resolve_git_hooks_dir(repo_dir: &Path) -> Result<(PathBuf, Option<String>)> {
 
     if let Some(local) = local_hooks {
         let p = PathBuf::from(local);
-        let dir = if p.is_absolute() {
-            p
-        } else {
-            repo_dir.join(p)
-        };
+        let dir = if p.is_absolute() { p } else { repo_dir.join(p) };
         return Ok((dir, None));
     }
 
     let out = std::process::Command::new("git")
-        .args(["-C", &repo_dir.to_string_lossy(), "rev-parse", "--git-common-dir"])
+        .args([
+            "-C",
+            &repo_dir.to_string_lossy(),
+            "rev-parse",
+            "--git-common-dir",
+        ])
         .output()
         .context("run git rev-parse --git-common-dir")?;
     if !out.status.success() {
