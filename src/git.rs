@@ -777,6 +777,9 @@ fn looks_like_constant_true_py_skipif(t: &str) -> bool {
 
 fn looks_like_skip_or_focus(line: &str) -> bool {
     let t = line.trim();
+    let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+    let is_rust_ignore_attr =
+        t.starts_with("#[") && (compact.contains("#[ignore") || compact.contains("#[cfg(any())]"));
     contains_word_prefix(t, "it.skip(")
         || contains_word_prefix(t, "test.skip(")
         || contains_word_prefix(t, "test.fixme(")
@@ -818,8 +821,7 @@ fn looks_like_skip_or_focus(line: &str) -> bool {
         || t.contains("unittest.SkipTest")
         || contains_word_prefix(t, "SkipTest(")
         || contains_word_prefix(t, "skipTest(")
-        || t.contains("#[ignore")
-        || t.contains("#[cfg(any())]")
+        || is_rust_ignore_attr
         || contains_word_prefix(t, "t.Skip(")
         || contains_word_prefix(t, "t.Skipf(")
         || contains_word_prefix(t, "t.SkipNow(")

@@ -584,10 +584,80 @@ const DIRECT_ASSERT_FNS: &[&str] = &[
     "fail",
 ];
 
-fn is_imported_assertion_helper_name(fn_txt: &str, local_defs: &BTreeSet<String>) -> bool {
-    // Only bare identifiers NOT defined in this file (e.g. `import { expectNoAccessibilityViolations }`).
-    // Never match member calls like `page.expectNothing()` or same-file empty `function expectOk() {}`!
-    if fn_txt.contains('.') || local_defs.contains(fn_txt) {
+/// Collect identifiers bound via `import` statements or `require(...)` destructuring/assignments.
+fn collect_imported_bindings(root: Node<'_>, source: &str) -> BTreeSet<String> {
+    let mut imported = BTreeSet::new();
+    fn visit(node: Node<'_>, source: &str, imported: &mut BTreeSet<String>) {
+        match node.kind() {
+            "import_clause" => {
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c) {
+                    if ch.kind() == "identifier" {
+                        imported.insert(node_text(ch, source).to_string());
+                    }
+                }
+            }
+            "import_specifier" => {
+                // `import { foo as bar }` binds `bar`; `import { foo }` binds `foo`.
+                if let Some(alias) = node.child_by_field_name("alias") {
+                    imported.insert(node_text(alias, source).to_string());
+                } else if let Some(name) = node.child_by_field_name("name") {
+                    imported.insert(node_text(name, source).to_string());
+                }
+            }
+            "namespace_import" => {
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c) {
+                    if ch.kind() == "identifier" {
+                        imported.insert(node_text(ch, source).to_string());
+                    }
+                }
+            }
+            "variable_declarator" => {
+                if let Some(val) = node.child_by_field_name("value")
+                    && val.kind() == "call_expression"
+                    && val
+                        .child_by_field_name("function")
+                        .is_some_and(|f| node_text(f, source) == "require")
+                    && let Some(lhs) = node.child_by_field_name("name")
+                {
+                    fn collect_lhs(n: Node<'_>, source: &str, out: &mut BTreeSet<String>) {
+                        match n.kind() {
+                            "identifier" | "shorthand_property_identifier_pattern" => {
+                                out.insert(node_text(n, source).to_string());
+                            }
+                            "pair_pattern" => {
+                                if let Some(v) = n.child_by_field_name("value") {
+                                    collect_lhs(v, source, out);
+                                }
+                            }
+                            _ => {
+                                let mut c = n.walk();
+                                for ch in n.named_children(&mut c) {
+                                    collect_lhs(ch, source, out);
+                                }
+                            }
+                        }
+                    }
+                    collect_lhs(lhs, source, imported);
+                }
+            }
+            _ => {}
+        }
+        let mut c = node.walk();
+        for ch in node.children(&mut c) {
+            visit(ch, source, imported);
+        }
+    }
+    visit(root, source, &mut imported);
+    imported
+}
+
+fn is_imported_assertion_helper_name(fn_txt: &str, imported_bindings: &BTreeSet<String>) -> bool {
+    // Only bare identifiers explicitly bound by `import` or `require(...)`
+    // (e.g. `import { expectNoAccessibilityViolations } from './a11y'`).
+    // Same-file definitions (functions, generators, arrows, aliases, mocks, params) NEVER qualify by name.
+    if fn_txt.contains('.') || !imported_bindings.contains(fn_txt) {
         return false;
     }
     if matches!(fn_txt, "expectTypeOf" | "expectType" | "assertType") {
@@ -604,9 +674,9 @@ fn is_imported_assertion_helper_name(fn_txt: &str, local_defs: &BTreeSet<String>
     starts_expect_helper || starts_assert_helper
 }
 
-fn is_direct_assert_call(fn_txt: &str, local_defs: &BTreeSet<String>) -> bool {
+fn is_direct_assert_call(fn_txt: &str, imported_bindings: &BTreeSet<String>) -> bool {
     DIRECT_ASSERT_FNS.contains(&fn_txt)
-        || is_imported_assertion_helper_name(fn_txt, local_defs)
+        || is_imported_assertion_helper_name(fn_txt, imported_bindings)
         || fn_txt.starts_with("assert.")
         || fn_txt.starts_with("sinon.assert.")
         || fn_txt == "fc.assert"
@@ -678,48 +748,46 @@ fn node_contains_any_assertion_or_helper(
     false
 }
 
-/// Collect `(assertion_helpers, all_local_defined_fn_names)` in this file using a true fixed point.
+/// Collect `(assertion_helpers, imported_bindings)` in this file using a true fixed point.
 fn collect_assertion_helpers(root: Node<'_>, source: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    let imported_bindings = collect_imported_bindings(root, source);
     let mut defs: Vec<(String, Node<'_>)> = Vec::new();
-    let mut local_defs = BTreeSet::new();
-    fn visit<'a>(
-        node: Node<'a>,
-        source: &str,
-        defs: &mut Vec<(String, Node<'a>)>,
-        local_defs: &mut BTreeSet<String>,
-    ) {
-        if node.kind() == "function_declaration"
-            && let Some(name) = node.child_by_field_name("name")
+    fn visit<'a>(node: Node<'a>, source: &str, defs: &mut Vec<(String, Node<'a>)>) {
+        if matches!(
+            node.kind(),
+            "function_declaration" | "generator_function_declaration"
+        ) && let Some(name) = node.child_by_field_name("name")
             && let Some(body) = node.child_by_field_name("body")
         {
-            let n = node_text(name, source).to_string();
-            local_defs.insert(n.clone());
-            defs.push((n, body));
+            defs.push((node_text(name, source).to_string(), body));
         } else if node.kind() == "variable_declarator"
             && let Some(name) = node.child_by_field_name("name")
             && let Some(val) = node.child_by_field_name("value")
             && matches!(
                 val.kind(),
-                "arrow_function" | "function_expression" | "function"
+                "arrow_function" | "function_expression" | "function" | "generator_function"
             )
         {
-            let n = node_text(name, source).to_string();
-            local_defs.insert(n.clone());
-            defs.push((n, val));
+            defs.push((node_text(name, source).to_string(), val));
         }
         let mut cursor = node.walk();
         for ch in node.children(&mut cursor) {
-            visit(ch, source, defs, local_defs);
+            visit(ch, source, defs);
         }
     }
-    visit(root, source, &mut defs, &mut local_defs);
+    visit(root, source, &mut defs);
 
     let mut helpers = BTreeSet::new();
     loop {
         let mut added = false;
         for (name, body) in &defs {
             if !helpers.contains(name)
-                && node_contains_any_assertion_or_helper(*body, source, &helpers, &local_defs)
+                && node_contains_any_assertion_or_helper(
+                    *body,
+                    source,
+                    &helpers,
+                    &imported_bindings,
+                )
             {
                 helpers.insert(name.clone());
                 added = true;
@@ -729,7 +797,7 @@ fn collect_assertion_helpers(root: Node<'_>, source: &str) -> (BTreeSet<String>,
             break;
         }
     }
-    (helpers, local_defs)
+    (helpers, imported_bindings)
 }
 
 fn test_subject_stem(rel_path: &str) -> Option<String> {

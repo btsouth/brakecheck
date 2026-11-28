@@ -677,22 +677,27 @@ fn contains_exact_decorator_marker(dt: &str, marker: &str) -> bool {
     false
 }
 
-fn py_call_has_strict_true_kwarg(call_node: Node<'_>, source: &str) -> bool {
+fn py_xfail_kwargs(call_node: Node<'_>, source: &str) -> (bool, bool) {
     let Some(args) = call_node.child_by_field_name("arguments") else {
-        return false;
+        return (false, false);
     };
+    let mut strict_true = false;
+    let mut run_false = false;
     let mut c = args.walk();
     for ch in args.named_children(&mut c) {
         if ch.kind() == "keyword_argument"
             && let Some(name) = ch.child_by_field_name("name")
             && let Some(val) = ch.child_by_field_name("value")
-            && node_text(name, source) == "strict"
-            && val.kind() == "true"
         {
-            return true;
+            let n = node_text(name, source);
+            if n == "strict" && val.kind() == "true" {
+                strict_true = true;
+            } else if n == "run" && val.kind() == "false" {
+                run_false = true;
+            }
         }
     }
-    false
+    (strict_true, run_false)
 }
 
 fn py_decorator_skip_severity(dec_node: Node<'_>, source: &str) -> Option<FindingSeverity> {
@@ -705,9 +710,14 @@ fn py_decorator_skip_severity(dec_node: Node<'_>, source: &str) -> Option<Findin
     if contains_exact_decorator_marker(dt, "pytest.mark.xfail") {
         if let Some(call) = dec_node.named_child(0)
             && call.kind() == "call"
-            && py_call_has_strict_true_kwarg(call, source)
         {
-            return None;
+            let (strict_true, run_false) = py_xfail_kwargs(call, source);
+            if run_false {
+                return Some(FindingSeverity::High);
+            }
+            if strict_true {
+                return None;
+            }
         }
         return Some(FindingSeverity::Medium);
     }

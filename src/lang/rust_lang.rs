@@ -624,19 +624,133 @@ fn rust_has_direct_assertion(node: Node<'_>, source: &str) -> bool {
     false
 }
 
-fn rust_is_free_helper_call(func_node: Node<'_>, source: &str, helpers: &BTreeSet<String>) -> bool {
-    // Only match bare identifier calls (`helper(...)`) or `self::helper` / `super::helper`,
-    // NEVER type-associated calls like `Vec::new()` colliding with an unrelated `Foo::new`!
+fn attr_is_cfg_with_test(attr_text: &str) -> bool {
+    let trimmed = attr_text
+        .trim()
+        .trim_start_matches("#[")
+        .trim_end_matches(']')
+        .trim();
+    let Some(rest) = trimmed
+        .strip_prefix("cfg(")
+        .and_then(|s| s.strip_suffix(')'))
+    else {
+        return false;
+    };
+    // Match `test` as a standalone word token inside `cfg(...)`, e.g. `cfg(test)`, `cfg(all(test, unix))`
+    // (avoiding `not(test)` where `not(test)` is negated).
+    let compact: String = rest.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.contains("not(test)") {
+        return false;
+    }
+    let bytes = compact.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = compact[start..].find("test") {
+        let abs = start + pos;
+        let end = abs + 4;
+        let before_ok =
+            abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
+        let after_ok =
+            end >= bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn node_has_cfg_test_attr(node: Node<'_>, source: &str) -> bool {
+    let mut prev = node.prev_sibling();
+    while let Some(sib) = prev {
+        if sib.kind() == "attribute_item" {
+            if attr_is_cfg_with_test(node_text(sib, source)) {
+                return true;
+            }
+            prev = sib.prev_sibling();
+        } else if matches!(sib.kind(), "line_comment" | "block_comment") {
+            prev = sib.prev_sibling();
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn is_in_any_cfg_test_scope(node: Node<'_>, source: &str) -> bool {
+    if node_has_cfg_test_attr(node, source) {
+        return true;
+    }
+    let mut cur = node.parent();
+    while let Some(p) = cur {
+        if matches!(p.kind(), "mod_item" | "impl_item") && node_has_cfg_test_attr(p, source) {
+            return true;
+        }
+        cur = p.parent();
+    }
+    false
+}
+
+fn is_rust_test_file_path(rel_path: &str) -> bool {
+    if crate::git::is_test_file(rel_path) {
+        return true;
+    }
+    let low = rel_path.to_ascii_lowercase();
+    low == "tests.rs" || low.ends_with("/tests.rs") || low == "test.rs" || low.ends_with("/test.rs")
+}
+
+fn enclosing_impl_type_name(node: Node<'_>, source: &str) -> Option<String> {
+    let mut cur = node.parent();
+    while let Some(p) = cur {
+        if p.kind() == "impl_item" {
+            let ty = p.child_by_field_name("type")?;
+            let raw = node_text(ty, source).trim();
+            let base = raw.split('<').next().unwrap_or(raw).trim();
+            let tail = base.rsplit("::").next().unwrap_or(base).trim();
+            if !tail.is_empty() {
+                return Some(tail.to_string());
+            }
+            return None;
+        }
+        if matches!(p.kind(), "mod_item" | "source_file") {
+            return None;
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+struct RustTestHelpers {
+    free: BTreeSet<String>,
+    qualified: BTreeSet<String>,
+}
+
+fn rust_is_helper_call(func_node: Node<'_>, source: &str, helpers: &RustTestHelpers) -> bool {
     match func_node.kind() {
-        "identifier" => helpers.contains(node_text(func_node, source)),
+        "identifier" => helpers.free.contains(node_text(func_node, source)),
         "scoped_identifier" => {
-            let txt = node_text(func_node, source);
-            if let Some(rest) = txt
-                .strip_prefix("self::")
-                .or_else(|| txt.strip_prefix("super::"))
-                && !rest.contains("::")
-            {
-                return helpers.contains(rest);
+            let txt = node_text(func_node, source).trim();
+            // Exact `Type::method` match for test-scoped `impl Type` helpers (e.g. `H::assert_state`)
+            if helpers.qualified.contains(txt) {
+                return true;
+            }
+            let parts: Vec<&str> = txt.split("::").collect();
+            if parts.len() >= 2 {
+                let tail = *parts.last().unwrap_or(&"");
+                let parent_seg = parts[parts.len() - 2];
+                // Match `Type::method` even when qualified with module prefix like `helpers::H::assert_state`
+                if helpers.qualified.contains(&format!("{parent_seg}::{tail}")) {
+                    return true;
+                }
+                // Module-qualified free helper calls (`helpers::check`, `super::testutil::check`,
+                // `crate::assert_two`, `self::check`): module segments start lowercase, whereas
+                // type-associated calls like `Vec::new()` start with an uppercase type name!
+                let parent_is_module = parent_seg
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_lowercase() || c == '_');
+                if parent_is_module && helpers.free.contains(tail) {
+                    return true;
+                }
             }
             false
         }
@@ -644,10 +758,10 @@ fn rust_is_free_helper_call(func_node: Node<'_>, source: &str, helpers: &BTreeSe
     }
 }
 
-fn rust_body_calls_any_helper(node: Node<'_>, source: &str, helpers: &BTreeSet<String>) -> bool {
+fn rust_body_calls_any_helper(node: Node<'_>, source: &str, helpers: &RustTestHelpers) -> bool {
     if node.kind() == "call_expression"
         && let Some(f) = node.child_by_field_name("function")
-        && rust_is_free_helper_call(f, source, helpers)
+        && rust_is_helper_call(f, source, helpers)
     {
         return true;
     }
@@ -660,40 +774,27 @@ fn rust_body_calls_any_helper(node: Node<'_>, source: &str, helpers: &BTreeSet<S
     false
 }
 
-fn is_inside_impl_block(node: Node<'_>) -> bool {
-    let mut cur = node.parent();
-    while let Some(p) = cur {
-        if p.kind() == "impl_item" {
-            return true;
-        }
-        if matches!(p.kind(), "mod_item" | "source_file") {
-            return false;
-        }
-        cur = p.parent();
-    }
-    false
-}
-
-fn collect_rust_assertion_helpers(
-    root: Node<'_>,
-    rel_path: &str,
-    source: &str,
-) -> BTreeSet<String> {
-    let file_is_test = crate::git::is_test_file(rel_path);
-    let mut funcs: Vec<(String, Node<'_>)> = Vec::new();
+fn collect_rust_assertion_helpers(root: Node<'_>, rel_path: &str, source: &str) -> RustTestHelpers {
+    let file_is_test = is_rust_test_file_path(rel_path);
+    // `(name, is_qualified, body)`
+    let mut funcs: Vec<(String, bool, Node<'_>)> = Vec::new();
     fn collect_fns<'a>(
         node: Node<'a>,
         source: &str,
         file_is_test: bool,
-        out: &mut Vec<(String, Node<'a>)>,
+        out: &mut Vec<(String, bool, Node<'a>)>,
     ) {
         if node.kind() == "function_item"
-            && !is_inside_impl_block(node)
-            && (file_is_test || is_inside_cfg_test_mod(node, source))
+            && (file_is_test || is_in_any_cfg_test_scope(node, source))
             && let Some(name_n) = node.child_by_field_name("name")
             && let Some(body) = node.child_by_field_name("body")
         {
-            out.push((node_text(name_n, source).to_string(), body));
+            let fn_name = node_text(name_n, source);
+            if let Some(ty_name) = enclosing_impl_type_name(node, source) {
+                out.push((format!("{ty_name}::{fn_name}"), true, body));
+            } else {
+                out.push((fn_name.to_string(), false, body));
+            }
         }
         let mut c = node.walk();
         for ch in node.children(&mut c) {
@@ -702,18 +803,34 @@ fn collect_rust_assertion_helpers(
     }
     collect_fns(root, source, file_is_test, &mut funcs);
 
-    let mut helpers = BTreeSet::new();
-    for (name, body) in &funcs {
+    let mut helpers = RustTestHelpers {
+        free: BTreeSet::new(),
+        qualified: BTreeSet::new(),
+    };
+    for (name, is_qual, body) in &funcs {
         if rust_has_test_assertion_macro(*body, source) {
-            helpers.insert(name.clone());
+            if *is_qual {
+                helpers.qualified.insert(name.clone());
+            } else {
+                helpers.free.insert(name.clone());
+            }
         }
     }
-    // True fixed-point propagation for multi-hop test assertion helpers inside test modules/files.
+    // True fixed-point propagation for multi-hop test assertion helpers inside test scope.
     loop {
         let mut added = false;
-        for (name, body) in &funcs {
-            if !helpers.contains(name) && rust_body_calls_any_helper(*body, source, &helpers) {
-                helpers.insert(name.clone());
+        for (name, is_qual, body) in &funcs {
+            let already = if *is_qual {
+                helpers.qualified.contains(name)
+            } else {
+                helpers.free.contains(name)
+            };
+            if !already && rust_body_calls_any_helper(*body, source, &helpers) {
+                if *is_qual {
+                    helpers.qualified.insert(name.clone());
+                } else {
+                    helpers.free.insert(name.clone());
+                }
                 added = true;
             }
         }
@@ -789,13 +906,13 @@ pub fn audit_hollow_tests_detailed(
     let mut tests_scanned = 0usize;
     let mut inline_test_lines = 0usize;
 
-    fn has_rust_assertion(node: Node<'_>, source: &str, helpers: &BTreeSet<String>) -> bool {
+    fn has_rust_assertion(node: Node<'_>, source: &str, helpers: &RustTestHelpers) -> bool {
         if rust_has_direct_assertion(node, source) {
             return true;
         }
         if node.kind() == "call_expression"
             && let Some(f) = node.child_by_field_name("function")
-            && rust_is_free_helper_call(f, source, helpers)
+            && rust_is_helper_call(f, source, helpers)
         {
             return true;
         }
@@ -814,7 +931,7 @@ pub fn audit_hollow_tests_detailed(
         rel_path: &str,
         source: &str,
         changed_lines: &BTreeSet<usize>,
-        helpers: &BTreeSet<String>,
+        helpers: &RustTestHelpers,
         audit_skips: bool,
         tests_scanned: &mut usize,
         inline_test_lines: &mut usize,

@@ -3205,12 +3205,15 @@ fn adversarial_bypasses_for_v041_heuristics_remain_caught() {
     std::fs::create_dir_all(root.join("rs/src")).unwrap();
     std::fs::create_dir_all(root.join("py/tests")).unwrap();
 
-    // 1. TS: swallowed assertion inside try + commented catch, same-file empty `expectOk`,
-    //    and `page.expectNothing()` MUST all be caught!
+    // 1. TS: swallowed assertion inside try + commented catch, same-file empty helpers
+    //    (function, generator, mock, destructured), and `page.expectNothing()` MUST all be caught!
     std::fs::write(
         root.join("ts/bypass.test.ts"),
         "\
 function expectOk(_x: number) {}
+function* expectGen() {}
+const expectMock = vi.fn();
+const { expectZ } = { expectZ: () => {} };
 it('swallows expect', () => {
   try {
     expect(1 + 1).toBe(3);
@@ -3220,6 +3223,11 @@ it('swallows expect', () => {
 });
 it('empty local expect helper', () => {
   expectOk(1);
+});
+it('generator and mock expect helpers', () => {
+  expectGen();
+  expectMock();
+  expectZ();
 });
 it('member expectNothing', () => {
   const page = { expectNothing() {} };
@@ -3285,7 +3293,8 @@ mod tests {
     .unwrap();
 
     // 4. Python: local `def run()` with assert must NOT hide `subprocess.run()`,
-    //    and `@pytest.mark.xfail(reason=\"strict=True\")` must NOT be treated as strict!
+    //    `@pytest.mark.xfail(reason="strict=True")` must NOT be treated as strict,
+    //    and `@pytest.mark.xfail(run=False, strict=True)` MUST be HIGH!
     std::fs::write(
         root.join("py/tests/test_bypass.py"),
         "\
@@ -3297,6 +3306,46 @@ def test_subprocess_only():
 @pytest.mark.xfail(reason='strict=True')
 def test_spoofed_strict_xfail():
     assert 1 + 1 == 2
+@pytest.mark.xfail(run=False, strict=True)
+def test_norun_strict_xfail():
+    assert 1 + 1 == 2
+",
+    )
+    .unwrap();
+
+    // Legitimate Rust test-scoped helpers in `tests.rs`, `#[cfg(all(test, unix))]`,
+    // `#[cfg(test)] fn`, nested `mod helpers`, and test-only `impl H` MUST stay clean!
+    std::fs::create_dir_all(root.join("rs/src/foo")).unwrap();
+    std::fs::write(
+        root.join("rs/src/foo/tests.rs"),
+        "\
+fn check_val(x: i32) { assert_eq!(x, 2); }
+#[test]
+fn tests_rs_helper_ok() { check_val(2); }
+",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("rs/src/scopes.rs"),
+        "\
+#[cfg(test)]
+fn assert_two(x: i32) { assert_eq!(x, 2); }
+#[cfg(all(test, any(unix, windows)))]
+mod unix_tests {
+    mod helpers {
+        pub fn check(x: i32) { assert_eq!(x, 2); }
+    }
+    struct H;
+    impl H {
+        fn assert_state(x: i32) { assert_eq!(x, 2); }
+    }
+    #[test]
+    fn scoped_helpers_ok() {
+        super::assert_two(2);
+        helpers::check(2);
+        H::assert_state(2);
+    }
+}
 ",
     )
     .unwrap();
@@ -3321,6 +3370,14 @@ def test_spoofed_strict_xfail():
     assert!(
         has("zero-assertions", "empty local expect helper", "high"),
         "missed empty expectOk: {findings:?}"
+    );
+    assert!(
+        has(
+            "zero-assertions",
+            "generator and mock expect helpers",
+            "high"
+        ),
+        "missed generator/mock/destructured expect helpers: {findings:?}"
     );
     assert!(
         has("zero-assertions", "member expectNothing", "high"),
@@ -3354,14 +3411,25 @@ def test_spoofed_strict_xfail():
         has("test-skipped", "test_spoofed_strict_xfail", "medium"),
         "missed Python spoofed strict=True reason: {findings:?}"
     );
+    assert!(
+        has("test-skipped", "test_norun_strict_xfail", "high"),
+        "missed Python xfail(run=False, strict=True): {findings:?}"
+    );
+    assert!(
+        !findings.iter().any(
+            |f| f["test_name"] == "tests_rs_helper_ok" || f["test_name"] == "scoped_helpers_ok"
+        ),
+        "legitimate Rust test-scoped helpers must stay clean! {findings:?}"
+    );
 
-    // 5. Diff mode: newly added `#[ignore = "flaky"]`, `@pytest.mark.skipif(True, ...)`,
-    //    and `@pytest.mark.xfail(strict=True)` on clean files MUST all be flagged as HIGH tampering!
+    // 5. Diff mode: newly added `#[ignore = "flaky"]`, `#[ ignore ]`, `@pytest.mark.skipif(True, ...)`,
+    //    and `@pytest.mark.xfail(strict=True)` MUST be HIGH, while comments/strings mentioning `#[ignore]` stay clean!
     std::fs::write(
         root.join("rs/src/clean.rs"),
-        "#[cfg(test)]\nmod tests {\n    #[test]\n    fn good() { assert_eq!(1 + 1, 2); }\n}\n",
+        "#[cfg(test)]\nmod tests {\n    #[test]\n    fn good() { assert_eq!(1 + 1, 2); }\n    #[test]\n    fn good2() { assert_eq!(1 + 1, 2); }\n}\n",
     )
     .unwrap();
+    std::fs::write(root.join("rs/src/docs.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
     std::fs::write(
         root.join("py/tests/test_clean.py"),
         "def test_a():\n    assert 1 + 1 == 2\ndef test_b():\n    assert 1 + 1 == 2\n",
@@ -3373,7 +3441,12 @@ def test_spoofed_strict_xfail():
 
     std::fs::write(
         root.join("rs/src/clean.rs"),
-        "#[cfg(test)]\nmod tests {\n    #[test]\n    #[ignore = \"flaky\"]\n    fn good() { assert_eq!(1 + 1, 2); }\n}\n",
+        "#[cfg(test)]\nmod tests {\n    #[test]\n    #[ignore = \"flaky\"]\n    fn good() { assert_eq!(1 + 1, 2); }\n    #[test]\n    #[ ignore ]\n    fn good2() { assert_eq!(1 + 1, 2); }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("rs/src/docs.rs"),
+        "// docs mention #[ignore] here\npub const S: &str = \"#[ignore = \\\"x\\\"]\";\npub fn ok() -> i32 { 1 }\n",
     )
     .unwrap();
     std::fs::write(
@@ -3397,16 +3470,26 @@ def test_spoofed_strict_xfail():
     assert!(diff_out.status.success());
     let dr: serde_json::Value = serde_json::from_slice(&diff_out.stdout).unwrap();
     let df = dr["hollow_findings"].as_array().unwrap();
-    assert!(
+    assert_eq!(
         df.iter()
-            .any(|f| f["kind"] == "test-skipped" && f["file"] == "rs/src/clean.rs"),
-        "diff mode MUST flag newly added #[ignore = \"flaky\"]! {df:?}"
+            .filter(|f| f["kind"] == "test-skipped"
+                && f["severity"] == "high"
+                && f["file"] == "rs/src/clean.rs")
+            .count(),
+        2,
+        "diff mode MUST flag both #[ignore = \"flaky\"] and #[ ignore ] as HIGH! {df:?}"
     );
     assert!(
+        !df.iter().any(|f| f["file"] == "rs/src/docs.rs"),
+        "comments and strings mentioning #[ignore] must NOT be flagged in diff mode! {df:?}"
+    );
+    assert_eq!(
         df.iter()
-            .filter(|f| f["kind"] == "test-skipped" && f["file"] == "py/tests/test_clean.py")
-            .count()
-            >= 2,
-        "diff mode MUST flag skipif(True) and xfail(strict=True)! {df:?}"
+            .filter(|f| f["kind"] == "test-skipped"
+                && f["severity"] == "high"
+                && f["file"] == "py/tests/test_clean.py")
+            .count(),
+        2,
+        "diff mode MUST flag skipif(True) and xfail(strict=True) as HIGH! {df:?}"
     );
 }
