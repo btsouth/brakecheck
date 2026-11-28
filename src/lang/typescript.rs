@@ -736,7 +736,8 @@ test('type only', () => {
 });
 "#;
         let lines: BTreeSet<usize> = (1..=12).collect();
-        let findings = audit_hollow_tests("ui.test.ts", LanguageId::TypeScript, src, &lines).unwrap();
+        let findings =
+            audit_hollow_tests("ui.test.ts", LanguageId::TypeScript, src, &lines).unwrap();
         assert_eq!(findings.len(), 1, "findings: {findings:?}");
         assert_eq!(findings[0].test_name, "type only");
         assert_eq!(findings[0].kind, FindingKind::ZeroAssertions);

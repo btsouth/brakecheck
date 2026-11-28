@@ -308,7 +308,10 @@ pub fn audit_hollow_tests(
             && let Some(ty) = node.child_by_field_name("type")
         {
             let ty_txt = node_text(ty, source);
-            if ty_txt.contains("testing.T") || ty_txt.contains("testing.B") || ty_txt.contains("testing.TB") {
+            if ty_txt.contains("testing.T")
+                || ty_txt.contains("testing.B")
+                || ty_txt.contains("testing.TB")
+            {
                 let mut c = node.walk();
                 for ch in node.named_children(&mut c) {
                     if ch.kind() == "identifier" {

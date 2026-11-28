@@ -704,7 +704,9 @@ diff --git a/tests/app.spec.ts b/tests/app.spec.ts
 ";
         let (_files, findings) = parse_unified_diff(sample);
         assert!(
-            findings.iter().any(|f| f.kind == FindingKind::ConfigWeakened),
+            findings
+                .iter()
+                .any(|f| f.kind == FindingKind::ConfigWeakened),
             "findings: {findings:?}"
         );
         assert_eq!(
