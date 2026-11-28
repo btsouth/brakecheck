@@ -649,11 +649,7 @@ fn detect_js_plan(
         return Ok(ExecPlan::Shell {
             label: "deno test".into(),
             program: "deno".into(),
-            args: vec![
-                "test".into(),
-                "--allow-env".into(),
-                "--fail-fast".into(),
-            ],
+            args: vec!["test".into(), "--allow-env".into(), "--fail-fast".into()],
             cwd: project_root.to_path_buf(),
             allow_zero_test_fast_path: false,
         });
@@ -663,7 +659,8 @@ fn detect_js_plan(
         && let Some(test_script) = val.pointer("/scripts/test").and_then(|v| v.as_str())
         && !test_script.contains("no test specified")
     {
-        if (project_root.join("pnpm-lock.yaml").exists() || work_dir.join("pnpm-lock.yaml").exists())
+        if (project_root.join("pnpm-lock.yaml").exists()
+            || work_dir.join("pnpm-lock.yaml").exists())
             && which_exists(&bin_name("pnpm"))
         {
             return Ok(ExecPlan::Shell {
@@ -683,9 +680,13 @@ fn detect_js_plan(
         });
     }
 
-    let has_playwright_cfg = ["playwright.config.ts", "playwright.config.js", "playwright.config.mjs"]
-        .iter()
-        .any(|f| project_root.join(f).exists());
+    let has_playwright_cfg = [
+        "playwright.config.ts",
+        "playwright.config.js",
+        "playwright.config.mjs",
+    ]
+    .iter()
+    .any(|f| project_root.join(f).exists());
     if has_playwright_cfg {
         let local_pw = find_hoisted_node_bin(project_root, work_dir, "playwright");
         let prog = local_pw
