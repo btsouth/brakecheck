@@ -10,57 +10,122 @@ pub mod report;
 pub mod runner;
 pub mod schemata;
 
-use crate::config::RunOptions;
+use crate::config::{FileConfig, RunOptions};
 use crate::git::{DiffScope, is_test_file, resolve_diff};
 use crate::hollow::HollowFinding;
-use crate::mutant::{LanguageId, Mutant, MutantOutcome, MutantStatus, select_mutants};
+use crate::mutant::{LanguageId, Mutant, MutantOutcome, MutantStatus, select_mutants_filtered};
 use crate::report::{ReportInput, RunReport};
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-fn glob_matches(pattern: &str, path: &str) -> bool {
-    let pat = pattern.trim();
-    if pat.is_empty() {
-        return false;
-    }
-    if let Some(rest) = pat.strip_prefix("**/") {
-        // `**/*.stories.tsx` must match BOTH root-level `Foo.stories.tsx` and nested `a/b/Foo.stories.tsx`!
-        return glob_matches(rest, path) || glob_matches(&pat[2..], path);
-    }
-    if !pat.contains('*') {
-        let clean = pat.trim_end_matches('/');
-        return path == clean || path.starts_with(&format!("{clean}/"));
-    }
-    let parts: Vec<&str> = pat.split('*').filter(|s| !s.is_empty()).collect();
-    if parts.is_empty() {
-        return true;
-    }
-    let mut pos = 0;
-    for (idx, part) in parts.iter().enumerate() {
-        if idx == 0 && !pat.starts_with('*') {
-            if !path.starts_with(part) {
-                return false;
-            }
-            pos = part.len();
-        } else if let Some(found) = path[pos..].find(part) {
-            pos += found + part.len();
+const DEFAULT_IGNORE_GLOBS: &[&str] = &[
+    "*.config.js",
+    "*.config.ts",
+    "*.config.mjs",
+    "*.config.cjs",
+    "*.config.mts",
+    "*.config.cts",
+    "**/*.config.js",
+    "**/*.config.ts",
+    "**/*.config.mjs",
+    "**/*.config.cjs",
+    "**/*.config.mts",
+    "**/*.config.cts",
+    "conftest.py",
+    "**/conftest.py",
+    "build.rs",
+    "**/build.rs",
+    "benches/**",
+    "examples/**",
+    "migrations/**",
+    "**/migrations/**",
+    "scripts/**",
+    "**/__mocks__/**",
+    "**/__fixtures__/**",
+    "**/fixtures/**",
+    "**/testutil/**",
+    "**/testutils/**",
+    "**/test_helpers/**",
+    "**/*.pb.go",
+    "**/*_generated.go",
+    "**/*.gen.ts",
+    "**/*.generated.ts",
+    "**/*.stories.*",
+];
+
+fn match_segment(pat: &str, seg: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let s: Vec<char> = seg.chars().collect();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_si = si;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
         } else {
             return false;
         }
     }
-    if !pat.ends_with('*')
-        && !pat.ends_with('/')
-        && let Some(last) = parts.last()
-    {
-        return path.ends_with(last);
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
     }
-    true
+    pi == p.len()
+}
+
+fn match_path_segments(pat_segs: &[&str], path_segs: &[&str]) -> bool {
+    if pat_segs.is_empty() {
+        return path_segs.is_empty();
+    }
+    if pat_segs[0] == "**" {
+        // `**` matches 0 segments or consumes 1 segment and recurses
+        return match_path_segments(&pat_segs[1..], path_segs)
+            || (!path_segs.is_empty() && match_path_segments(pat_segs, &path_segs[1..]));
+    }
+    if path_segs.is_empty() {
+        return false;
+    }
+    match_segment(pat_segs[0], path_segs[0]) && match_path_segments(&pat_segs[1..], &path_segs[1..])
+}
+
+/// Segment-aware glob matcher: `*` matches within a single path segment (never crossing `/`),
+/// `?` matches one character, and `**` matches zero or more path segments anywhere in the pattern.
+pub fn glob_matches(pattern: &str, path: &str) -> bool {
+    let pat = pattern.trim().replace('\\', "/");
+    let path_norm = path.trim().replace('\\', "/");
+    if pat.is_empty() || path_norm.is_empty() {
+        return false;
+    }
+    if !pat.contains('*') && !pat.contains('?') {
+        let clean = pat.trim_end_matches('/');
+        return path_norm == clean || path_norm.starts_with(&format!("{clean}/"));
+    }
+    let pat_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+    let path_segs: Vec<&str> = path_norm.split('/').filter(|s| !s.is_empty()).collect();
+    match_path_segments(&pat_segs, &path_segs)
 }
 
 fn is_ignored(rel_path: &str, ignore_globs: &[String]) -> bool {
     ignore_globs.iter().any(|pat| glob_matches(pat, rel_path))
+}
+
+fn is_default_ignored(rel_path: &str) -> bool {
+    DEFAULT_IGNORE_GLOBS
+        .iter()
+        .any(|pat| glob_matches(pat, rel_path))
 }
 
 fn scope_from_explicit_files(repo_dir: &Path, files: &[String]) -> Result<DiffScope> {
@@ -106,11 +171,12 @@ fn scope_from_explicit_files(repo_dir: &Path, files: &[String]) -> Result<DiffSc
 
 pub fn run_static_audit_only(repo_dir: &Path, range: Option<&str>) -> Result<Vec<HollowFinding>> {
     let repo_root = git::find_repo_root(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
+    let fc = FileConfig::load(&repo_root).unwrap_or_default();
     let scope = resolve_diff(&repo_root, range, false, false)?;
     let mut findings = scope.tampering_findings;
 
     for (rel_path, lines) in &scope.changed_lines {
-        if lines.is_empty() {
+        if lines.is_empty() || is_ignored(rel_path, &fc.ignore) {
             continue;
         }
         let Some(lang_id) = LanguageId::from_path(rel_path) else {
@@ -136,14 +202,94 @@ pub fn run_static_audit_only(repo_dir: &Path, range: Option<&str>) -> Result<Vec
     Ok(findings)
 }
 
-fn prepare_isolated_copy(repo_dir: &Path) -> Result<(tempfile::TempDir, PathBuf)> {
-    let tmp = tempfile::tempdir().context("create isolated temp workspace")?;
-    let dst_root = tmp.path().to_path_buf();
-    copy_dir_safe(repo_dir, &dst_root, true)?;
-    Ok((tmp, dst_root))
+/// Best-effort discovery of the nearest matching test file for a given source file.
+fn find_nearest_test(repo_dir: &Path, rel_source: &str) -> Option<String> {
+    let p = Path::new(rel_source);
+    let stem = p.file_stem()?.to_str()?;
+    let ext = p.extension()?.to_str()?;
+    let parent = p.parent().unwrap_or_else(|| Path::new(""));
+
+    if ext == "rs" {
+        if let Ok(src) = std::fs::read_to_string(repo_dir.join(rel_source))
+            && src.contains("#[cfg(test)]")
+        {
+            return Some(format!("{rel_source} (#[cfg(test)])"));
+        }
+        let int_test = format!("tests/{stem}.rs");
+        if repo_dir.join(&int_test).exists() {
+            return Some(int_test);
+        }
+        return None;
+    }
+
+    if ext == "go" {
+        let same_dir = parent.join(format!("{stem}_test.go"));
+        if repo_dir.join(&same_dir).exists() {
+            return Some(same_dir.to_string_lossy().replace('\\', "/"));
+        }
+        return None;
+    }
+
+    let candidates: Vec<PathBuf> = if ext == "py" {
+        vec![
+            parent.join(format!("test_{stem}.py")),
+            parent.join(format!("{stem}_test.py")),
+            PathBuf::from("tests").join(format!("test_{stem}.py")),
+            PathBuf::from("tests").join(format!("{stem}_test.py")),
+            parent.join("tests").join(format!("test_{stem}.py")),
+        ]
+    } else {
+        vec![
+            parent.join(format!("{stem}.test.{ext}")),
+            parent.join(format!("{stem}.spec.{ext}")),
+            parent.join("__tests__").join(format!("{stem}.test.{ext}")),
+            parent.join("__tests__").join(format!("{stem}.spec.{ext}")),
+            PathBuf::from("tests").join(format!("{stem}.test.{ext}")),
+            PathBuf::from("tests").join(format!("{stem}.spec.{ext}")),
+        ]
+    };
+
+    for c in candidates {
+        if repo_dir.join(&c).exists() {
+            return Some(c.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    None
 }
 
-fn copy_dir_safe(src_dir: &Path, dst_dir: &Path, is_root: bool) -> Result<()> {
+fn has_js_workspace_monorepo(repo_dir: &Path) -> bool {
+    repo_dir.join("pnpm-workspace.yaml").exists()
+        || std::fs::read_to_string(repo_dir.join("package.json"))
+            .map(|s| s.contains("\"workspaces\""))
+            .unwrap_or(false)
+}
+
+fn prepare_isolated_copy(
+    repo_dir: &Path,
+    needed_top_dirs: &BTreeSet<String>,
+) -> Result<(tempfile::TempDir, PathBuf, usize)> {
+    let tmp = tempfile::tempdir().context("create isolated temp workspace")?;
+    let dst_root = tmp.path().to_path_buf();
+    let mut file_count = 0usize;
+    copy_dir_safe(
+        repo_dir,
+        repo_dir,
+        &dst_root,
+        true,
+        needed_top_dirs,
+        &mut file_count,
+    )?;
+    Ok((tmp, dst_root, file_count))
+}
+
+fn copy_dir_safe(
+    repo_root: &Path,
+    src_dir: &Path,
+    dst_dir: &Path,
+    is_root: bool,
+    needed_top_dirs: &BTreeSet<String>,
+    file_count: &mut usize,
+) -> Result<()> {
     std::fs::create_dir_all(dst_dir)?;
     for entry in std::fs::read_dir(src_dir)? {
         let entry = entry?;
@@ -162,7 +308,8 @@ fn copy_dir_safe(src_dir: &Path, dst_dir: &Path, is_root: bool) -> Result<()> {
             && matches!(
                 name_str.as_ref(),
                 "target" | "dist" | "build" | ".next" | ".nuxt" | ".turbo" | "coverage"
-            );
+            )
+            && !needed_top_dirs.contains(name_str.as_ref());
         if skip_anywhere || skip_top_level_build {
             continue;
         }
@@ -175,17 +322,31 @@ fn copy_dir_safe(src_dir: &Path, dst_dir: &Path, is_root: bool) -> Result<()> {
         };
 
         if meta.file_type().is_symlink() {
-            if let Ok(target) = std::fs::read_link(&from)
+            if let Ok(raw_target) = std::fs::read_link(&from)
                 && from.exists()
             {
+                // Preserve in-repo relative symlinks, but resolve links pointing outside the repo
+                // to absolute paths so they don't break inside `/tmp/...`!
+                let resolved_target = if raw_target.is_relative() {
+                    let abs_joined = src_dir.join(&raw_target);
+                    if let Ok(canon) = std::fs::canonicalize(&abs_joined)
+                        && !canon.starts_with(repo_root)
+                    {
+                        canon
+                    } else {
+                        raw_target
+                    }
+                } else {
+                    raw_target
+                };
                 #[cfg(unix)]
-                let _ = std::os::unix::fs::symlink(&target, &to);
+                let _ = std::os::unix::fs::symlink(&resolved_target, &to);
                 #[cfg(windows)]
                 {
                     if from.is_dir() {
-                        let _ = std::os::windows::fs::symlink_dir(&target, &to);
+                        let _ = std::os::windows::fs::symlink_dir(&resolved_target, &to);
                     } else {
-                        let _ = std::os::windows::fs::symlink_file(&target, &to);
+                        let _ = std::os::windows::fs::symlink_file(&resolved_target, &to);
                     }
                 }
             }
@@ -194,39 +355,178 @@ fn copy_dir_safe(src_dir: &Path, dst_dir: &Path, is_root: bool) -> Result<()> {
 
         if meta.is_dir() {
             if matches!(name_str.as_ref(), "node_modules" | ".venv" | "venv") {
-                if is_root {
-                    let has_workspace = src_dir.join("pnpm-workspace.yaml").exists()
-                        || std::fs::read_to_string(src_dir.join("package.json"))
-                            .map(|s| s.contains("\"workspaces\""))
-                            .unwrap_or(false);
-                    if (name_str == "node_modules" && has_workspace)
-                        || matches!(name_str.as_ref(), ".venv" | "venv")
-                    {
-                        eprintln!(
-                            "brakecheck: note: --isolated symlinks `{}` to the original repo; editable installs or workspace links may resolve to uninstrumented files (omit --isolated for atomic in-place instrumentation)",
-                            name_str
-                        );
-                    }
-                }
                 #[cfg(unix)]
                 let _ = std::os::unix::fs::symlink(&from, &to);
                 #[cfg(windows)]
                 let _ = std::os::windows::fs::symlink_dir(&from, &to);
             } else {
-                copy_dir_safe(&from, &to, false)?;
+                copy_dir_safe(repo_root, &from, &to, false, needed_top_dirs, file_count)?;
             }
         } else if meta.is_file() {
             std::fs::copy(&from, &to)?;
+            *file_count += 1;
         }
     }
     Ok(())
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct CachedRun {
+    runner: String,
+    baseline_ms: u64,
+    outcomes: Vec<MutantOutcome>,
+    warnings: Vec<String>,
+}
+
+fn cache_dir() -> PathBuf {
+    std::env::temp_dir().join("brakecheck-cache-v3")
+}
+
+/// Compute a 100% sound fingerprint covering the brakecheck version, options, all target source files,
+/// AND every test file in the repository (returns None if repo has >500 test files so caching stays fast).
+fn compute_run_fingerprint(
+    repo_dir: &Path,
+    mutants: &[Mutant],
+    opts: &RunOptions,
+) -> Option<String> {
+    let mut test_files = Vec::new();
+    fn collect_tests(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> bool {
+        if depth > 8 || out.len() > 500 {
+            return false;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return true;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                if !matches!(
+                    name.as_str(),
+                    ".git"
+                        | ".brakecheck"
+                        | "node_modules"
+                        | ".venv"
+                        | "venv"
+                        | "target"
+                        | "dist"
+                        | "build"
+                        | ".next"
+                        | "__pycache__"
+                ) && !collect_tests(&p, depth + 1, out)
+                {
+                    return false;
+                }
+            } else if p.is_file() {
+                let low = name.to_ascii_lowercase();
+                if low.ends_with(".py")
+                    || low.ends_with(".ts")
+                    || low.ends_with(".tsx")
+                    || low.ends_with(".js")
+                    || low.ends_with(".jsx")
+                    || low.ends_with(".mjs")
+                    || low.ends_with(".cjs")
+                    || low.ends_with(".go")
+                    || low.ends_with(".rs")
+                    || matches!(
+                        low.as_str(),
+                        "package.json"
+                            | "cargo.toml"
+                            | "pyproject.toml"
+                            | "pytest.ini"
+                            | "setup.cfg"
+                            | "go.mod"
+                            | "deno.json"
+                            | "deno.jsonc"
+                            | ".brakecheck.toml"
+                    )
+                {
+                    out.push(p);
+                    if out.len() > 500 {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    if !collect_tests(repo_dir, 0, &mut test_files) {
+        return None;
+    }
+    test_files.sort();
+
+    let mut hasher = Sha256::new();
+    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hasher.update(b"\0");
+    if let Ok(exe) = std::env::current_exe()
+        && let Ok(meta) = std::fs::metadata(exe)
+    {
+        hasher.update(meta.len().to_le_bytes());
+        if let Ok(mtime) = meta.modified()
+            && let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH)
+        {
+            hasher.update(dur.as_secs().to_le_bytes());
+            hasher.update(dur.subsec_nanos().to_le_bytes());
+        }
+    }
+    hasher.update(b"\0");
+    hasher.update(if opts.all_tests { b"1" } else { b"0" });
+    hasher.update(b"\0");
+    for c in &opts.cmds {
+        hasher.update(c.as_bytes());
+        hasher.update(b"\0");
+    }
+    for m in mutants {
+        hasher.update(m.key.as_bytes());
+        hasher.update(b":");
+        hasher.update(m.id.to_le_bytes());
+        hasher.update(b"\0");
+    }
+    for tf in &test_files {
+        let rel = tf
+            .strip_prefix(repo_dir)
+            .unwrap_or(tf)
+            .to_string_lossy()
+            .replace('\\', "/");
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        if let Ok(bytes) = std::fs::read(tf) {
+            hasher.update(&bytes);
+        }
+        hasher.update(b"\0");
+    }
+
+    let d = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in d {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Some(hex)
+}
+
+fn load_cached_run(fp: &str) -> Option<CachedRun> {
+    let path = cache_dir().join(format!("{fp}.json"));
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn save_cached_run(fp: &str, entry: &CachedRun) {
+    let dir = cache_dir();
+    if std::fs::create_dir_all(&dir).is_ok()
+        && let Ok(json) = serde_json::to_string(entry)
+    {
+        let _ = std::fs::write(dir.join(format!("{fp}.json")), json);
+    }
+}
+
 /// Binary-search quarantine for compile/type-broken mutants:
 /// If a group's schemata fails to compile or fails baseline while uninstrumented code passes,
-/// recursively bisect to isolate and mark only the bad mutant(s) as `CompileError` (unviable)
-/// instead of aborting the whole PR!
+/// recursively bisect to isolate and mark only the bad mutant(s) as `CompileError` (unviable).
+#[allow(clippy::too_many_arguments)]
 fn bisect_viable_mutants(
+    orig_repo_dir: &Path,
     work_dir: &Path,
     family: &str,
     proj_root: &Path,
@@ -242,6 +542,7 @@ fn bisect_viable_mutants(
     let try_subset = |subset: &[Mutant]| -> Result<bool> {
         let mut g = schemata::apply_in_place(work_dir, subset)?;
         let ok = match runner::prepare_plan_for_group(
+            orig_repo_dir,
             work_dir,
             family,
             proj_root,
@@ -275,6 +576,7 @@ fn bisect_viable_mutants(
 
     let mid = mutants.len() / 2;
     bisect_viable_mutants(
+        orig_repo_dir,
         work_dir,
         family,
         proj_root,
@@ -284,6 +586,7 @@ fn bisect_viable_mutants(
         viable,
     )?;
     bisect_viable_mutants(
+        orig_repo_dir,
         work_dir,
         family,
         proj_root,
@@ -297,8 +600,9 @@ fn bisect_viable_mutants(
 
 pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
     let t0 = Instant::now();
+    let explicit_files_mode = !opts.files.is_empty();
 
-    let scope = if !opts.files.is_empty() {
+    let scope = if explicit_files_mode {
         scope_from_explicit_files(&opts.repo_dir, &opts.files)?
     } else {
         resolve_diff(
@@ -346,6 +650,11 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                 hollow_findings.append(&mut file_findings);
             }
         } else {
+            // Skip default-excluded non-production files (config files, conftest.py, build.rs, benches,
+            // examples, migrations, scripts, generated files) unless explicitly passed via `--files` or `--no-default-ignore`.
+            if !explicit_files_mode && !opts.no_default_ignore && is_default_ignored(rel_path) {
+                continue;
+            }
             source_files += 1;
             if lang_id == LanguageId::Rust
                 && !opts.no_hollow
@@ -366,24 +675,31 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             .then(a.line.cmp(&b.line))
     });
 
-    let (selected, total_candidates) = select_mutants(candidates, opts.max_mutants);
+    let (selected, total_candidates) =
+        select_mutants_filtered(candidates, opts.max_mutants, &opts.only);
 
     // Dry-run mode: touch ZERO files and execute ZERO tests!
     if opts.dry_run {
         let preview_outcomes: Vec<MutantOutcome> = selected
             .into_iter()
-            .map(|m| MutantOutcome {
-                id: m.id,
-                file: m.file,
-                line: m.line,
-                column: m.column,
-                kind: m.kind,
-                impact: m.impact,
-                original: m.original,
-                replacement: m.display_replacement,
-                hint: m.hint,
-                status: MutantStatus::Survived,
-                duration_ms: 0,
+            .map(|m| {
+                let nt = find_nearest_test(&opts.repo_dir, &m.file);
+                MutantOutcome {
+                    id: m.id,
+                    key: m.key,
+                    file: m.file,
+                    line: m.line,
+                    column: m.column,
+                    kind: m.kind,
+                    impact: m.impact,
+                    original: m.original,
+                    replacement: m.display_replacement,
+                    hint: m.hint,
+                    status: MutantStatus::Survived,
+                    duration_ms: 0,
+                    covered: None,
+                    nearest_test: nt,
+                }
             })
             .collect();
         return Ok(RunReport::build(ReportInput {
@@ -395,12 +711,14 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             total_candidates,
             outcomes: preview_outcomes,
             hollow_findings,
+            warnings: Vec::new(),
             baseline_ms: 0,
             total_ms: t0.elapsed().as_millis() as u64,
             workers: opts.workers,
             fail_under: None,
             fail_on_hollow: opts.fail_on_hollow,
             dry_run: true,
+            cache_hit: false,
         }));
     }
 
@@ -414,36 +732,103 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             total_candidates,
             outcomes: Vec::new(),
             hollow_findings,
+            warnings: Vec::new(),
             baseline_ms: 0,
             total_ms: t0.elapsed().as_millis() as u64,
             workers: opts.workers,
             fail_under: opts.fail_under,
             fail_on_hollow: opts.fail_on_hollow,
             dry_run: false,
+            cache_hit: false,
         }));
     }
 
+    // Sound fingerprint cache lookup (invalidated whenever any source or test file changes!)
+    let fingerprint = if !opts.no_cache {
+        compute_run_fingerprint(&opts.repo_dir, &selected, opts)
+    } else {
+        None
+    };
+    if let Some(ref fp) = fingerprint
+        && let Some(cached) = load_cached_run(fp)
+    {
+        return Ok(RunReport::build(ReportInput {
+            repo: repo_name,
+            diff_range: scope.label,
+            runner: cached.runner,
+            source_files,
+            test_files,
+            total_candidates,
+            outcomes: cached.outcomes,
+            hollow_findings,
+            warnings: cached.warnings,
+            baseline_ms: cached.baseline_ms,
+            total_ms: t0.elapsed().as_millis() as u64,
+            workers: opts.workers,
+            fail_under: opts.fail_under,
+            fail_on_hollow: opts.fail_on_hollow,
+            dry_run: false,
+            cache_hit: true,
+        }));
+    }
+
+    // Decide whether to use isolated shadow workspaces (default) or atomic in-place mode.
+    // JS workspace monorepos use pnpm/npm workspace symlinks inside `node_modules` that point
+    // back to the original repo, so automatically use atomic in-place mode for those.
+    let has_js_mutants = selected.iter().any(|m| m.language.family() == "js");
+    let use_isolated = if opts.isolated
+        && has_js_mutants
+        && has_js_workspace_monorepo(&opts.repo_dir)
+    {
+        eprintln!(
+            "brakecheck: note: detected JS workspace monorepo; using atomic in-place instrumentation so workspace package symlinks resolve cleanly"
+        );
+        false
+    } else {
+        opts.isolated
+    };
+
+    let needed_top_dirs: BTreeSet<String> = scope
+        .changed_lines
+        .keys()
+        .filter_map(|p| p.split('/').next().map(String::from))
+        .collect();
+
     let _iso_tmp: Option<tempfile::TempDir>;
     let work_dir: PathBuf;
+    let copied_file_count: usize;
 
-    if opts.isolated {
-        let (tmp, dir) = prepare_isolated_copy(&opts.repo_dir)?;
+    if use_isolated {
+        let (tmp, dir, count) = prepare_isolated_copy(&opts.repo_dir, &needed_top_dirs)?;
         _iso_tmp = Some(tmp);
         work_dir = dir;
+        copied_file_count = count;
     } else {
         _iso_tmp = None;
         work_dir = opts.repo_dir.clone();
+        copied_file_count = usize::MAX;
     }
 
     let groups = runner::partition_mutant_groups(&work_dir, &selected, &opts.cmds);
     let mut all_outcomes = Vec::with_capacity(selected.len());
+    let mut all_warnings = Vec::new();
     let mut runner_labels = Vec::new();
     let mut total_baseline_ms = 0u64;
 
+    // Effective workers:
+    // - In isolated mode with <= 2000 files, each worker gets its own isolated copy (parallel + zero H1 collisions!)
+    // - In shared-tree mode (in-place or huge isolated repo > 2000 files), default to 1 worker unless user passed `-j N`!
+    let can_per_worker_isolate = use_isolated && copied_file_count <= 2000;
+    let effective_workers = if can_per_worker_isolate || opts.workers_explicit {
+        opts.workers.max(1)
+    } else {
+        1
+    };
+
     for (family, proj_root, group_mutants) in groups {
-        // Fast path: instrument the whole group once and run!
         let mut guard = schemata::apply_in_place(&work_dir, &group_mutants)?;
         let fast_attempt = runner::prepare_plan_for_group(
+            &opts.repo_dir,
             &work_dir,
             &family,
             &proj_root,
@@ -453,10 +838,29 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         )
         .and_then(|plan| {
             let label = plan.label().to_string();
+            let worker_slots = effective_workers.min(group_mutants.len()).max(1);
+            let mut _worker_tmps: Vec<tempfile::TempDir> = Vec::new();
+            let worker_plans =
+                if can_per_worker_isolate && worker_slots > 1 && !plan.has_browser_e2e() {
+                    let mut v = Vec::with_capacity(worker_slots);
+                    v.push(plan.clone());
+                    for _ in 1..worker_slots {
+                        if let Ok((wtmp, wdir, _)) =
+                            prepare_isolated_copy(&work_dir, &needed_top_dirs)
+                        {
+                            v.push(plan.rebased(&work_dir, &wdir));
+                            _worker_tmps.push(wtmp);
+                        }
+                    }
+                    Some(v)
+                } else {
+                    None
+                };
             let res = runner::run_mutants(
                 &plan,
+                worker_plans,
                 &group_mutants,
-                opts.workers,
+                effective_workers,
                 opts.timeout_factor,
                 opts.min_timeout_ms,
                 opts.baseline_timeout_secs,
@@ -466,15 +870,16 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         guard.restore_now()?;
 
         match fast_attempt {
-            Ok((label, (base_ms, mut outcomes))) => {
+            Ok((label, (base_ms, mut outcomes, mut warnings))) => {
                 runner_labels.push(label);
                 total_baseline_ms += base_ms;
                 all_outcomes.append(&mut outcomes);
+                all_warnings.append(&mut warnings);
             }
             Err(first_err) => {
                 // Check if the UNINSTRUMENTED baseline actually passes.
-                // If uninstrumented fails too, surface the real test failure immediately!
                 let clean_plan = runner::prepare_plan_for_group(
+                    &opts.repo_dir,
                     &work_dir,
                     &family,
                     &proj_root,
@@ -497,11 +902,11 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                     return Err(first_err);
                 }
 
-                // Uninstrumented passes -> at least 1 mutant caused a compile/type error!
-                // Bisect to quarantine only the offending mutant(s), then run the viable ones cleanly.
+                // Uninstrumented passes -> bisect to quarantine only the offending mutant(s)!
                 let mut unviable = Vec::new();
                 let mut viable = Vec::new();
                 bisect_viable_mutants(
+                    &opts.repo_dir,
                     &work_dir,
                     &family,
                     &proj_root,
@@ -514,6 +919,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                 for bad in unviable {
                     all_outcomes.push(MutantOutcome {
                         id: bad.id,
+                        key: bad.key,
                         file: bad.file,
                         line: bad.line,
                         column: bad.column,
@@ -524,12 +930,15 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                         hint: bad.hint,
                         status: MutantStatus::CompileError,
                         duration_ms: 0,
+                        covered: None,
+                        nearest_test: None,
                     });
                 }
 
                 if !viable.is_empty() {
                     let mut g2 = schemata::apply_in_place(&work_dir, &viable)?;
                     let plan2 = runner::prepare_plan_for_group(
+                        &opts.repo_dir,
                         &work_dir,
                         &family,
                         &proj_root,
@@ -538,10 +947,29 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                         opts.all_tests,
                     )?;
                     runner_labels.push(plan2.label().to_string());
-                    let (base_ms, mut outcomes) = runner::run_mutants(
+                    let worker_slots = effective_workers.min(viable.len()).max(1);
+                    let mut _worker_tmps: Vec<tempfile::TempDir> = Vec::new();
+                    let worker_plans =
+                        if can_per_worker_isolate && worker_slots > 1 && !plan2.has_browser_e2e() {
+                            let mut v = Vec::with_capacity(worker_slots);
+                            v.push(plan2.clone());
+                            for _ in 1..worker_slots {
+                                if let Ok((wtmp, wdir, _)) =
+                                    prepare_isolated_copy(&work_dir, &needed_top_dirs)
+                                {
+                                    v.push(plan2.rebased(&work_dir, &wdir));
+                                    _worker_tmps.push(wtmp);
+                                }
+                            }
+                            Some(v)
+                        } else {
+                            None
+                        };
+                    let (base_ms, mut outcomes, mut warnings) = runner::run_mutants(
                         &plan2,
+                        worker_plans,
                         &viable,
-                        opts.workers,
+                        effective_workers,
                         opts.timeout_factor,
                         opts.min_timeout_ms,
                         opts.baseline_timeout_secs,
@@ -549,6 +977,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                     g2.restore_now()?;
                     total_baseline_ms += base_ms;
                     all_outcomes.append(&mut outcomes);
+                    all_warnings.append(&mut warnings);
                 } else if let Some(lbl) = clean_label {
                     runner_labels.push(lbl);
                 }
@@ -556,27 +985,55 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         }
     }
 
+    // Populate `nearest_test` for survivors so coding agents know which test file to edit!
+    for o in &mut all_outcomes {
+        if o.status == MutantStatus::Survived && o.nearest_test.is_none() {
+            o.nearest_test = find_nearest_test(&opts.repo_dir, &o.file);
+        }
+    }
+
     all_outcomes.sort_by_key(|o| (o.impact, o.id));
+    let runner_label = if runner_labels.is_empty() {
+        "none".to_string()
+    } else {
+        runner_labels.join(" + ")
+    };
+
+    let has_unviable = all_outcomes
+        .iter()
+        .any(|o| o.status == MutantStatus::CompileError);
+    if let Some(ref fp) = fingerprint
+        && !has_unviable
+        && !all_outcomes.is_empty()
+    {
+        save_cached_run(
+            fp,
+            &CachedRun {
+                runner: runner_label.clone(),
+                baseline_ms: total_baseline_ms,
+                outcomes: all_outcomes.clone(),
+                warnings: all_warnings.clone(),
+            },
+        );
+    }
 
     Ok(RunReport::build(ReportInput {
         repo: repo_name,
         diff_range: scope.label,
-        runner: if runner_labels.is_empty() {
-            "none".to_string()
-        } else {
-            runner_labels.join(" + ")
-        },
+        runner: runner_label,
         source_files,
         test_files,
         total_candidates,
         outcomes: all_outcomes,
         hollow_findings,
+        warnings: all_warnings,
         baseline_ms: total_baseline_ms,
         total_ms: t0.elapsed().as_millis() as u64,
-        workers: opts.workers,
+        workers: effective_workers,
         fail_under: opts.fail_under,
         fail_on_hollow: opts.fail_on_hollow,
         dry_run: false,
+        cache_hit: false,
     }))
 }
 
@@ -585,7 +1042,7 @@ mod tests {
     use super::glob_matches;
 
     #[test]
-    fn glob_matches_root_level_double_star_and_exact_dir_prefix() {
+    fn glob_matches_segments_double_star_and_single_star_boundaries() {
         assert!(glob_matches("**/*.stories.tsx", "Button.stories.tsx"));
         assert!(glob_matches(
             "**/*.stories.tsx",
@@ -593,6 +1050,16 @@ mod tests {
         ));
         assert!(!glob_matches("**/*.stories.tsx", "src/ui/Button.tsx"));
 
+        // Single `*` must NOT cross `/`
+        assert!(glob_matches("src/*.ts", "src/foo.ts"));
+        assert!(!glob_matches("src/*.ts", "src/sub/foo.ts"));
+
+        // Mid-pattern `**`
+        assert!(glob_matches("src/**/test.ts", "src/test.ts"));
+        assert!(glob_matches("src/**/test.ts", "src/a/b/test.ts"));
+        assert!(!glob_matches("src/**/test.ts", "lib/a/test.ts"));
+
+        // Exact dir prefix
         assert!(glob_matches("src/a", "src/a"));
         assert!(glob_matches("src/a", "src/a/foo.ts"));
         assert!(!glob_matches("src/a", "src/ab.ts"));

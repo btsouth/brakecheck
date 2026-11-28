@@ -73,6 +73,45 @@ fn is_inside_const_fn(node: Node<'_>, source: &str) -> bool {
     false
 }
 
+/// True if an attribute like `#[cfg(windows)]` or `#[cfg(target_os = "macos")]` is inactive on this host.
+fn is_inactive_platform_cfg(attr: &str) -> bool {
+    let compact: String = attr.chars().filter(|c| !c.is_whitespace()).collect();
+    if !compact.starts_with("#[cfg(") || !compact.ends_with(")]") {
+        return false;
+    }
+    let inner = &compact["#[cfg(".len()..compact.len() - 2];
+    match inner {
+        "windows" | "target_os=\"windows\"" => !cfg!(target_os = "windows"),
+        "unix" => !cfg!(unix),
+        "target_os=\"linux\"" => !cfg!(target_os = "linux"),
+        "target_os=\"macos\"" => !cfg!(target_os = "macos"),
+        "target_os=\"freebsd\"" => !cfg!(target_os = "freebsd"),
+        "target_os=\"android\"" => !cfg!(target_os = "android"),
+        "target_os=\"ios\"" => !cfg!(target_os = "ios"),
+        "target_arch=\"wasm32\"" | "target_family=\"wasm\"" => !cfg!(target_family = "wasm"),
+        "not(windows)" => cfg!(target_os = "windows"),
+        "not(unix)" => cfg!(unix),
+        _ => false,
+    }
+}
+
+fn has_inactive_platform_cfg_attr(node: Node<'_>, source: &str) -> bool {
+    let mut prev = node.prev_sibling();
+    while let Some(sib) = prev {
+        if sib.kind() == "attribute_item" {
+            if is_inactive_platform_cfg(node_text(sib, source)) {
+                return true;
+            }
+            prev = sib.prev_sibling();
+        } else if matches!(sib.kind(), "line_comment" | "block_comment") {
+            prev = sib.prev_sibling();
+        } else {
+            break;
+        }
+    }
+    false
+}
+
 fn is_inside_cfg_test_mod(node: Node<'_>, source: &str) -> bool {
     let mut cur = node.parent();
     while let Some(p) = cur {
@@ -133,6 +172,59 @@ fn is_statement_level_if(node: Node<'_>) -> bool {
     )
 }
 
+/// Safe type-preserving return corruption for Rust expressions (`return ...` and tail expressions).
+fn safe_rust_return_replacement(expr: Node<'_>, source: &str) -> Option<String> {
+    let expr_txt = node_text(expr, source).trim();
+    if expr_txt == "true" {
+        Some("false".to_string())
+    } else if expr_txt == "false" {
+        Some("true".to_string())
+    } else if expr_txt.starts_with("Some(") && expr_txt.ends_with(')') {
+        Some("None".to_string())
+    } else if expr.kind() == "integer_literal" {
+        if expr_txt == "0" {
+            Some("1".to_string())
+        } else {
+            Some("0".to_string())
+        }
+    } else if expr.kind() == "string_literal" && expr_txt != "\"\"" {
+        Some("\"\"".to_string())
+    } else if let Some(inner_ok) = expr_txt
+        .strip_prefix("Ok(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let inner_t = inner_ok.trim();
+        if inner_t == "true" {
+            Some("Ok(false)".to_string())
+        } else if inner_t == "false" {
+            Some("Ok(true)".to_string())
+        } else if inner_t.starts_with("Some(") && inner_t.ends_with(')') {
+            Some("Ok(None)".to_string())
+        } else if inner_t == "0" {
+            Some("Ok(1)".to_string())
+        } else if !inner_t.is_empty() && inner_t.chars().all(|c| c.is_ascii_digit()) {
+            Some("Ok(0)".to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Unwrap `try_expression` (`foo()?;`) and `await_expression` (`foo().await;`) to find the underlying call.
+fn unwrap_try_await(mut expr: Node<'_>) -> Node<'_> {
+    loop {
+        if matches!(expr.kind(), "try_expression" | "await_expression")
+            && let Some(inner) = expr.named_child(0)
+        {
+            expr = inner;
+        } else {
+            return expr;
+        }
+    }
+}
+
 pub fn collect_mutants(
     rel_path: &str,
     source: &str,
@@ -169,7 +261,7 @@ pub fn collect_mutants(
         ) {
             return;
         }
-        if is_log_macro(node, source) {
+        if is_log_macro(node, source) || has_inactive_platform_cfg_attr(node, source) {
             return;
         }
 
@@ -184,7 +276,7 @@ pub fn collect_mutants(
                 "if_expression" => {
                     let has_else = node.child_by_field_name("alternative").is_some();
                     let cond = node.child_by_field_name("condition");
-                    // Rust 2024: skip both `let_condition` (`if let Some(x) = y`) AND `let_chain` (`if let Some(x) = y && x > 0`)!
+                    // Rust 2024: skip both `let_condition` (`if let Some(x) = y`) AND `let_chain`!
                     let is_let_cond = cond
                         .map(|c| matches!(c.kind(), "let_condition" | "let_chain"))
                         .unwrap_or(false);
@@ -205,6 +297,7 @@ pub fn collect_mutants(
                         let orig = node_text(node, source);
                         out.push(Mutant {
                             id: 0,
+                            key: String::new(),
                             file: rel_path.to_string(),
                             language: LanguageId::Rust,
                             line,
@@ -233,6 +326,7 @@ pub fn collect_mutants(
                             if !is_guard {
                                 out.push(Mutant {
                                     id: 0,
+                                    key: String::new(),
                                     file: rel_path.to_string(),
                                     language: LanguageId::Rust,
                                     line: node_line(cond_node),
@@ -254,6 +348,7 @@ pub fn collect_mutants(
                             if has_else {
                                 out.push(Mutant {
                                     id: 0,
+                                    key: String::new(),
                                     file: rel_path.to_string(),
                                     language: LanguageId::Rust,
                                     line: node_line(cond_node),
@@ -276,71 +371,64 @@ pub fn collect_mutants(
                     }
                 }
                 "return_expression" => {
-                    if let Some(expr) = node.named_child(0) {
-                        let expr_txt = node_text(expr, source).trim();
-                        let safe_repl = if expr_txt == "true" {
-                            Some("false".to_string())
-                        } else if expr_txt == "false" {
-                            Some("true".to_string())
-                        } else if expr_txt.starts_with("Some(") && expr_txt.ends_with(')') {
-                            Some("None".to_string())
-                        } else if expr.kind() == "integer_literal" && expr_txt != "0" {
-                            Some("0".to_string())
-                        } else {
-                            None
-                        };
-                        if let Some(repl) = safe_repl {
-                            out.push(Mutant {
-                                id: 0,
-                                file: rel_path.to_string(),
-                                language: LanguageId::Rust,
-                                line,
-                                column: col,
-                                start_byte: expr.start_byte(),
-                                end_byte: expr.end_byte(),
-                                kind: MutantKind::ReturnCorrupt,
-                                impact: Impact::Critical,
-                                wrap_mode: WrapMode::Expr,
-                                original: format!("return {}", clean_snippet(expr_txt, 80)),
-                                replacement: repl.clone(),
-                                display_replacement: format!("return {repl}"),
-                                hint: format!(
-                                    "Assert the return value at {}:{} — replacing `{}` with `{repl}` kept tests green.",
-                                    rel_path,
-                                    line,
-                                    clean_snippet(expr_txt, 48)
-                                ),
-                            });
-                        }
-                    }
-                }
-                "expression_statement" => {
                     if let Some(expr) = node.named_child(0)
-                        && expr.kind() == "call_expression"
-                        && !is_diverging_or_closure_call(expr, source)
+                        && let Some(repl) = safe_rust_return_replacement(expr, source)
                     {
-                        let orig = node_text(node, source);
+                        let expr_txt = node_text(expr, source).trim();
                         out.push(Mutant {
                             id: 0,
+                            key: String::new(),
                             file: rel_path.to_string(),
                             language: LanguageId::Rust,
                             line,
                             column: col,
-                            start_byte: node.start_byte(),
-                            end_byte: node.end_byte(),
-                            kind: MutantKind::CallDelete,
+                            start_byte: expr.start_byte(),
+                            end_byte: expr.end_byte(),
+                            kind: MutantKind::ReturnCorrupt,
                             impact: Impact::Critical,
-                            wrap_mode: WrapMode::StmtSkip,
-                            original: clean_snippet(orig, 110),
-                            replacement: String::new(),
-                            display_replacement: "/* call deleted */".to_string(),
+                            wrap_mode: WrapMode::Expr,
+                            original: format!("return {}", clean_snippet(expr_txt, 80)),
+                            replacement: repl.clone(),
+                            display_replacement: format!("return {repl}"),
                             hint: format!(
-                                "Verify the side effect of `{}` at {}:{}.",
-                                clean_snippet(orig, 60),
+                                "Assert the return value at {}:{} — replacing `{}` with `{repl}` kept tests green.",
                                 rel_path,
-                                line
+                                line,
+                                clean_snippet(expr_txt, 48)
                             ),
                         });
+                    }
+                }
+                "expression_statement" => {
+                    if let Some(raw_expr) = node.named_child(0) {
+                        let expr = unwrap_try_await(raw_expr);
+                        if expr.kind() == "call_expression"
+                            && !is_diverging_or_closure_call(expr, source)
+                        {
+                            let orig = node_text(node, source);
+                            out.push(Mutant {
+                                id: 0,
+                                key: String::new(),
+                                file: rel_path.to_string(),
+                                language: LanguageId::Rust,
+                                line,
+                                column: col,
+                                start_byte: node.start_byte(),
+                                end_byte: node.end_byte(),
+                                kind: MutantKind::CallDelete,
+                                impact: Impact::Critical,
+                                wrap_mode: WrapMode::StmtSkip,
+                                original: clean_snippet(orig, 110),
+                                replacement: String::new(),
+                                display_replacement: "/* call deleted */".to_string(),
+                                hint: format!(
+                                    "Verify the side effect of `{}` at {}:{}.",
+                                    clean_snippet(orig, 60),
+                                    rel_path,
+                                    line
+                                ),
+                            });
+                        }
                     }
                 }
                 "binary_expression" => {
@@ -348,28 +436,27 @@ pub fn collect_mutants(
                         node.child_by_field_name("left"),
                         node.child_by_field_name("operator"),
                         node.child_by_field_name("right"),
-                    ) {
-                        if node_text(node, source).contains("cfg!(") {
-                            // Platform-specific cfg!(...) checks cannot be tested on other operating systems
-                        } else {
-                            let op = node_text(op_node, source);
-                            let mapped = match op {
-                                ">=" => Some((">", MutantKind::BoundaryFlip, Impact::High)),
-                                ">" => Some((">=", MutantKind::BoundaryFlip, Impact::High)),
-                                "<=" => Some(("<", MutantKind::BoundaryFlip, Impact::High)),
-                                "<" => Some(("<=", MutantKind::BoundaryFlip, Impact::High)),
-                                "==" => Some(("!=", MutantKind::EqualityFlip, Impact::High)),
-                                "!=" => Some(("==", MutantKind::EqualityFlip, Impact::High)),
-                                "&&" => Some(("||", MutantKind::LogicFlip, Impact::High)),
-                                "||" => Some(("&&", MutantKind::LogicFlip, Impact::High)),
-                                _ => None,
-                            };
-                            if let Some((new_op, kind, impact)) = mapped {
-                                let l = node_text(left, source);
-                                let r = node_text(right, source);
-                                let repl = format!("({l} {new_op} {r})");
-                                out.push(Mutant {
+                    ) && !node_text(node, source).contains("cfg!(")
+                    {
+                        let op = node_text(op_node, source);
+                        let mapped = match op {
+                            ">=" => Some((">", MutantKind::BoundaryFlip, Impact::High)),
+                            ">" => Some((">=", MutantKind::BoundaryFlip, Impact::High)),
+                            "<=" => Some(("<", MutantKind::BoundaryFlip, Impact::High)),
+                            "<" => Some(("<=", MutantKind::BoundaryFlip, Impact::High)),
+                            "==" => Some(("!=", MutantKind::EqualityFlip, Impact::High)),
+                            "!=" => Some(("==", MutantKind::EqualityFlip, Impact::High)),
+                            "&&" => Some(("||", MutantKind::LogicFlip, Impact::High)),
+                            "||" => Some(("&&", MutantKind::LogicFlip, Impact::High)),
+                            _ => None,
+                        };
+                        if let Some((new_op, kind, impact)) = mapped {
+                            let l = node_text(left, source);
+                            let r = node_text(right, source);
+                            let repl = format!("({l} {new_op} {r})");
+                            out.push(Mutant {
                                 id: 0,
+                                key: String::new(),
                                 file: rel_path.to_string(),
                                 language: LanguageId::Rust,
                                 line,
@@ -387,11 +474,55 @@ pub fn collect_mutants(
                                     rel_path, line
                                 ),
                             });
-                            }
                         }
                     }
                 }
                 _ => {}
+            }
+        }
+
+        // Idiomatic Rust tail-expression returns inside function bodies (no `return` keyword!)
+        if node.kind() == "function_item"
+            && !is_inside_cfg_test_mod(node, source)
+            && !is_inside_const_fn(node, source)
+            && let Some(body) = node.child_by_field_name("body")
+        {
+            let mut last_named: Option<Node<'_>> = None;
+            let mut bc = body.walk();
+            for ch in body.named_children(&mut bc) {
+                if !matches!(ch.kind(), "line_comment" | "block_comment") {
+                    last_named = Some(ch);
+                }
+            }
+            if let Some(tail) = last_named
+                && tail.kind() != "expression_statement"
+                && tail.kind() != "return_expression"
+                && starts_on_changed_line(tail, changed_lines)
+                && let Some(repl) = safe_rust_return_replacement(tail, source)
+            {
+                let expr_txt = node_text(tail, source).trim();
+                out.push(Mutant {
+                    id: 0,
+                    key: String::new(),
+                    file: rel_path.to_string(),
+                    language: LanguageId::Rust,
+                    line: node_line(tail),
+                    column: node_col(tail),
+                    start_byte: tail.start_byte(),
+                    end_byte: tail.end_byte(),
+                    kind: MutantKind::ReturnCorrupt,
+                    impact: Impact::Critical,
+                    wrap_mode: WrapMode::Expr,
+                    original: clean_snippet(expr_txt, 80),
+                    replacement: repl.clone(),
+                    display_replacement: repl.clone(),
+                    hint: format!(
+                        "Assert the tail return value at {}:{} — replacing `{}` with `{repl}` kept tests green.",
+                        rel_path,
+                        node_line(tail),
+                        clean_snippet(expr_txt, 48)
+                    ),
+                });
             }
         }
 
@@ -411,13 +542,69 @@ fn is_rust_test_attr(attr_text: &str) -> bool {
         .trim_start_matches("#[")
         .trim_end_matches(']')
         .trim();
-    // Match exact `#[test]` or runtime test macros — NEVER `#[cfg(test)]` or `#[cfg(not(test))]`!
     trimmed == "test"
         || trimmed == "rstest"
         || trimmed.starts_with("tokio::test")
         || trimmed.starts_with("async_std::test")
         || trimmed.starts_with("actix_rt::test")
         || trimmed.starts_with("test_case::test_case")
+}
+
+fn rust_has_direct_assertion(node: Node<'_>, source: &str) -> bool {
+    if node.kind() == "macro_invocation"
+        && let Some(m) = node.child_by_field_name("macro")
+    {
+        let name = node_text(m, source);
+        let tail = name.rsplit("::").next().unwrap_or(name);
+        if tail.starts_with("assert")
+            || tail.starts_with("debug_assert")
+            || matches!(
+                tail,
+                "panic" | "unreachable" | "check" | "expect" | "proptest" | "quickcheck"
+            )
+        {
+            return true;
+        }
+    }
+    if node.kind() == "call_expression" {
+        let txt = node_text(node, source);
+        if txt.contains(".unwrap()")
+            || txt.contains(".expect(")
+            || txt.contains(".unwrap_err()")
+            || txt.contains(".expect_err(")
+            || txt.contains(".assert_eq(")
+            || txt.contains(".pass(")
+            || txt.contains(".compile_fail(")
+        {
+            return true;
+        }
+    }
+    let mut cursor = node.walk();
+    for ch in node.children(&mut cursor) {
+        if rust_has_direct_assertion(ch, source) {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_rust_assertion_helpers(root: Node<'_>, source: &str) -> BTreeSet<String> {
+    let mut helpers = BTreeSet::new();
+    fn visit(node: Node<'_>, source: &str, helpers: &mut BTreeSet<String>) {
+        if node.kind() == "function_item"
+            && let Some(name_n) = node.child_by_field_name("name")
+            && let Some(body) = node.child_by_field_name("body")
+            && rust_has_direct_assertion(body, source)
+        {
+            helpers.insert(node_text(name_n, source).to_string());
+        }
+        let mut c = node.walk();
+        for ch in node.children(&mut c) {
+            visit(ch, source, helpers);
+        }
+    }
+    visit(root, source, &mut helpers);
+    helpers
 }
 
 pub fn audit_hollow_tests(
@@ -429,27 +616,25 @@ pub fn audit_hollow_tests(
     let tree = parser
         .parse(source, None)
         .context("failed to parse Rust file for test audit")?;
+    let assertion_helpers = collect_rust_assertion_helpers(tree.root_node(), source);
     let mut findings = Vec::new();
 
-    fn has_rust_assertion(node: Node<'_>, source: &str) -> bool {
-        if node.kind() == "macro_invocation"
-            && let Some(m) = node.child_by_field_name("macro")
-        {
-            let name = node_text(m, source);
-            let tail = name.rsplit("::").next().unwrap_or(name);
-            if tail.starts_with("assert") || tail == "panic" || tail == "unreachable" {
-                return true;
-            }
+    fn has_rust_assertion(node: Node<'_>, source: &str, helpers: &BTreeSet<String>) -> bool {
+        if rust_has_direct_assertion(node, source) {
+            return true;
         }
-        if node.kind() == "call_expression" {
-            let txt = node_text(node, source);
-            if txt.contains(".unwrap()") || txt.contains(".expect(") {
+        if node.kind() == "call_expression"
+            && let Some(f) = node.child_by_field_name("function")
+        {
+            let ft = node_text(f, source);
+            let tail = ft.rsplit("::").next().unwrap_or(ft);
+            if helpers.contains(tail) {
                 return true;
             }
         }
         let mut cursor = node.walk();
         for ch in node.children(&mut cursor) {
-            if has_rust_assertion(ch, source) {
+            if has_rust_assertion(ch, source, helpers) {
                 return true;
             }
         }
@@ -461,6 +646,7 @@ pub fn audit_hollow_tests(
         rel_path: &str,
         source: &str,
         changed_lines: &BTreeSet<usize>,
+        helpers: &BTreeSet<String>,
         findings: &mut Vec<HollowFinding>,
     ) {
         if node.kind() == "function_item" && touches_changed_lines(node, changed_lines) {
@@ -495,7 +681,7 @@ pub fn audit_hollow_tests(
                     .unwrap_or(false);
                 if !has_result_ret
                     && let Some(body) = node.child_by_field_name("body")
-                    && !has_rust_assertion(body, source)
+                    && !has_rust_assertion(body, source, helpers)
                 {
                     findings.push(HollowFinding {
                         file: rel_path.to_string(),
@@ -514,7 +700,7 @@ pub fn audit_hollow_tests(
         }
         let mut cursor = node.walk();
         for ch in node.children(&mut cursor) {
-            walk(ch, rel_path, source, changed_lines, findings);
+            walk(ch, rel_path, source, changed_lines, helpers, findings);
         }
     }
 
@@ -523,7 +709,79 @@ pub fn audit_hollow_tests(
         rel_path,
         source,
         changed_lines,
+        &assertion_helpers,
         &mut findings,
     );
     Ok(findings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collects_tail_returns_try_calls_and_skips_inactive_cfg_os() {
+        let src = r#"
+#[cfg(target_os = "freebsd")]
+pub fn freebsd_only(x: i32) -> bool {
+    x > 0
+}
+
+pub fn save_and_ok(x: i32) -> Result<bool, &'static str> {
+    persist(x)?;
+    Ok(true)
+}
+
+pub fn maybe_val(x: i32) -> Option<i32> {
+    Some(x)
+}
+"#;
+        let lines: BTreeSet<usize> = (1..=20).collect();
+        let mutants = collect_mutants("src/lib.rs", src, &lines).unwrap();
+        assert!(!mutants.iter().any(|m| m.line <= 5));
+        assert!(
+            mutants
+                .iter()
+                .any(|m| m.kind == MutantKind::CallDelete && m.original.contains("persist(x)?;"))
+        );
+        assert!(
+            mutants
+                .iter()
+                .any(|m| m.kind == MutantKind::ReturnCorrupt && m.replacement == "Ok(false)")
+        );
+        assert!(
+            mutants
+                .iter()
+                .any(|m| m.kind == MutantKind::ReturnCorrupt && m.replacement == "None")
+        );
+    }
+
+    #[test]
+    fn expect_check_trybuild_and_helpers_pass_hollow_audit() {
+        let src = r#"
+fn assert_valid(x: i32) {
+    assert_eq!(x, 1);
+}
+#[test]
+fn uses_expect_test() {
+    expect![["ok"]].assert_eq("ok");
+}
+#[test]
+fn uses_assert2() {
+    check!(1 == 1);
+}
+#[test]
+fn uses_helper() {
+    assert_valid(1);
+}
+#[test]
+fn truly_hollow() {
+    let _ = 1 + 1;
+}
+"#;
+        let lines: BTreeSet<usize> = (1..=25).collect();
+        let findings = audit_hollow_tests("tests/a.rs", src, &lines).unwrap();
+        assert_eq!(findings.len(), 1, "findings: {findings:?}");
+        assert_eq!(findings[0].test_name, "truly_hollow");
+    }
 }

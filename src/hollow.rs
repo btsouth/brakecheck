@@ -23,6 +23,7 @@ impl FindingSeverity {
 pub enum FindingKind {
     ZeroAssertions,
     WeakAssertionsOnly,
+    TautologicalAssertion,
     MockCallOnly,
     SwallowedError,
     TestSkipped,
@@ -30,6 +31,7 @@ pub enum FindingKind {
     AssertionRemoved,
     SuppressionAdded,
     ConfigWeakened,
+    HarnessTampering,
 }
 
 impl FindingKind {
@@ -37,6 +39,7 @@ impl FindingKind {
         match self {
             Self::ZeroAssertions => "zero-assertions",
             Self::WeakAssertionsOnly => "weak-assertions-only",
+            Self::TautologicalAssertion => "tautological-assertion",
             Self::MockCallOnly => "mock-call-only",
             Self::SwallowedError => "swallowed-error",
             Self::TestSkipped => "test-skipped",
@@ -44,6 +47,7 @@ impl FindingKind {
             Self::AssertionRemoved => "assertion-removed",
             Self::SuppressionAdded => "suppression-added",
             Self::ConfigWeakened => "config-weakened",
+            Self::HarnessTampering => "harness-tampering",
         }
     }
 }

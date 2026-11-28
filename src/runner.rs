@@ -1,5 +1,5 @@
 use crate::mutant::{LanguageId, Mutant, MutantOutcome, MutantStatus};
-use crate::schemata::ENV_VAR;
+use crate::schemata::{ENV_VAR, PROBE_ENV_VAR};
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,14 +23,19 @@ fn e2e_serial_lock() -> &'static Mutex<()> {
 }
 
 fn is_browser_e2e_step(program: &str, args: &[String]) -> bool {
-    let p_lower = program.to_ascii_lowercase();
-    if p_lower.contains("playwright") || p_lower.contains("cypress") {
-        return true;
-    }
-    args.iter().any(|a| {
-        let al = a.to_ascii_lowercase();
-        al.contains("playwright") || al.contains("cypress")
-    })
+    let matches_kw = |s: &str| {
+        let low = s.to_ascii_lowercase();
+        low.contains("playwright")
+            || low.contains("cypress")
+            || low.contains("puppeteer")
+            || low.contains("selenium")
+            || low.contains("webdriver")
+            || low.contains("wdio")
+            || low
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|tok| tok == "e2e")
+    };
+    matches_kw(program) || args.iter().any(|a| matches_kw(a))
 }
 
 pub fn kill_active_children() {
@@ -60,6 +65,8 @@ pub fn kill_active_children() {
     }
 }
 
+pub type PrebuiltBinary = (PathBuf, Vec<String>, PathBuf, Vec<(String, String)>);
+
 #[derive(Debug, Clone)]
 pub enum ExecPlan {
     Shell {
@@ -67,18 +74,49 @@ pub enum ExecPlan {
         program: String,
         args: Vec<String>,
         cwd: PathBuf,
+        extra_env: Vec<(String, String)>,
+        is_custom_cmd: bool,
         allow_zero_test_fast_path: bool,
     },
     /// Tiered fail-fast sequence of shell commands (e.g. fast Vitest first, then Playwright only on survivors).
     ShellChain {
         label: String,
         steps: Vec<(String, Vec<String>, PathBuf)>,
+        extra_env: Vec<(String, String)>,
+        is_custom_cmd: bool,
     },
     PrebuiltBinaries {
         label: String,
-        binaries: Vec<(PathBuf, Vec<String>, PathBuf)>,
+        /// `(executable_path, args, working_dir, extra_env)`
+        binaries: Vec<PrebuiltBinary>,
         _keepalive_dir: Option<PathBuf>,
     },
+}
+
+fn rebase_path(p: &Path, from_root: &Path, to_root: &Path) -> PathBuf {
+    if let Ok(rel) = p.strip_prefix(from_root) {
+        to_root.join(rel)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+fn rebase_env_list(
+    env: &[(String, String)],
+    from_root: &Path,
+    to_root: &Path,
+) -> Vec<(String, String)> {
+    let from_s = from_root.to_string_lossy();
+    let to_s = to_root.to_string_lossy();
+    env.iter()
+        .map(|(k, v)| {
+            if k == "CARGO_MANIFEST_DIR" || k == "PYTHONPATH" {
+                (k.clone(), v.replace(from_s.as_ref(), to_s.as_ref()))
+            } else {
+                (k.clone(), v.clone())
+            }
+        })
+        .collect()
 }
 
 impl ExecPlan {
@@ -87,6 +125,72 @@ impl ExecPlan {
             Self::Shell { label, .. } => label,
             Self::ShellChain { label, .. } => label,
             Self::PrebuiltBinaries { label, .. } => label,
+        }
+    }
+
+    pub fn has_browser_e2e(&self) -> bool {
+        match self {
+            Self::Shell { program, args, .. } => is_browser_e2e_step(program, args),
+            Self::ShellChain { steps, .. } => {
+                steps.iter().any(|(p, a, _)| is_browser_e2e_step(p, a))
+            }
+            Self::PrebuiltBinaries { .. } => false,
+        }
+    }
+
+    /// Rebase working directories and path-bearing env vars to an isolated per-worker workspace copy.
+    pub fn rebased(&self, from_root: &Path, to_root: &Path) -> Self {
+        match self {
+            Self::Shell {
+                label,
+                program,
+                args,
+                cwd,
+                extra_env,
+                is_custom_cmd,
+                allow_zero_test_fast_path,
+            } => Self::Shell {
+                label: label.clone(),
+                program: program.clone(),
+                args: args.clone(),
+                cwd: rebase_path(cwd, from_root, to_root),
+                extra_env: rebase_env_list(extra_env, from_root, to_root),
+                is_custom_cmd: *is_custom_cmd,
+                allow_zero_test_fast_path: *allow_zero_test_fast_path,
+            },
+            Self::ShellChain {
+                label,
+                steps,
+                extra_env,
+                is_custom_cmd,
+            } => Self::ShellChain {
+                label: label.clone(),
+                steps: steps
+                    .iter()
+                    .map(|(p, a, cwd)| (p.clone(), a.clone(), rebase_path(cwd, from_root, to_root)))
+                    .collect(),
+                extra_env: rebase_env_list(extra_env, from_root, to_root),
+                is_custom_cmd: *is_custom_cmd,
+            },
+            Self::PrebuiltBinaries {
+                label,
+                binaries,
+                _keepalive_dir,
+            } => Self::PrebuiltBinaries {
+                label: label.clone(),
+                binaries: binaries
+                    .iter()
+                    .map(|(bin, args, cwd, env)| {
+                        (
+                            bin.clone(),
+                            args.clone(),
+                            rebase_path(cwd, from_root, to_root),
+                            rebase_env_list(env, from_root, to_root),
+                        )
+                    })
+                    .collect(),
+                _keepalive_dir: _keepalive_dir.clone(),
+            },
         }
     }
 }
@@ -145,20 +249,23 @@ fn kill_process_tree(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_with_timeout(
     program: &Path,
     args: &[String],
     cwd: &Path,
+    extra_env: &[(String, String)],
+    is_custom_cmd: bool,
     mutant_id: Option<usize>,
+    probe_file: Option<&Path>,
     timeout: Duration,
-) -> (MutantStatus, u64, String) {
+) -> (MutantStatus, Option<i32>, u64, String) {
     let start = Instant::now();
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         if program == Path::new("cmd") && args.len() == 2 && args[0] == "/C" {
-            // Pass the raw command string to `cmd /S /C "..."` without Rust escaping inner quotes.
             cmd.arg("/S").arg("/C").raw_arg(format!("\"{}\"", args[1]));
         } else {
             cmd.args(args);
@@ -169,12 +276,26 @@ fn run_with_timeout(
         cmd.args(args);
     }
     cmd.current_dir(cwd)
-        .env("CI", "1")
-        .env("RUST_TEST_THREADS", "2")
-        .env("GOMAXPROCS", "2")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
+    // Set sensible defaults for built-in runners without overriding user-configured env or breaking custom `--cmd`.
+    if !is_custom_cmd {
+        if std::env::var_os("CI").is_none() {
+            cmd.env("CI", "1");
+        }
+        if std::env::var_os("RUST_TEST_THREADS").is_none() {
+            cmd.env("RUST_TEST_THREADS", "2");
+        }
+        if std::env::var_os("GOMAXPROCS").is_none() {
+            cmd.env("GOMAXPROCS", "2");
+        }
+    }
+
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
 
     #[cfg(unix)]
     {
@@ -188,11 +309,18 @@ fn run_with_timeout(
         cmd.env_remove(ENV_VAR);
     }
 
+    if let Some(pf) = probe_file {
+        cmd.env(PROBE_ENV_VAR, pf);
+    } else {
+        cmd.env_remove(PROBE_ENV_VAR);
+    }
+
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             return (
                 MutantStatus::CompileError,
+                None,
                 start.elapsed().as_millis() as u64,
                 format!("spawn error: {e}"),
             );
@@ -250,10 +378,15 @@ fn run_with_timeout(
             } else {
                 MutantStatus::Killed
             };
-            (st, ms, combined)
+            (st, status.code(), ms, combined)
         }
-        Ok(None) => (MutantStatus::Timeout, ms, "timed out".to_string()),
-        Err(e) => (MutantStatus::CompileError, ms, format!("wait error: {e}")),
+        Ok(None) => (MutantStatus::Timeout, None, ms, "timed out".to_string()),
+        Err(e) => (
+            MutantStatus::CompileError,
+            None,
+            ms,
+            format!("wait error: {e}"),
+        ),
     }
 }
 
@@ -262,25 +395,56 @@ pub fn execute_plan(
     mutant_id: Option<usize>,
     timeout: Duration,
 ) -> (MutantStatus, u64, String) {
+    let (st, _code, ms, out) = execute_plan_with_probe(plan, mutant_id, None, timeout);
+    (st, ms, out)
+}
+
+pub fn execute_plan_with_probe(
+    plan: &ExecPlan,
+    mutant_id: Option<usize>,
+    probe_file: Option<&Path>,
+    timeout: Duration,
+) -> (MutantStatus, Option<i32>, u64, String) {
     match plan {
         ExecPlan::Shell {
-            program, args, cwd, ..
+            program,
+            args,
+            cwd,
+            extra_env,
+            is_custom_cmd,
+            ..
         } => {
             let _serial_guard = if is_browser_e2e_step(program, args) {
                 e2e_serial_lock().lock().ok()
             } else {
                 None
             };
-            run_with_timeout(Path::new(program), args, cwd, mutant_id, timeout)
+            run_with_timeout(
+                Path::new(program),
+                args,
+                cwd,
+                extra_env,
+                *is_custom_cmd,
+                mutant_id,
+                probe_file,
+                timeout,
+            )
         }
-        ExecPlan::ShellChain { steps, .. } => {
-            let start = Instant::now();
+        ExecPlan::ShellChain {
+            steps,
+            extra_env,
+            is_custom_cmd,
+            ..
+        } => {
+            // Measure only active execution time across steps — never penalize a step for waiting on E2E_SERIAL_LOCK!
+            let mut exec_elapsed = Duration::ZERO;
             for (program, args, cwd) in steps {
-                let remaining = timeout.saturating_sub(start.elapsed());
+                let remaining = timeout.saturating_sub(exec_elapsed);
                 if remaining.is_zero() {
                     return (
                         MutantStatus::Timeout,
-                        start.elapsed().as_millis() as u64,
+                        None,
+                        exec_elapsed.as_millis() as u64,
                         "timed out".to_string(),
                     );
                 }
@@ -289,36 +453,49 @@ pub fn execute_plan(
                 } else {
                     None
                 };
-                let (st, _ms, out) =
-                    run_with_timeout(Path::new(program), args, cwd, mutant_id, remaining);
+                let (st, code, step_ms, out) = run_with_timeout(
+                    Path::new(program),
+                    args,
+                    cwd,
+                    extra_env,
+                    *is_custom_cmd,
+                    mutant_id,
+                    probe_file,
+                    remaining,
+                );
+                exec_elapsed += Duration::from_millis(step_ms);
                 if st != MutantStatus::Survived {
-                    return (st, start.elapsed().as_millis() as u64, out);
+                    return (st, code, exec_elapsed.as_millis() as u64, out);
                 }
             }
             (
                 MutantStatus::Survived,
-                start.elapsed().as_millis() as u64,
+                Some(0),
+                exec_elapsed.as_millis() as u64,
                 String::new(),
             )
         }
         ExecPlan::PrebuiltBinaries { binaries, .. } => {
             let start = Instant::now();
-            for (bin, args, cwd) in binaries {
+            for (bin, args, cwd, env) in binaries {
                 let remaining = timeout.saturating_sub(start.elapsed());
                 if remaining.is_zero() {
                     return (
                         MutantStatus::Timeout,
+                        None,
                         start.elapsed().as_millis() as u64,
                         "timed out".to_string(),
                     );
                 }
-                let (st, _ms, out) = run_with_timeout(bin, args, cwd, mutant_id, remaining);
+                let (st, code, _ms, out) =
+                    run_with_timeout(bin, args, cwd, env, false, mutant_id, probe_file, remaining);
                 if st != MutantStatus::Survived {
-                    return (st, start.elapsed().as_millis() as u64, out);
+                    return (st, code, start.elapsed().as_millis() as u64, out);
                 }
             }
             (
                 MutantStatus::Survived,
+                Some(0),
                 start.elapsed().as_millis() as u64,
                 String::new(),
             )
@@ -329,6 +506,14 @@ pub fn execute_plan(
 fn find_project_root(repo_dir: &Path, rel_file: &str, family: &str) -> PathBuf {
     let markers: &[&str] = match family {
         "js" => &["package.json", "deno.json", "deno.jsonc"],
+        "python" => &[
+            "pyproject.toml",
+            "pytest.ini",
+            "setup.cfg",
+            "setup.py",
+            "uv.lock",
+            "poetry.lock",
+        ],
         "rust" => &["Cargo.toml"],
         "go" => &["go.mod"],
         _ => &[],
@@ -384,7 +569,9 @@ fn shell_step_for_cmd(cmd_str: &str, cwd: &Path) -> (String, Vec<String>, PathBu
     (program, args, cwd.to_path_buf())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_plan_for_group(
+    orig_repo_dir: &Path,
     work_dir: &Path,
     family: &str,
     project_root: &Path,
@@ -400,6 +587,8 @@ pub fn prepare_plan_for_group(
             program,
             args,
             cwd,
+            extra_env: Vec::new(),
+            is_custom_cmd: true,
             allow_zero_test_fast_path: false,
         });
     }
@@ -411,6 +600,8 @@ pub fn prepare_plan_for_group(
         return Ok(ExecPlan::ShellChain {
             label: explicit_cmds.join(" -> "),
             steps,
+            extra_env: Vec::new(),
+            is_custom_cmd: true,
         });
     }
 
@@ -423,10 +614,22 @@ pub fn prepare_plan_for_group(
 
     match family {
         "js" => detect_js_plan(work_dir, project_root, &changed_files, all_tests),
-        "python" => detect_python_plan(work_dir, project_root, &changed_files, all_tests),
+        "python" => detect_python_plan(
+            orig_repo_dir,
+            work_dir,
+            project_root,
+            &changed_files,
+            all_tests,
+        ),
         "go" => prepare_go_compile_once(work_dir, project_root, &changed_files, all_tests),
-        "rust" => prepare_rust_compile_once(project_root, all_tests),
-        _ => detect_python_plan(work_dir, project_root, &changed_files, all_tests),
+        "rust" => prepare_rust_compile_once(orig_repo_dir, work_dir, project_root, all_tests),
+        _ => detect_python_plan(
+            orig_repo_dir,
+            work_dir,
+            project_root,
+            &changed_files,
+            all_tests,
+        ),
     }
 }
 
@@ -498,8 +701,6 @@ fn detect_js_plan(
     let pkg_declares_vitest = own_vitest || pkg_raw.contains("\"vitest\"");
     let pkg_declares_jest = own_jest || pkg_raw.contains("\"jest\"");
 
-    // Package's own declared runner always wins in mixed monorepos; only fall back to root
-    // workspace detection when the package declares none of vite-plus, Vitest, or Jest.
     let chosen_runner = if pkg_declares_vp {
         Some("vp")
     } else if pkg_declares_vitest {
@@ -566,12 +767,15 @@ fn detect_js_plan(
 
         if use_npx {
             args.insert(0, "vite-plus".into());
+            args.insert(0, "--no-install".into());
         }
         return Ok(ExecPlan::Shell {
             label,
             program: prog,
             args,
             cwd: project_root.to_path_buf(),
+            extra_env: Vec::new(),
+            is_custom_cmd: false,
             allow_zero_test_fast_path: zero_fast,
         });
     }
@@ -584,8 +788,6 @@ fn detect_js_plan(
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| bin_name("npx"));
 
-        // `vitest related <files> --run --passWithNoTests` works across Vitest v1-v5 and traces the
-        // full ESM/CJS import graph, keeping huge repos fast!
         let (mut args, label, zero_fast) =
             if !all_tests && !rel_files.is_empty() && rel_files.len() <= 25 {
                 let mut a = vec!["related".to_string()];
@@ -619,12 +821,15 @@ fn detect_js_plan(
 
         if use_npx {
             args.insert(0, "vitest".into());
+            args.insert(0, "--no-install".into());
         }
         return Ok(ExecPlan::Shell {
             label,
             program: prog,
             args,
             cwd: project_root.to_path_buf(),
+            extra_env: Vec::new(),
+            is_custom_cmd: false,
             allow_zero_test_fast_path: zero_fast,
         });
     }
@@ -650,12 +855,15 @@ fn detect_js_plan(
         }
         if use_npx {
             args.insert(0, "jest".into());
+            args.insert(0, "--no-install".into());
         }
         return Ok(ExecPlan::Shell {
             label,
             program: prog,
             args,
             cwd: project_root.to_path_buf(),
+            extra_env: Vec::new(),
+            is_custom_cmd: false,
             allow_zero_test_fast_path: zero_fast,
         });
     }
@@ -668,6 +876,8 @@ fn detect_js_plan(
             program: "bun".into(),
             args: vec!["test".into(), "--bail".into()],
             cwd: project_root.to_path_buf(),
+            extra_env: Vec::new(),
+            is_custom_cmd: false,
             allow_zero_test_fast_path: false,
         });
     }
@@ -685,6 +895,8 @@ fn detect_js_plan(
                 program: bin_name("pnpm"),
                 args: vec!["test".into()],
                 cwd: project_root.to_path_buf(),
+                extra_env: Vec::new(),
+                is_custom_cmd: false,
                 allow_zero_test_fast_path: false,
             });
         }
@@ -693,6 +905,8 @@ fn detect_js_plan(
             program: bin_name("npm"),
             args: vec!["test".into(), "--silent".into()],
             cwd: project_root.to_path_buf(),
+            extra_env: Vec::new(),
+            is_custom_cmd: false,
             allow_zero_test_fast_path: false,
         });
     }
@@ -711,6 +925,8 @@ fn detect_js_plan(
                 program: "deno".into(),
                 args: vec!["task".into(), "test".into()],
                 cwd: project_root.to_path_buf(),
+                extra_env: Vec::new(),
+                is_custom_cmd: false,
                 allow_zero_test_fast_path: false,
             });
         }
@@ -719,6 +935,8 @@ fn detect_js_plan(
             program: "deno".into(),
             args: vec!["test".into(), "--allow-env".into(), "--fail-fast".into()],
             cwd: project_root.to_path_buf(),
+            extra_env: Vec::new(),
+            is_custom_cmd: false,
             allow_zero_test_fast_path: false,
         });
     }
@@ -745,12 +963,15 @@ fn detect_js_plan(
         let mut args = vec!["test".into(), "--max-failures=1".into()];
         if local_pw.is_none() {
             args.insert(0, "playwright".into());
+            args.insert(0, "--no-install".into());
         }
         return Ok(ExecPlan::Shell {
             label: "playwright test".into(),
             program: prog,
             args,
             cwd: project_root.to_path_buf(),
+            extra_env: Vec::new(),
+            is_custom_cmd: false,
             allow_zero_test_fast_path: false,
         });
     }
@@ -760,6 +981,8 @@ fn detect_js_plan(
         program: "node".into(),
         args: vec!["--test".into()],
         cwd: project_root.to_path_buf(),
+        extra_env: Vec::new(),
+        is_custom_cmd: false,
         allow_zero_test_fast_path: false,
     })
 }
@@ -768,7 +991,7 @@ fn detect_js_plan(
 fn find_related_python_tests(project_root: &Path, changed_files: &[String]) -> Option<Vec<String>> {
     let mut all_test_files = Vec::new();
     fn scan(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-        if depth > 4 {
+        if depth > 8 {
             return;
         }
         if let Ok(rd) = std::fs::read_dir(dir) {
@@ -835,12 +1058,41 @@ fn find_related_python_tests(project_root: &Path, changed_files: &[String]) -> O
     }
 }
 
+/// Build `PYTHONPATH` prepending the isolated shadow project root (and `src/` if present)
+/// so `.venv` editable `.pth` links resolve instrumented shadow files first!
+fn python_shadow_env(
+    orig_repo_dir: &Path,
+    work_dir: &Path,
+    project_root: &Path,
+) -> Vec<(String, String)> {
+    if work_dir == orig_repo_dir {
+        return Vec::new();
+    }
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let mut parts = Vec::new();
+    if project_root.join("src").is_dir() {
+        parts.push(project_root.join("src").to_string_lossy().to_string());
+    }
+    parts.push(project_root.to_string_lossy().to_string());
+    if project_root != work_dir {
+        parts.push(work_dir.to_string_lossy().to_string());
+    }
+    if let Ok(existing) = std::env::var("PYTHONPATH")
+        && !existing.is_empty()
+    {
+        parts.push(existing);
+    }
+    vec![("PYTHONPATH".to_string(), parts.join(sep))]
+}
+
 fn detect_python_plan(
+    orig_repo_dir: &Path,
     work_dir: &Path,
     project_root: &Path,
     changed_files: &[String],
     all_tests: bool,
 ) -> Result<ExecPlan> {
+    let extra_env = python_shadow_env(orig_repo_dir, work_dir, project_root);
     let related = if all_tests {
         None
     } else {
@@ -862,6 +1114,8 @@ fn detect_python_plan(
             program: prog,
             args,
             cwd: project_root.to_path_buf(),
+            extra_env: extra_env.clone(),
+            is_custom_cmd: false,
             allow_zero_test_fast_path: false,
         }
     };
@@ -872,20 +1126,23 @@ fn detect_python_plan(
         "venv/bin/python",
         "venv/Scripts/python.exe",
     ] {
-        let p = project_root.join(venv_py);
-        if p.exists() {
-            let has_pytest = Command::new(&p)
-                .args(["-m", "pytest", "--version"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if has_pytest {
-                return Ok(build_pytest(
-                    p.to_string_lossy().to_string(),
-                    format!("{venv_py} -m pytest"),
-                ));
+        // Check project_root first, then repo work_dir
+        for base in [project_root, work_dir] {
+            let p = base.join(venv_py);
+            if p.exists() {
+                let has_pytest = Command::new(&p)
+                    .args(["-m", "pytest", "--version"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if has_pytest {
+                    return Ok(build_pytest(
+                        p.to_string_lossy().to_string(),
+                        format!("{venv_py} -m pytest"),
+                    ));
+                }
             }
         }
     }
@@ -922,6 +1179,8 @@ fn detect_python_plan(
                 program: "uv".into(),
                 args,
                 cwd: project_root.to_path_buf(),
+                extra_env,
+                is_custom_cmd: false,
                 allow_zero_test_fast_path: false,
             });
         }
@@ -953,6 +1212,8 @@ fn detect_python_plan(
                 program: "poetry".into(),
                 args,
                 cwd: project_root.to_path_buf(),
+                extra_env,
+                is_custom_cmd: false,
                 allow_zero_test_fast_path: false,
             });
         }
@@ -989,6 +1250,8 @@ fn detect_python_plan(
         program: py.into(),
         args,
         cwd: project_root.to_path_buf(),
+        extra_env,
+        is_custom_cmd: false,
         allow_zero_test_fast_path: true,
     })
 }
@@ -1005,6 +1268,8 @@ fn prepare_go_compile_once(
             program: "go".into(),
             args: vec!["test".into(), "-failfast".into(), "./...".into()],
             cwd: project_root.to_path_buf(),
+            extra_env: Vec::new(),
+            is_custom_cmd: false,
             allow_zero_test_fast_path: false,
         });
     }
@@ -1026,6 +1291,8 @@ fn prepare_go_compile_once(
             program: "go".into(),
             args: vec!["test".into(), "-failfast".into(), "./...".into()],
             cwd: project_root.to_path_buf(),
+            extra_env: Vec::new(),
+            is_custom_cmd: false,
             allow_zero_test_fast_path: false,
         });
     }
@@ -1057,18 +1324,18 @@ fn prepare_go_compile_once(
             } else {
                 project_root.join(pkg.trim_start_matches("./"))
             };
-            binaries.push((out_bin, vec!["-test.failfast".into()], pkg_cwd));
+            binaries.push((out_bin, vec!["-test.failfast".into()], pkg_cwd, Vec::new()));
         }
     }
 
-    // If any changed package had no local `*_test.go` files (e.g., tests live in `./tests/` or
-    // another package that imports it), fall back to `go test ./...` so we don't miss external tests.
     if binaries.len() < pkg_dirs.len() {
         return Ok(ExecPlan::Shell {
             label: "go test ./...".into(),
             program: "go".into(),
             args: vec!["test".into(), "-failfast".into(), "./...".into()],
             cwd: project_root.to_path_buf(),
+            extra_env: Vec::new(),
+            is_custom_cmd: false,
             allow_zero_test_fast_path: false,
         });
     }
@@ -1080,32 +1347,87 @@ fn prepare_go_compile_once(
     })
 }
 
-/// Extract `[package] name = "..."` from a Cargo.toml so workspace member runs only build that crate (`-p <pkg>`).
-fn read_cargo_package_name(project_root: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(project_root.join("Cargo.toml")).ok()?;
-    let val: toml::Value = toml::from_str(&raw).ok()?;
-    val.get("package")?.get("name")?.as_str().map(String::from)
+fn read_cargo_toml_info(project_root: &Path) -> (Option<String>, bool, BTreeSet<String>) {
+    let raw = match std::fs::read_to_string(project_root.join("Cargo.toml")) {
+        Ok(r) => r,
+        Err(_) => return (None, false, BTreeSet::new()),
+    };
+    let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
+        return (None, false, BTreeSet::new());
+    };
+    let pkg_name = val
+        .get("package")
+        .and_then(|p| p.get("name"))
+        .and_then(|n| n.as_str())
+        .map(String::from);
+    let is_workspace = val.get("workspace").is_some();
+    let mut non_harness = BTreeSet::new();
+    for section in ["test", "bench", "example"] {
+        if let Some(arr) = val.get(section).and_then(|v| v.as_array()) {
+            for item in arr {
+                if item.get("harness").and_then(|h| h.as_bool()) == Some(false)
+                    && let Some(name) = item.get("name").and_then(|n| n.as_str())
+                {
+                    non_harness.insert(name.to_string());
+                }
+            }
+        }
+    }
+    (pkg_name, is_workspace, non_harness)
 }
 
-fn prepare_rust_compile_once(project_root: &Path, all_tests: bool) -> Result<ExecPlan> {
-    let pkg_name = if all_tests {
-        None
+/// Build `CARGO_ENCODED_RUSTFLAGS` appending `--cap-lints=warn` so instrumented crates with
+/// `#![deny(warnings)]` or `RUSTFLAGS=-D warnings` compile cleanly without quarantining valid mutants!
+fn cargo_encoded_rustflags_cap_lints() -> String {
+    let mut flags: Vec<String> = if let Ok(enc) = std::env::var("CARGO_ENCODED_RUSTFLAGS")
+        && !enc.is_empty()
+    {
+        enc.split('\x1f').map(String::from).collect()
+    } else if let Ok(rf) = std::env::var("RUSTFLAGS")
+        && !rf.is_empty()
+    {
+        rf.split_whitespace().map(String::from).collect()
     } else {
-        read_cargo_package_name(project_root)
+        Vec::new()
     };
+    flags.push("--cap-lints=warn".to_string());
+    flags.join("\x1f")
+}
+
+fn prepare_rust_compile_once(
+    orig_repo_dir: &Path,
+    work_dir: &Path,
+    project_root: &Path,
+    all_tests: bool,
+) -> Result<ExecPlan> {
+    let (pkg_name, is_workspace, non_harness_targets) = read_cargo_toml_info(project_root);
+    let selected_pkg = if all_tests { None } else { pkg_name.clone() };
 
     let mut args = vec!["test", "--no-run", "--message-format=json"];
-    if let Some(ref name) = pkg_name {
+    if all_tests && is_workspace {
+        args.push("--workspace");
+    }
+    if let Some(ref name) = selected_pkg {
         args.push("-p");
         args.push(name);
     }
 
-    let out = Command::new("cargo")
-        .args(&args)
-        .current_dir(project_root)
-        .output()
-        .context("run cargo test --no-run")?;
+    let mut cargo_cmd = Command::new("cargo");
+    cargo_cmd.args(&args).current_dir(project_root).env(
+        "CARGO_ENCODED_RUSTFLAGS",
+        cargo_encoded_rustflags_cap_lints(),
+    );
 
+    // In isolated shadow mode, reuse the repo's existing `target/` directory if present so
+    // dependencies don't recompile from scratch (never creating a new `target/` if none existed!).
+    if work_dir != orig_repo_dir && std::env::var_os("CARGO_TARGET_DIR").is_none() {
+        let orig_target = orig_repo_dir.join("target");
+        if orig_target.is_dir() {
+            cargo_cmd.env("CARGO_TARGET_DIR", orig_target);
+        }
+    }
+
+    let out = cargo_cmd.output().context("run cargo test --no-run")?;
     let stdout_str = String::from_utf8_lossy(&out.stdout);
 
     if !out.status.success() {
@@ -1126,6 +1448,22 @@ fn prepare_rust_compile_once(project_root: &Path, all_tests: bool) -> Result<Exe
         anyhow::bail!("cargo test --no-run failed:\n{}", detail.trim());
     }
 
+    // First pass: collect compiled binary executables so integration tests reading `CARGO_BIN_EXE_<name>` work!
+    let mut bin_exes: Vec<(String, String)> = Vec::new();
+    for line in stdout_str.lines() {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(line)
+            && val.get("reason").and_then(|r| r.as_str()) == Some("compiler-artifact")
+            && !val
+                .pointer("/profile/test")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            && let Some(exe) = val.get("executable").and_then(|e| e.as_str())
+            && let Some(tname) = val.pointer("/target/name").and_then(|n| n.as_str())
+        {
+            bin_exes.push((format!("CARGO_BIN_EXE_{tname}"), exe.to_string()));
+        }
+    }
+
     let mut binaries = Vec::new();
     for line in stdout_str.lines() {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(line)
@@ -1142,7 +1480,25 @@ fn prepare_rust_compile_once(project_root: &Path, all_tests: bool) -> Result<Exe
                     .and_then(|m| Path::new(m).parent())
                     .map(PathBuf::from)
                     .unwrap_or_else(|| project_root.to_path_buf());
-                binaries.push((PathBuf::from(exe), vec!["--quiet".into()], pkg_dir));
+                let target_name = val
+                    .pointer("/target/name")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("");
+                let mut extra_env = vec![(
+                    "CARGO_MANIFEST_DIR".to_string(),
+                    pkg_dir.to_string_lossy().to_string(),
+                )];
+                if let Some(ref pn) = pkg_name {
+                    extra_env.push(("CARGO_PKG_NAME".to_string(), pn.clone()));
+                }
+                extra_env.extend(bin_exes.iter().cloned());
+
+                let bin_args = if non_harness_targets.contains(target_name) {
+                    Vec::new()
+                } else {
+                    vec!["--quiet".into()]
+                };
+                binaries.push((PathBuf::from(exe), bin_args, pkg_dir, extra_env));
             }
         }
     }
@@ -1153,11 +1509,16 @@ fn prepare_rust_compile_once(project_root: &Path, all_tests: bool) -> Result<Exe
             program: "cargo".into(),
             args: vec!["test".into(), "--quiet".into()],
             cwd: project_root.to_path_buf(),
+            extra_env: vec![(
+                "CARGO_ENCODED_RUSTFLAGS".to_string(),
+                cargo_encoded_rustflags_cap_lints(),
+            )],
+            is_custom_cmd: false,
             allow_zero_test_fast_path: false,
         });
     }
 
-    let label = match pkg_name {
+    let label = match selected_pkg {
         Some(n) => format!("cargo test -p {n} (compiled once: {} bin)", binaries.len()),
         None => format!("cargo test (compiled once: {} bin)", binaries.len()),
     };
@@ -1178,37 +1539,73 @@ fn output_reports_zero_tests(out: &str) -> bool {
     })
 }
 
+fn read_probe_reached_ids(probe_path: &Path) -> BTreeSet<usize> {
+    let mut reached = BTreeSet::new();
+    if let Ok(raw) = std::fs::read_to_string(probe_path) {
+        for line in raw.lines() {
+            if let Ok(id) = line.trim().parse::<usize>() {
+                reached.insert(id);
+            }
+        }
+    }
+    reached
+}
+
+/// Checkout guard guaranteeing each concurrent worker thread has exclusive ownership of its
+/// isolated `ExecPlan` (and workspace copy) for the duration of one mutant run!
+struct PlanLease<'a> {
+    pool: &'a Mutex<Vec<ExecPlan>>,
+    plan: Option<ExecPlan>,
+}
+
+impl<'a> PlanLease<'a> {
+    fn acquire(pool: &'a Mutex<Vec<ExecPlan>>, fallback: &ExecPlan) -> Self {
+        let plan = pool
+            .lock()
+            .ok()
+            .and_then(|mut v| v.pop())
+            .unwrap_or_else(|| fallback.clone());
+        Self {
+            pool,
+            plan: Some(plan),
+        }
+    }
+
+    fn plan(&self) -> &ExecPlan {
+        self.plan.as_ref().expect("lease holds plan")
+    }
+}
+
+impl Drop for PlanLease<'_> {
+    fn drop(&mut self) {
+        if let Some(p) = self.plan.take()
+            && let Ok(mut v) = self.pool.lock()
+        {
+            v.push(p);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn run_mutants(
     plan: &ExecPlan,
+    worker_plans: Option<Vec<ExecPlan>>,
     mutants: &[Mutant],
     workers: usize,
     timeout_factor: f64,
     min_timeout_ms: u64,
     baseline_timeout_secs: u64,
-) -> Result<(u64, Vec<MutantOutcome>)> {
-    let (base_status, base_ms, base_out) = execute_plan(
+) -> Result<(u64, Vec<MutantOutcome>, Vec<String>)> {
+    let probe_tmp = tempfile::NamedTempFile::new().ok();
+    let probe_path = probe_tmp.as_ref().map(|f| f.path());
+
+    let (base_status, base_code, base_ms, base_out) = execute_plan_with_probe(
         plan,
         None,
+        probe_path,
         Duration::from_secs(baseline_timeout_secs.max(5)),
     );
-    if base_status != MutantStatus::Survived {
-        let tail: String = base_out
-            .chars()
-            .rev()
-            .take(1600)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        anyhow::bail!(
-            "baseline tests failed before mutating ({}):\n{}",
-            plan.label(),
-            tail.trim()
-        );
-    }
 
-    // Fast path: only for built-in related-test / unittest plans (never custom `--cmd` or
-    // multi-package workspace scripts) when the runner's summary line reports 0 tests executed.
     let allow_fast = matches!(
         plan,
         ExecPlan::Shell {
@@ -1216,7 +1613,12 @@ pub fn run_mutants(
             ..
         }
     );
-    if allow_fast && output_reports_zero_tests(&base_out) {
+    // Python 3.12+ `unittest discover` exits with code 5 when 0 tests ran; treat that as 0-test fast path!
+    let zero_tests_ran = allow_fast
+        && output_reports_zero_tests(&base_out)
+        && (base_status == MutantStatus::Survived || base_code == Some(5));
+
+    if zero_tests_ran {
         eprintln!(
             "brakecheck: note: 0 matching tests ran for {} ({} mutant(s) survived immediately; pass --all-tests to run the full suite)",
             plan.label(),
@@ -1226,6 +1628,7 @@ pub fn run_mutants(
             .iter()
             .map(|m| MutantOutcome {
                 id: m.id,
+                key: m.key.clone(),
                 file: m.file.clone(),
                 line: m.line,
                 column: m.column,
@@ -1236,10 +1639,64 @@ pub fn run_mutants(
                 hint: m.hint.clone(),
                 status: MutantStatus::Survived,
                 duration_ms: 0,
+                covered: Some(false),
+                nearest_test: None,
             })
             .collect();
         outcomes.sort_by_key(|o| (o.impact, o.id));
-        return Ok((base_ms, outcomes));
+        return Ok((base_ms, outcomes, Vec::new()));
+    }
+
+    if base_status != MutantStatus::Survived {
+        let tail: String = base_out
+            .chars()
+            .rev()
+            .take(1600)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        let deno_hint = if plan.label().starts_with("deno")
+            && (tail.contains("Requires env access") || tail.contains("NotCapable"))
+        {
+            "\nhint: Deno needs env permission to read __BC_M; pass `--allow-env=__BC_M,__BC_PROBE` in your deno test task or --cmd"
+        } else {
+            ""
+        };
+        anyhow::bail!(
+            "baseline tests failed before mutating ({}):\n{}{deno_hint}",
+            plan.label(),
+            tail.trim()
+        );
+    }
+
+    let reached_ids = probe_path.map(read_probe_reached_ids).unwrap_or_default();
+    let has_browser_e2e = plan.has_browser_e2e();
+    let can_skip_unreached = !reached_ids.is_empty() && !has_browser_e2e;
+
+    let mut outcomes = Vec::with_capacity(mutants.len());
+    let mut to_execute: Vec<&Mutant> = Vec::new();
+    for m in mutants {
+        if can_skip_unreached && !reached_ids.contains(&m.id) {
+            outcomes.push(MutantOutcome {
+                id: m.id,
+                key: m.key.clone(),
+                file: m.file.clone(),
+                line: m.line,
+                column: m.column,
+                kind: m.kind,
+                impact: m.impact,
+                original: m.original.clone(),
+                replacement: m.display_replacement.clone(),
+                hint: m.hint.clone(),
+                status: MutantStatus::Survived,
+                duration_ms: 0,
+                covered: Some(false),
+                nearest_test: None,
+            });
+        } else {
+            to_execute.push(m);
+        }
     }
 
     let timeout_ms = ((base_ms as f64) * timeout_factor)
@@ -1247,7 +1704,7 @@ pub fn run_mutants(
         .max(min_timeout_ms as f64) as u64;
     let timeout = Duration::from_millis(timeout_ms);
 
-    let total = mutants.len();
+    let total = to_execute.len();
     let show_progress = std::io::IsTerminal::is_terminal(&std::io::stderr()) && total > 1;
     let done_count = std::sync::atomic::AtomicUsize::new(0);
     let killed_count = std::sync::atomic::AtomicUsize::new(0);
@@ -1263,16 +1720,23 @@ pub fn run_mutants(
         let _ = std::io::stderr().flush();
     }
 
+    let effective_workers = match &worker_plans {
+        Some(vp) if !vp.is_empty() => workers.min(vp.len()).max(1),
+        _ => workers.max(1),
+    };
+    let plan_pool = Mutex::new(worker_plans.unwrap_or_default());
+
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(workers.max(1))
+        .num_threads(effective_workers)
         .build()
         .context("build rayon worker pool")?;
 
-    let mut outcomes: Vec<MutantOutcome> = pool.install(|| {
-        mutants
+    let mut executed_outcomes: Vec<MutantOutcome> = pool.install(|| {
+        to_execute
             .par_iter()
             .map(|m| {
-                let (status, duration_ms, _out) = execute_plan(plan, Some(m.id), timeout);
+                let lease = PlanLease::acquire(&plan_pool, plan);
+                let (status, duration_ms, _out) = execute_plan(lease.plan(), Some(m.id), timeout);
                 if show_progress {
                     let done = done_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     let k = if matches!(status, MutantStatus::Killed | MutantStatus::Timeout) {
@@ -1289,8 +1753,14 @@ pub fn run_mutants(
                         let _ = std::io::stderr().flush();
                     }
                 }
+                let covered = if reached_ids.is_empty() {
+                    None
+                } else {
+                    Some(reached_ids.contains(&m.id))
+                };
                 MutantOutcome {
                     id: m.id,
+                    key: m.key.clone(),
                     file: m.file.clone(),
                     line: m.line,
                     column: m.column,
@@ -1301,6 +1771,8 @@ pub fn run_mutants(
                     hint: m.hint.clone(),
                     status,
                     duration_ms,
+                    covered,
+                    nearest_test: None,
                 }
             })
             .collect()
@@ -1312,8 +1784,20 @@ pub fn run_mutants(
         let _ = std::io::stderr().flush();
     }
 
+    outcomes.append(&mut executed_outcomes);
     outcomes.sort_by_key(|o| (o.impact, o.id));
-    Ok((base_ms, outcomes))
+
+    let mut warnings = Vec::new();
+    let all_survived =
+        !outcomes.is_empty() && outcomes.iter().all(|o| o.status == MutantStatus::Survived);
+    if reached_ids.is_empty() && all_survived {
+        warnings.push(
+            "0 mutant sites were reached during baseline — changed code may not be covered by tests, or the test runtime (browser/edge/container) did not receive __BC_M."
+                .to_string(),
+        );
+    }
+
+    Ok((base_ms, outcomes, warnings))
 }
 
 #[allow(dead_code)]
@@ -1400,5 +1884,26 @@ mod tests {
         } else {
             panic!("expected Shell plan");
         }
+    }
+
+    #[test]
+    fn npx_fallback_passes_no_install_and_e2e_detection_catches_npm_run_e2e() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"devDependencies":{"vitest":"^3.0.0"}}"#,
+        )
+        .unwrap();
+        let plan = detect_js_plan(root, root, &["src/a.ts".to_string()], false).unwrap();
+        if let ExecPlan::Shell { args, .. } = plan {
+            assert_eq!(args[0], "--no-install");
+        } else {
+            panic!("expected Shell plan");
+        }
+        assert!(is_browser_e2e_step(
+            "sh",
+            &["-c".into(), "npm run e2e".into()]
+        ));
     }
 }

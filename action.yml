@@ -166,7 +166,9 @@ runs:
           const comments = await github.paginate(github.rest.issues.listComments, {
             owner, repo, issue_number, per_page: 100
           });
-          const existing = comments.find(c => c.body && c.body.includes('<!-- brakecheck-pr-comment -->'));
+          const existing = comments.find(
+            c => c.user && c.user.type === 'Bot' && c.body && c.body.includes('<!-- brakecheck-pr-comment -->')
+          );
           if (existing) {
             await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
           } else {

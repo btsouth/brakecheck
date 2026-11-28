@@ -60,6 +60,9 @@ brakecheck main...HEAD --fail-under 80 --fail-on-hollow
 # Audit specific critical files directly (no git diff needed)
 brakecheck --files src/auth.ts,src/billing.ts
 
+# Re-verify a single fixed survivor by its 8-char stable key
+brakecheck --only a1b2c3d4
+
 # Output Markdown, SARIF, or GitHub Actions inline diff annotations
 brakecheck main...HEAD --format markdown -o brakecheck-report.md --github-annotations
 brakecheck main...HEAD --format sarif -o brakecheck.sarif
@@ -139,11 +142,12 @@ Add `// brakecheck:ignore-file` (or `# brakecheck:ignore-file`) near the top of 
 
 ## How it stays fast and safe
 
-- **Diff-scoped Tree-sitter AST:** Parses TS/TSX/JS/JSX, Python, Go, and Rust natively. Skips comments, imports, type annotations, logger/tracing calls, `const fn` / `#![no_std]`, and platform `cfg!(...)` guards.
-- **High-impact mutations plus boundary/logic flips:** Guard deletions (`if (!auth) return 403`), side-effect call deletions, return-value corruptions, branch forcing, boundary/equality/logic flips, and React JSX prop flips. Same-span and nested mutants coexist in a single schemata pass.
-- **Compile-once schemata + affected-test targeting:** Instruments changed files once behind `__BC_M`. Resolves hoisted monorepo binaries, `vite-plus` (`vp test related`), `vitest related`, `jest --findRelatedTests`, `uv` / `poetry` / matched `pytest` files, `go test -c` per package (with external-test `./...` fallback), and `cargo test --no-run -p <crate>` so large repos stay fast. Short-circuits immediately when 0 matching tests run.
-- **Automatic compile-error quarantine:** If an edge-case mutant breaks compilation or strict type-checking while uninstrumented code passes, `brakecheck` bisects and marks only the unviable mutant as `unviable` instead of aborting the run.
-- **Crash-safe in-place restore:** Acquires `.brakecheck/lock`, saves backups with SHA-256 hashes in `.brakecheck/journal.json`, preserves executable file permissions, restores atomically on normal exit, panic, `SIGINT`, `SIGTERM`, and `SIGHUP`, and refuses to clobber files edited externally mid-run. Pass `--isolated` to use a temp shadow workspace instead.
+- **Diff-scoped Tree-sitter AST with default exclusions:** Parses TS/TSX/JS/JSX, Python, Go, and Rust natively. Skips comments, imports, type annotations, logger/tracing calls, config files (`*.config.*`, `conftest.py`), `build.rs`, benches, examples, migrations, generated code, `const fn` / `#![no_std]`, and non-host OS code (`*_windows.go`, `#[cfg(...)]`).
+- **Nested span-tree schemata + idiomatic mutations:** Guard deletions (`if (!auth) return 403`), side-effect call deletions (including Rust `?` and `.await`), return-value corruptions (including Rust tail expressions, `Ok(...)`, and JS concise arrow bodies), branch forcing, boundary/equality/logic/Python `is None` & `not` flips, and React JSX prop flips. Inner boundary flips coexist with outer logic flips and guards in a single pass.
+- **Baseline reached-probe + compile-once execution:** Records which mutant sites execute during the baseline run so unreached mutants are marked `not covered` and skipped immediately, while covered survivors are marked `covered, unasserted`. Targets affected tests (`vp test related`, `vitest related`, `jest --findRelatedTests`, `uv`/`poetry`/`pytest`, `go test -c`, `cargo test --no-run -p <crate>` with `--cap-lints=warn` and Cargo env preserved).
+- **Per-worker isolated shadow workspaces by default:** Runs parallel workers in isolated temporary copies so concurrent tests never collide on fixed temp paths, SQLite files, or snapshots, and your working tree stays completely untouched. Pass `--in-place` for crash-safe atomic in-place instrumentation (with `.brakecheck/lock`, SHA-256 `journal.json`, and automatic restore).
+- **Automatic compile-error quarantine + unviable gating:** If an edge-case mutant fails compilation while uninstrumented code passes, `brakecheck` bisects and marks only the offending mutant as `unviable`, and fails `--fail-under` if a majority of candidates are unviable.
+- **Sound fingerprint caching & `--only <key>`:** Re-runs on unchanged source+test states return instantly (`--no-cache` disables), and each survivor gets a stable 8-char key plus nearest test file hint for fast single-mutant re-checks.
 
 ## Honest comparison
 

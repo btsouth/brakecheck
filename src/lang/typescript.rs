@@ -123,15 +123,43 @@ fn is_string_like(node: Node<'_>) -> bool {
     )
 }
 
+fn return_corrupt_replacement(expr: Node<'_>, source: &str) -> Option<(String, String)> {
+    let expr_txt = node_text(expr, source).trim();
+    if matches!(
+        expr_txt,
+        "" | "null" | "undefined" | "false" | "\"\"" | "''" | "[]" | "{}"
+    ) || expr.kind() == "object"
+    {
+        return None;
+    }
+    let repl = if is_string_like(expr) {
+        "\"\"".to_string()
+    } else if expr.kind() == "array" {
+        "[]".to_string()
+    } else if expr.kind() == "true" {
+        "false".to_string()
+    } else if expr.kind() == "number" {
+        if expr_txt == "0" {
+            "1".to_string()
+        } else {
+            "0".to_string()
+        }
+    } else {
+        // Instrumented TS/TSX files have `// @ts-nocheck`, so plain `undefined` works cleanly
+        // across tsc, ts-jest, vitest, Node strip-types, Deno, and Bun!
+        "undefined".to_string()
+    };
+    Some((repl.clone(), repl))
+}
+
 /// Detect null-narrowing guards like `x && x.y` or `user && user.name` where flipping `&&` to `||`
-/// causes a TypeScript strictNullChecks compile error!
+/// would throw at runtime on null/undefined or fail strict type-checks.
 fn looks_like_narrowing_and(left: Node<'_>, right: Node<'_>, source: &str) -> bool {
     let l = node_text(left, source).trim();
     let r = node_text(right, source);
     if l.is_empty() {
         return false;
     }
-    // `x && x.prop` or `x != null && x.prop` or `typeof x === ... && ...`
     if r.contains(&format!("{l}.")) || r.contains(&format!("{l}[")) || r.contains(&format!("{l}("))
     {
         return true;
@@ -192,6 +220,7 @@ pub fn collect_mutants(
                         let orig = node_text(node, source);
                         out.push(Mutant {
                             id: 0,
+                            key: String::new(),
                             file: rel_path.to_string(),
                             language: lang,
                             line,
@@ -217,7 +246,6 @@ pub fn collect_mutants(
                         let cond = unwrap_parens(cond_raw);
                         let cond_txt = node_text(cond, source).trim();
                         if !cond_txt.is_empty() && cond_txt != "true" && cond_txt != "false" {
-                            // Only emit branch-false if this isn't already a guard-delete (guard-delete already tests skipping the then branch!)
                             let already_guard = !has_else
                                 && node
                                     .child_by_field_name("consequence")
@@ -226,6 +254,7 @@ pub fn collect_mutants(
                             if !already_guard {
                                 out.push(Mutant {
                                     id: 0,
+                                    key: String::new(),
                                     file: rel_path.to_string(),
                                     language: lang,
                                     line: node_line(cond),
@@ -247,6 +276,7 @@ pub fn collect_mutants(
                             if has_else {
                                 out.push(Mutant {
                                     id: 0,
+                                    key: String::new(),
                                     file: rel_path.to_string(),
                                     language: lang,
                                     line: node_line(cond),
@@ -269,57 +299,79 @@ pub fn collect_mutants(
                     }
                 }
                 "return_statement" => {
-                    if let Some(expr) = node.named_child(0) {
+                    if let Some(expr) = node.named_child(0)
+                        && let Some((repl, display_repl)) = return_corrupt_replacement(expr, source)
+                    {
                         let expr_txt = node_text(expr, source).trim();
-                        if !matches!(
-                            expr_txt,
-                            "" | "null" | "undefined" | "false" | "\"\"" | "''" | "[]" | "{}"
-                        ) && expr.kind() != "object"
-                        {
-                            let repl = if is_string_like(expr) {
-                                "\"\"".to_string()
-                            } else if expr.kind() == "array" {
-                                "[]".to_string()
-                            } else if expr.kind() == "true" {
-                                "false".to_string()
-                            } else if expr.kind() == "number" {
-                                if expr_txt == "0" {
-                                    "1".to_string()
-                                } else {
-                                    "0".to_string()
-                                }
-                            } else if is_ts {
-                                "(undefined as any)".to_string()
-                            } else {
-                                "undefined".to_string()
-                            };
-                            let display_repl = if is_ts && repl == "(undefined as any)" {
-                                "undefined".to_string()
-                            } else {
-                                repl.clone()
-                            };
-                            out.push(Mutant {
-                                id: 0,
-                                file: rel_path.to_string(),
-                                language: lang,
+                        out.push(Mutant {
+                            id: 0,
+                            key: String::new(),
+                            file: rel_path.to_string(),
+                            language: lang,
+                            line,
+                            column: col,
+                            start_byte: expr.start_byte(),
+                            end_byte: expr.end_byte(),
+                            kind: MutantKind::ReturnCorrupt,
+                            impact: Impact::Critical,
+                            wrap_mode: WrapMode::Expr,
+                            original: clean_snippet(expr_txt, 100),
+                            replacement: repl,
+                            display_replacement: display_repl,
+                            hint: format!(
+                                "Assert the return value at {}:{} — replacing `{}` with an empty/undefined value kept tests green.",
+                                rel_path,
                                 line,
-                                column: col,
-                                start_byte: expr.start_byte(),
-                                end_byte: expr.end_byte(),
-                                kind: MutantKind::ReturnCorrupt,
-                                impact: Impact::Critical,
-                                wrap_mode: WrapMode::Expr,
-                                original: clean_snippet(expr_txt, 100),
-                                replacement: repl,
-                                display_replacement: display_repl,
-                                hint: format!(
-                                    "Assert the return value at {}:{} — replacing `{}` with an empty/undefined value kept tests green.",
-                                    rel_path,
-                                    line,
-                                    clean_snippet(expr_txt, 56)
-                                ),
-                            });
-                        }
+                                clean_snippet(expr_txt, 56)
+                            ),
+                        });
+                    }
+                }
+                "arrow_function" => {
+                    // Mutate concise expression-body arrow functions assigned to variables/exports/fields
+                    // (e.g. `export const isAdmin = (u) => u.role === 'admin'` or `const fee = () => 10`)
+                    let is_named_fn = matches!(
+                        node.parent().map(|p| p.kind()),
+                        Some(
+                            "variable_declarator"
+                                | "assignment_expression"
+                                | "pair"
+                                | "public_field_definition"
+                                | "export_statement"
+                        )
+                    );
+                    if is_named_fn
+                        && let Some(body) = node.child_by_field_name("body")
+                        && body.kind() != "statement_block"
+                        && !matches!(
+                            body.kind(),
+                            "parenthesized_expression" | "binary_expression" | "object"
+                        )
+                        && let Some((repl, display_repl)) = return_corrupt_replacement(body, source)
+                    {
+                        let body_txt = node_text(body, source).trim();
+                        out.push(Mutant {
+                            id: 0,
+                            key: String::new(),
+                            file: rel_path.to_string(),
+                            language: lang,
+                            line: node_line(body),
+                            column: node_col(body),
+                            start_byte: body.start_byte(),
+                            end_byte: body.end_byte(),
+                            kind: MutantKind::ReturnCorrupt,
+                            impact: Impact::Critical,
+                            wrap_mode: WrapMode::Expr,
+                            original: format!("=> {}", clean_snippet(body_txt, 90)),
+                            replacement: repl,
+                            display_replacement: format!("=> {display_repl}"),
+                            hint: format!(
+                                "Assert the arrow function's return value at {}:{} — replacing `{}` kept tests green.",
+                                rel_path,
+                                node_line(body),
+                                clean_snippet(body_txt, 56)
+                            ),
+                        });
                     }
                 }
                 "expression_statement" => {
@@ -336,6 +388,7 @@ pub fn collect_mutants(
                             let orig = node_text(node, source);
                             out.push(Mutant {
                                 id: 0,
+                                key: String::new(),
                                 file: rel_path.to_string(),
                                 language: lang,
                                 line,
@@ -378,7 +431,6 @@ pub fn collect_mutants(
                                 Some(("||", MutantKind::LogicFlip, Impact::High))
                             }
                             "||" if !is_ts => Some(("&&", MutantKind::LogicFlip, Impact::High)),
-                            // Avoid `+` -> `-` in TypeScript where typed string variables fail type-check!
                             "+" if !is_ts && !is_string_like(left) && !is_string_like(right) => {
                                 Some(("-", MutantKind::ArithmeticFlip, Impact::Medium))
                             }
@@ -393,6 +445,7 @@ pub fn collect_mutants(
                             let repl = format!("({l} {new_op} {r})");
                             out.push(Mutant {
                                 id: 0,
+                                key: String::new(),
                                 file: rel_path.to_string(),
                                 language: lang,
                                 line,
@@ -436,6 +489,7 @@ pub fn collect_mutants(
                                 let repl = format!("!({inner_txt})");
                                 out.push(Mutant {
                                     id: 0,
+                                    key: String::new(),
                                     file: rel_path.to_string(),
                                     language: lang,
                                     line,
@@ -485,13 +539,68 @@ pub fn collect_mutants(
     Ok(out)
 }
 
-const WEAK_MATCHERS: &[&str] = &[
-    "toBeDefined",
-    "toBeTruthy",
-    "toBeFalsy",
-    "toThrow",
-    "not.toThrow",
+const DIRECT_ASSERT_FNS: &[&str] = &[
+    "assert",
+    "assertEquals",
+    "assertNotEquals",
+    "assertStrictEquals",
+    "assertNotStrictEquals",
+    "assertAlmostEquals",
+    "assertArrayIncludes",
+    "assertMatch",
+    "assertNotMatch",
+    "assertThrows",
+    "assertRejects",
+    "assertExists",
+    "assertObjectMatch",
+    "assertInstanceOf",
+    "assertStringIncludes",
+    "strictEqual",
+    "notStrictEqual",
+    "deepStrictEqual",
+    "notDeepStrictEqual",
+    "deepEqual",
+    "notDeepEqual",
+    "equal",
+    "notEqual",
+    "ok",
+    "throws",
+    "doesNotThrow",
+    "rejects",
+    "doesNotReject",
+    "fail",
 ];
+
+fn is_direct_assert_call(fn_txt: &str) -> bool {
+    DIRECT_ASSERT_FNS.contains(&fn_txt)
+        || fn_txt.starts_with("assert.")
+        || fn_txt.starts_with("sinon.assert.")
+        || fn_txt == "fc.assert"
+        || fn_txt == "chai.expect"
+        || fn_txt.ends_with(".expect")
+        || fn_txt.contains(".should")
+}
+
+fn is_weak_matcher(base_matcher: &str, matcher_has_args: bool) -> bool {
+    match base_matcher {
+        "toBeDefined" | "toBeTruthy" | "toBeFalsy" => true,
+        // `toThrow(RangeError)` or `toThrow(/msg/)` is strong; bare `toThrow()` is weak!
+        "toThrow" | "toThrowError" => !matcher_has_args,
+        _ => false,
+    }
+}
+
+fn is_simple_tautology_arg(txt: &str) -> bool {
+    let t = txt.trim();
+    !t.is_empty()
+        && !t.contains('(')
+        && !t.contains(' ')
+        && (matches!(t, "true" | "false" | "null" | "undefined")
+            || t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+            || (t.starts_with('\'') && t.ends_with('\''))
+            || (t.starts_with('"') && t.ends_with('"')))
+}
 
 fn find_test_body_arg(args: Node<'_>) -> Option<Node<'_>> {
     // Support `it(name, fn)` AND `it(name, options, fn)`!
@@ -507,6 +616,58 @@ fn find_test_body_arg(args: Node<'_>) -> Option<Node<'_>> {
     None
 }
 
+fn node_contains_any_assertion(node: Node<'_>, source: &str) -> bool {
+    if node.kind() == "call_expression"
+        && let Some(func) = node.child_by_field_name("function")
+    {
+        let fn_txt = node_text(func, source);
+        if matches!(
+            fn_txt,
+            "expect" | "expect.soft" | "expect.poll" | "expect.element"
+        ) || is_direct_assert_call(fn_txt)
+        {
+            return true;
+        }
+    }
+    let mut cursor = node.walk();
+    for ch in node.children(&mut cursor) {
+        if node_contains_any_assertion(ch, source) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Collect names of same-file helper functions whose bodies contain assertions.
+fn collect_assertion_helpers(root: Node<'_>, source: &str) -> BTreeSet<String> {
+    let mut helpers = BTreeSet::new();
+    fn visit(node: Node<'_>, source: &str, helpers: &mut BTreeSet<String>) {
+        if node.kind() == "function_declaration"
+            && let Some(name) = node.child_by_field_name("name")
+            && let Some(body) = node.child_by_field_name("body")
+            && node_contains_any_assertion(body, source)
+        {
+            helpers.insert(node_text(name, source).to_string());
+        } else if node.kind() == "variable_declarator"
+            && let Some(name) = node.child_by_field_name("name")
+            && let Some(val) = node.child_by_field_name("value")
+            && matches!(
+                val.kind(),
+                "arrow_function" | "function_expression" | "function"
+            )
+            && node_contains_any_assertion(val, source)
+        {
+            helpers.insert(node_text(name, source).to_string());
+        }
+        let mut cursor = node.walk();
+        for ch in node.children(&mut cursor) {
+            visit(ch, source, helpers);
+        }
+    }
+    visit(root, source, &mut helpers);
+    helpers
+}
+
 pub fn audit_hollow_tests(
     rel_path: &str,
     lang: LanguageId,
@@ -517,14 +678,18 @@ pub fn audit_hollow_tests(
     let tree = parser
         .parse(source, None)
         .context("failed to parse TS/JS test file")?;
+    let assertion_helpers = collect_assertion_helpers(tree.root_node(), source);
     let mut findings = Vec::new();
 
+    #[allow(clippy::too_many_arguments)]
     fn inspect_body(
         node: Node<'_>,
         source: &str,
+        assertion_helpers: &BTreeSet<String>,
         expect_count: &mut usize,
         strong_count: &mut usize,
         mock_only_count: &mut usize,
+        tautology_count: &mut usize,
         empty_catches: &mut usize,
     ) {
         if node.kind() == "catch_clause"
@@ -551,32 +716,57 @@ pub fn audit_hollow_tests(
                 "expect" | "expect.soft" | "expect.poll" | "expect.element"
             ) {
                 *expect_count += 1;
-                let mut matcher = String::new();
+                let expect_arg_txt = node
+                    .child_by_field_name("arguments")
+                    .and_then(|a| a.named_child(0))
+                    .map(|a| node_text(a, source).trim())
+                    .unwrap_or("");
+
+                let mut matcher_parts: Vec<&str> = Vec::new();
+                let mut outer_call: Option<Node<'_>> = None;
                 let mut cur = node.parent();
                 while let Some(p) = cur {
                     if p.kind() == "member_expression" {
                         if let Some(prop) = p.child_by_field_name("property") {
-                            let name = node_text(prop, source);
-                            if !matcher.is_empty() {
-                                matcher.push('.');
-                            }
-                            matcher.push_str(name);
+                            matcher_parts.push(node_text(prop, source));
+                        }
+                        if let Some(gp) = p.parent()
+                            && gp.kind() == "call_expression"
+                        {
+                            outer_call = Some(gp);
                         }
                         cur = p.parent();
                     } else {
                         break;
                     }
                 }
-                if matcher.contains("toHaveBeenCalled") {
+                let base_matcher = matcher_parts
+                    .iter()
+                    .copied()
+                    .find(|p| !matches!(*p, "not" | "resolves" | "rejects"))
+                    .unwrap_or("");
+                let has_not = matcher_parts.contains(&"not");
+                let matcher_args = outer_call.and_then(|c| c.child_by_field_name("arguments"));
+                let matcher_arg_count = matcher_args.map(|a| a.named_child_count()).unwrap_or(0);
+                let first_matcher_arg = matcher_args
+                    .and_then(|a| a.named_child(0))
+                    .map(|a| node_text(a, source).trim())
+                    .unwrap_or("");
+
+                let is_tautology = !has_not
+                    && matches!(base_matcher, "toBe" | "toEqual" | "toStrictEqual")
+                    && !expect_arg_txt.is_empty()
+                    && expect_arg_txt == first_matcher_arg
+                    && is_simple_tautology_arg(expect_arg_txt);
+
+                if is_tautology {
+                    *tautology_count += 1;
+                } else if base_matcher.contains("toHaveBeenCalled") {
                     *mock_only_count += 1;
-                } else if !WEAK_MATCHERS.contains(&matcher.as_str()) {
+                } else if !is_weak_matcher(base_matcher, matcher_arg_count > 0) {
                     *strong_count += 1;
                 }
-            } else if fn_txt == "assert"
-                || fn_txt.starts_with("assert.")
-                || fn_txt.ends_with(".expect")
-                || fn_txt.contains(".should")
-            {
+            } else if is_direct_assert_call(fn_txt) || assertion_helpers.contains(fn_txt) {
                 *expect_count += 1;
                 *strong_count += 1;
             }
@@ -586,9 +776,11 @@ pub fn audit_hollow_tests(
             inspect_body(
                 ch,
                 source,
+                assertion_helpers,
                 expect_count,
                 strong_count,
                 mock_only_count,
+                tautology_count,
                 empty_catches,
             );
         }
@@ -599,6 +791,7 @@ pub fn audit_hollow_tests(
         rel_path: &str,
         source: &str,
         changed_lines: &BTreeSet<usize>,
+        assertion_helpers: &BTreeSet<String>,
         findings: &mut Vec<HollowFinding>,
     ) {
         if node.kind() == "call_expression"
@@ -636,13 +829,16 @@ pub fn audit_hollow_tests(
                 let mut expect_count = 0;
                 let mut strong_count = 0;
                 let mut mock_only_count = 0;
+                let mut tautology_count = 0;
                 let mut empty_catches = 0;
                 inspect_body(
                     body_arg,
                     source,
+                    assertion_helpers,
                     &mut expect_count,
                     &mut strong_count,
                     &mut mock_only_count,
+                    &mut tautology_count,
                     &mut empty_catches,
                 );
 
@@ -658,6 +854,22 @@ pub fn audit_hollow_tests(
                         hint:
                             "Add concrete assertions verifying return values or observable state."
                                 .to_string(),
+                    });
+                } else if strong_count == 0
+                    && tautology_count > 0
+                    && tautology_count == expect_count
+                {
+                    findings.push(HollowFinding {
+                        file: rel_path.to_string(),
+                        line,
+                        test_name: test_name.clone(),
+                        severity: FindingSeverity::High,
+                        kind: FindingKind::TautologicalAssertion,
+                        detail: format!(
+                            "All {tautology_count} assertion(s) compare identical constants/values (e.g. expect(true).toBe(true))."
+                        ),
+                        hint: "Assert real function outputs or state transitions instead of tautologies."
+                            .to_string(),
                     });
                 } else if strong_count == 0 && mock_only_count == expect_count {
                     findings.push(HollowFinding {
@@ -680,7 +892,7 @@ pub fn audit_hollow_tests(
                         severity: FindingSeverity::Medium,
                         kind: FindingKind::WeakAssertionsOnly,
                         detail: format!(
-                            "All {expect_count} assertion(s) use weak matchers (toBeDefined/toBeTruthy/toThrow)."
+                            "All {expect_count} assertion(s) use weak matchers (toBeDefined/toBeTruthy/bare toThrow)."
                         ),
                         hint: "Replace weak existence checks with exact value or error-message assertions."
                             .to_string(),
@@ -704,7 +916,14 @@ pub fn audit_hollow_tests(
         }
         let mut cursor = node.walk();
         for ch in node.children(&mut cursor) {
-            walk_tests(ch, rel_path, source, changed_lines, findings);
+            walk_tests(
+                ch,
+                rel_path,
+                source,
+                changed_lines,
+                assertion_helpers,
+                findings,
+            );
         }
     }
 
@@ -713,6 +932,7 @@ pub fn audit_hollow_tests(
         rel_path,
         source,
         changed_lines,
+        &assertion_helpers,
         &mut findings,
     );
     Ok(findings)
@@ -741,5 +961,32 @@ test('type only', () => {
         assert_eq!(findings.len(), 1, "findings: {findings:?}");
         assert_eq!(findings[0].test_name, "type only");
         assert_eq!(findings[0].kind, FindingKind::ZeroAssertions);
+    }
+
+    #[test]
+    fn deno_node_helpers_and_to_throw_with_error_pass_while_tautology_and_resolves_weak_fail() {
+        let src = r#"
+function verifyResult(val: number) {
+  expect(val).toBe(42);
+}
+test('deno std', () => { assertEquals(1, 2); });
+test('node strict', () => { strictEqual(a, b); });
+test('specific throw', () => { expect(() => f()).toThrow(RangeError); });
+test('helper call', () => { verifyResult(42); });
+test('tautology', () => { expect(true).toBe(true); });
+test('resolves weak', async () => { await expect(p).resolves.toBeDefined(); });
+"#;
+        let lines: BTreeSet<usize> = (1..=15).collect();
+        let findings =
+            audit_hollow_tests("m4.test.ts", LanguageId::TypeScript, src, &lines).unwrap();
+        assert_eq!(findings.len(), 2, "findings: {findings:?}");
+        assert!(findings
+            .iter()
+            .any(|f| f.test_name == "tautology" && f.kind == FindingKind::TautologicalAssertion));
+        assert!(
+            findings.iter().any(
+                |f| f.test_name == "resolves weak" && f.kind == FindingKind::WeakAssertionsOnly
+            )
+        );
     }
 }

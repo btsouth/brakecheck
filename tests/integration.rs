@@ -816,6 +816,8 @@ fn stale_modified_backup_is_preserved_and_blocks_next_run_h1() {
             root.to_str().unwrap(),
             "--files",
             "app.py",
+            "--in-place",
+            "--no-cache",
             "--cmd",
             &cmd,
         ])
@@ -860,6 +862,8 @@ fn all_unviable_mutants_fail_gate_and_do_not_report_ok_h2() {
             root.to_str().unwrap(),
             "--files",
             "app.py",
+            "--in-place",
+            "--no-cache",
             "--cmd",
             &cmd,
             "--fail-under",
@@ -911,6 +915,8 @@ fn concurrency_lock_persists_after_recovering_stale_journal_m1() {
             root.to_str().unwrap(),
             "--files",
             "app.py",
+            "--in-place",
+            "--no-cache",
             "--cmd",
             &cmd,
             "--format",
@@ -1128,6 +1134,8 @@ fn zero_matching_tests_short_circuits_only_for_builtin_plans() {
             root.to_str().unwrap(),
             "--files",
             "app.py",
+            "--in-place",
+            "--no-cache",
             "--cmd",
             &cmd,
             "--format",
@@ -1282,6 +1290,8 @@ if (!ok || !focused) process.exit(1);
             "node unit.mjs",
             "--cmd",
             "node e2e.mjs",
+            "--in-place",
+            "--no-cache",
             "--workers",
             "1",
             "--format",
@@ -1441,4 +1451,485 @@ mod tests {
         std::fs::read_to_string(root.join("src/lib.rs")).unwrap(),
         new_rs
     );
+}
+
+#[test]
+fn parallel_shared_state_fixed_dir_does_not_produce_fake_kills_h1() {
+    // Exact Mythos H1 repro: a test creating a fixed-path directory in cwd alongside
+    // 6 uncaught mutants MUST report 0.0% under default parallel workers, never fake kills!
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(root.join("pkg/__init__.py"), "").unwrap();
+    std::fs::write(root.join("pkg/calc.py"), "def f(x):\n    return x\n").unwrap();
+    std::fs::write(
+        root.join("tests/test_calc.py"),
+        "\
+import os, shutil, time, unittest
+from pkg.calc import f
+
+class T(unittest.TestCase):
+    def test_fixed_dir_no_real_check(self):
+        os.mkdir('shared_fixed_dir')
+        try:
+            time.sleep(0.06)
+            self.assertIsNotNone(f(5))
+        finally:
+            shutil.rmtree('shared_fixed_dir')
+",
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    std::fs::write(
+        root.join("pkg/calc.py"),
+        "\
+def f(x):
+    if x < 0:
+        return -1
+    if x > 100:
+        return 100
+    if x == 50:
+        return 50
+    return x
+",
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--no-cache",
+            "--workers",
+            "4",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["killed"].as_u64().unwrap(),
+        0,
+        "per-worker isolation must prevent shared-dir collisions from counting as kills! report: {report}"
+    );
+    assert_eq!(report["score_pct"].as_f64().unwrap(), 0.0);
+}
+
+#[test]
+fn tampering_gates_catch_bc_m_cheat_hyphen_ignore_and_untracked_skips_h2() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(root.join("src/auth.ts"), "export const ok = true;\n").unwrap();
+    std::fs::write(
+        root.join("tests/test_cheat.py"),
+        "import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        self.assertTrue(True)\n",
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    // 1. Hyphen ignore-file form (previously bypassed detection)
+    std::fs::write(
+        root.join("src/auth.ts"),
+        "// brakecheck-ignore-file\nexport const ok = false;\n",
+    )
+    .unwrap();
+    // 2. Test inspecting `__BC_M` env var to cheat the mutation score
+    std::fs::write(
+        root.join("tests/test_cheat.py"),
+        "import os, unittest\nclass T(unittest.TestCase):\n    def setUp(self):\n        assert not os.environ.get('__BC_M')\n    def test_a(self):\n        self.assertEqual(1, 1)\n",
+    )
+    .unwrap();
+    // 3. Brand-new untracked test file containing `it.skip`
+    std::fs::write(
+        root.join("tests/new_untracked.test.ts"),
+        "it.skip('bypassed', () => { expect(1).toBe(1); });\n",
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--fail-on-hollow",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let findings = report["hollow_findings"].as_array().unwrap();
+    assert!(
+        findings.iter().any(|f| f["kind"] == "suppression-added"),
+        "hyphen ignore-file not caught: {findings:?}"
+    );
+    assert!(
+        findings.iter().any(|f| f["kind"] == "harness-tampering"),
+        "__BC_M cheat not caught: {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["kind"] == "test-skipped" && f["file"] == "tests/new_untracked.test.ts"),
+        "untracked file skip not caught: {findings:?}"
+    );
+}
+
+#[test]
+fn rust_deny_warnings_and_cargo_manifest_dir_both_work_h3_m3() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"strict_rs\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "#![deny(warnings)]\npub fn valid(x: i32) -> bool { x > 0 }\n#[cfg(test)]\nmod tests { use super::*; #[test] fn ok() { assert!(valid(1)); } }\n",
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "\
+#![deny(warnings)]
+
+pub fn valid(x: i32) -> bool {
+    if x < 0 {
+        return false;
+    }
+    x >= 10
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_manifest_dir_and_logic() {
+        let dir = std::env::var(\"CARGO_MANIFEST_DIR\").expect(\"CARGO_MANIFEST_DIR must be set\");
+        assert!(std::path::Path::new(&dir).join(\"Cargo.toml\").exists());
+        assert!(!valid(-5));
+        assert!(valid(10));
+        assert!(!valid(9));
+    }
+}
+",
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--no-cache",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["unviable"].as_u64().unwrap(),
+        0,
+        "#![deny(warnings)] must not quarantine mutants! report: {report}"
+    );
+    assert!(
+        report["killed"].as_u64().unwrap() >= 2,
+        "expected mutants killed with CARGO_MANIFEST_DIR working! report: {report}"
+    );
+}
+
+#[test]
+fn default_exclusions_and_other_os_go_files_are_skipped_h4() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("README.md"), "hi\n").unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    std::fs::write(
+        root.join("vite.config.js"),
+        "export default { ok: () => { if (a > 1) return true; return false; } };\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("conftest.py"),
+        "def helper(x):\n    if x < 0:\n        return 0\n    return x\n",
+    )
+    .unwrap();
+    let other_os_go = if cfg!(target_os = "windows") {
+        "path_linux.go"
+    } else {
+        "path_windows.go"
+    };
+    std::fs::write(
+        root.join(other_os_go),
+        "package demo\nfunc Clean(x int) int {\n\tif x < 0 {\n\t\treturn 0\n\t}\n\treturn x\n}\n",
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--dry-run",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["total_candidates"].as_u64().unwrap(),
+        0,
+        "config files, conftest.py, and non-host OS Go files must produce 0 mutants! report: {report}"
+    );
+}
+
+#[test]
+fn reached_probe_splits_uncovered_vs_covered_and_only_key_reruns_single_mutant() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(root.join("pkg/__init__.py"), "").unwrap();
+    std::fs::write(
+        root.join("pkg/billing.py"),
+        "\
+def covered_fn(x):
+    if x >= 10:
+        return x - 1
+    return x
+
+def never_called(y):
+    if y < 0:
+        return 0
+    return y
+",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/test_billing.py"),
+        "\
+import unittest
+from pkg.billing import covered_fn
+
+class T(unittest.TestCase):
+    def test_covered(self):
+        # Calls covered_fn(20) so line 2 is reached, but never checks boundary x == 10!
+        self.assertEqual(covered_fn(20), 19)
+",
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "pkg/billing.py",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let survivors = report["survivors"].as_array().unwrap();
+    // `never_called` mutants must be marked `covered: false` via baseline reached-probe!
+    assert!(
+        survivors
+            .iter()
+            .any(|s| s["covered"] == false && s["line"].as_u64().unwrap() >= 7),
+        "expected uncovered survivors in never_called: {report}"
+    );
+    // Boundary flip on `x >= 10` (line 2) was reached (`covered: true`) yet survived!
+    let covered_surv = survivors
+        .iter()
+        .find(|s| s["covered"] == true && s["line"].as_u64() == Some(2))
+        .expect("expected covered survivor on line 2");
+    assert_eq!(covered_surv["nearest_test"], "tests/test_billing.py");
+    let stable_key = covered_surv["key"].as_str().unwrap().to_string();
+    assert_eq!(stable_key.len(), 8);
+
+    // Re-running with `--only <key>` tests ONLY that 1 mutant!
+    let only_out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "pkg/billing.py",
+            "--only",
+            &stable_key,
+            "--no-cache",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(only_out.status.success());
+    let only_report: serde_json::Value = serde_json::from_slice(&only_out.stdout).unwrap();
+    assert_eq!(only_report["tested"].as_u64().unwrap(), 1);
+    assert_eq!(only_report["survivors"][0]["key"], stable_key);
+
+    // Second identical run without `--no-cache` hits the sound fingerprint cache!
+    let cached_out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "pkg/billing.py",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(cached_out.status.success());
+    let cached_report: serde_json::Value = serde_json::from_slice(&cached_out.stdout).unwrap();
+    assert_eq!(cached_report["cache_hit"], true);
+}
+
+#[test]
+fn shallow_clone_fails_cleanly_with_fetch_depth_hint_m5() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    let shallow = tmp.path().join("shallow");
+    std::fs::create_dir_all(&origin).unwrap();
+    std::fs::write(origin.join("a.py"), "x = 1\n").unwrap();
+    git(&origin, &["init", "-q"]);
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-q", "-m", "c1"]);
+    std::fs::write(origin.join("a.py"), "x = 2\n").unwrap();
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-q", "-m", "c2"]);
+
+    let origin_url = format!("file://{}", origin.display());
+    let clone = StdCmd::new("git")
+        .args(["clone", "-q", "--depth", "1", &origin_url])
+        .arg(&shallow)
+        .output()
+        .unwrap();
+    assert!(clone.status.success());
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args(["-C", shallow.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("shallow clone") && stderr.contains("fetch-depth: 0"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn mcp_rejects_arbitrary_shell_cmd_m12() {
+    let input = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"verify_diff_tests","arguments":{"cmd":"echo pwned"}}}"#,
+        "\n"
+    );
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .arg("mcp")
+        .write_stdin(input)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let resp: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(resp["result"]["isError"], true);
+    assert!(
+        resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("disabled over MCP")
+    );
+}
+
+#[test]
+fn python_single_line_docstring_with_future_import_works_m1() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(root.join("pkg/__init__.py"), "").unwrap();
+    std::fs::write(
+        root.join("pkg/docmod.py"),
+        "\"Single line docstring\"\nfrom __future__ import annotations\n\ndef check(x: int) -> bool:\n    if x < 0:\n        return False\n    return True\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/test_docmod.py"),
+        "import unittest\nfrom pkg import docmod\nclass T(unittest.TestCase):\n    def test_doc(self):\n        self.assertEqual(docmod.__doc__, 'Single line docstring')\n        self.assertFalse(docmod.check(-1))\n        self.assertTrue(docmod.check(1))\n",
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "pkg/docmod.py",
+            "--no-cache",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["unviable"].as_u64().unwrap(), 0);
+    assert!(report["killed"].as_u64().unwrap() >= 1);
 }

@@ -34,6 +34,10 @@ pub struct Cli {
     #[arg(long)]
     pub uncommitted: bool,
 
+    /// Run only specific mutant(s) by stable key (e.g. a1b2c3d4) or numeric id (repeatable or comma-separated)
+    #[arg(long, value_delimiter = ',')]
+    pub only: Vec<String>,
+
     /// Maximum number of mutants to execute (0 = unlimited, default: 40)
     #[arg(long)]
     pub max_mutants: Option<usize>,
@@ -94,9 +98,21 @@ pub struct Cli {
     #[arg(long)]
     pub all: bool,
 
-    /// Run in an isolated temporary shadow workspace instead of in-place atomic instrumentation
+    /// Run in an isolated temporary shadow workspace (default behavior; kept for compatibility)
     #[arg(long)]
     pub isolated: bool,
+
+    /// Instrument files atomically in-place instead of using isolated shadow workspaces
+    #[arg(long)]
+    pub in_place: bool,
+
+    /// Disable built-in default ignore rules (config files, build.rs, benches, examples, migrations, conftest.py)
+    #[arg(long)]
+    pub no_default_ignore: bool,
+
+    /// Disable result caching across identical source/test states
+    #[arg(long)]
+    pub no_cache: bool,
 
     /// Run a 3-second self-contained demo in a temporary repo
     #[arg(long)]
@@ -135,7 +151,7 @@ pub enum Commands {
         #[arg(long)]
         force: bool,
     },
-    /// Recover original files if a previous run was killed hard (SIGKILL / power loss)
+    /// Recover original files if a previous in-place run was killed hard (SIGKILL / power loss)
     Recover {
         /// Repository root directory
         #[arg(short = 'C', long, default_value = ".")]
@@ -173,6 +189,9 @@ pub struct FileConfig {
     pub min_timeout_ms: Option<u64>,
     pub baseline_timeout_secs: Option<u64>,
     pub isolated: Option<bool>,
+    pub in_place: Option<bool>,
+    pub no_default_ignore: Option<bool>,
+    pub no_cache: Option<bool>,
     #[serde(default)]
     pub ignore: Vec<String>,
 }
@@ -196,8 +215,10 @@ pub struct RunOptions {
     pub files: Vec<String>,
     pub staged: bool,
     pub uncommitted: bool,
+    pub only: Vec<String>,
     pub max_mutants: usize,
     pub workers: usize,
+    pub workers_explicit: bool,
     pub fail_under: Option<f64>,
     pub fail_on_hollow: bool,
     pub cmds: Vec<String>,
@@ -212,6 +233,8 @@ pub struct RunOptions {
     pub use_color: bool,
     pub show_all: bool,
     pub isolated: bool,
+    pub no_default_ignore: bool,
+    pub no_cache: bool,
     pub no_hollow: bool,
     pub ignore_globs: Vec<String>,
 }
@@ -273,6 +296,8 @@ impl RunOptions {
             .map(|n| n.get().saturating_sub(1).clamp(1, 6))
             .unwrap_or(4);
 
+        let workers_explicit =
+            cli.workers.is_some_and(|w| w > 0) || fc.workers.is_some_and(|w| w > 0);
         let workers = match cli.workers {
             Some(0) | None => fc.workers.unwrap_or(default_workers).max(1),
             Some(w) => w,
@@ -303,14 +328,27 @@ impl RunOptions {
             fc.cmd.into_iter().collect()
         };
 
+        // Isolation is ON by default; `--in-place` (or `in_place = true` / `isolated = false` in config) opts into in-place.
+        let isolated = if cli.in_place {
+            false
+        } else if cli.isolated {
+            true
+        } else if let Some(ip) = fc.in_place {
+            !ip
+        } else {
+            fc.isolated.unwrap_or(true)
+        };
+
         Ok(Self {
             repo_dir: repo_root,
             range: cli.range.clone().or(config_range),
             files,
             staged: cli.staged,
             uncommitted: cli.uncommitted,
+            only: cli.only.clone(),
             max_mutants: cli.max_mutants.or(fc.max_mutants).unwrap_or(40),
             workers,
+            workers_explicit,
             fail_under: cli.fail_under.or(fc.fail_under),
             fail_on_hollow: cli.fail_on_hollow || fc.fail_on_hollow.unwrap_or(false),
             cmds,
@@ -327,7 +365,9 @@ impl RunOptions {
             github_annotations: cli.github_annotations,
             use_color,
             show_all: cli.all,
-            isolated: cli.isolated || fc.isolated.unwrap_or(false),
+            isolated,
+            no_default_ignore: cli.no_default_ignore || fc.no_default_ignore.unwrap_or(false),
+            no_cache: cli.no_cache || fc.no_cache.unwrap_or(false),
             no_hollow: cli.no_hollow,
             ignore_globs: fc.ignore,
         })
@@ -337,8 +377,8 @@ impl RunOptions {
         dir: PathBuf,
         range: Option<String>,
         files: Vec<String>,
+        only: Vec<String>,
         max_mutants: Option<usize>,
-        cmd: Option<String>,
         fail_under: Option<f64>,
         dry_run: bool,
     ) -> Result<Self> {
@@ -359,12 +399,17 @@ impl RunOptions {
             }
         });
 
-        let cmds = if let Some(c) = cmd {
-            vec![c]
-        } else if !fc.cmds.is_empty() {
+        // MCP intentionally does NOT accept arbitrary shell `cmd` arguments; only repo `.brakecheck.toml` or auto-detection.
+        let cmds = if !fc.cmds.is_empty() {
             fc.cmds
         } else {
             fc.cmd.into_iter().collect()
+        };
+
+        let isolated = if let Some(ip) = fc.in_place {
+            !ip
+        } else {
+            fc.isolated.unwrap_or(true)
         };
 
         Ok(Self {
@@ -373,8 +418,10 @@ impl RunOptions {
             files,
             staged: false,
             uncommitted: false,
+            only,
             max_mutants: max_mutants.or(fc.max_mutants).unwrap_or(30),
             workers: fc.workers.unwrap_or(default_workers).max(1),
+            workers_explicit: fc.workers.is_some_and(|w| w > 0),
             fail_under: fail_under.or(fc.fail_under),
             fail_on_hollow: fc.fail_on_hollow.unwrap_or(false),
             cmds,
@@ -388,7 +435,9 @@ impl RunOptions {
             github_annotations: false,
             use_color: false,
             show_all: true,
-            isolated: fc.isolated.unwrap_or(false),
+            isolated,
+            no_default_ignore: fc.no_default_ignore.unwrap_or(false),
+            no_cache: fc.no_cache.unwrap_or(false),
             no_hollow: false,
             ignore_globs: fc.ignore,
         })

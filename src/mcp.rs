@@ -67,23 +67,23 @@ pub fn serve_stdio() -> Result<()> {
                     "tools": [
                         {
                             "name": "verify_diff_tests",
-                            "description": "Run fast AST diff-only mutation testing and hollow-test auditing on a git repo (or explicit files) to prove newly written tests actually catch logic regressions.",
+                            "description": "Run fast isolated AST diff-only mutation testing and hollow-test auditing on a git repo (or explicit files) to prove newly written tests actually catch logic regressions. Runs in isolated shadow workspaces so your working tree is untouched.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
                                     "dir": { "type": "string", "description": "Path to repository root or subdirectory (default: current directory)" },
                                     "range": { "type": "string", "description": "Optional git diff range (e.g. main...HEAD, HEAD~1..HEAD). Auto-detected if omitted." },
                                     "files": { "type": "array", "items": { "type": "string" }, "description": "Optional explicit file paths to audit instead of git diff" },
+                                    "only": { "type": "array", "items": { "type": "string" }, "description": "Optional mutant key(s) or numeric ID(s) to re-verify (e.g. ['a1b2c3d4'])" },
                                     "max_mutants": { "type": "integer", "description": "Max mutants to test (default: 30)" },
-                                    "cmd": { "type": "string", "description": "Optional test command override" },
                                     "fail_under": { "type": "number", "description": "Minimum mutation score percentage (e.g. 80)" },
-                                    "dry_run": { "type": "boolean", "description": "List planned mutants without modifying files or running tests" }
+                                    "dry_run": { "type": "boolean", "description": "List planned mutants without running tests" }
                                 }
                             }
                         },
                         {
                             "name": "audit_tests",
-                            "description": "Fast (<50ms) static audit of changed test files for coverage theater (zero-assertion tests, mock-only assertions, swallowed errors, skipped/deleted tests).",
+                            "description": "Fast (<50ms) static audit of changed test files for coverage theater (zero-assertion tests, tautologies, mock-only assertions, swallowed errors, skipped/deleted tests, and tampering).",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
@@ -154,8 +154,22 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String> {
 
     match name {
         "verify_diff_tests" => {
+            if args.get("cmd").is_some() {
+                anyhow::bail!(
+                    "custom `cmd` is disabled over MCP for security; configure `cmd` or `cmds` in .brakecheck.toml instead"
+                );
+            }
             let files: Vec<String> = args
                 .get("files")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let only: Vec<String> = args
+                .get("only")
                 .and_then(|v| v.as_array())
                 .map(|arr| {
                     arr.iter()
@@ -167,7 +181,6 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String> {
                 .get("max_mutants")
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize);
-            let cmd = args.get("cmd").and_then(|v| v.as_str()).map(String::from);
             let fail_under = args.get("fail_under").and_then(|v| v.as_f64());
             let dry_run = args
                 .get("dry_run")
@@ -175,7 +188,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String> {
                 .unwrap_or(false);
 
             let opts =
-                RunOptions::for_mcp(dir, range, files, max_mutants, cmd, fail_under, dry_run)?;
+                RunOptions::for_mcp(dir, range, files, only, max_mutants, fail_under, dry_run)?;
             let report = crate::run_pipeline(&opts)?;
             Ok(crate::report::render_json(&report))
         }

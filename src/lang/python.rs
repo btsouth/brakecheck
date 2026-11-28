@@ -30,10 +30,30 @@ fn is_log_call(node: Node<'_>, source: &str) -> bool {
     false
 }
 
-/// Only wrap a Python statement with `if _bc_os...:\n    stmt` when:
-/// 1. It starts on its own line (only whitespace precedes `node.start_byte()` on that line —
-///    NEVER inline after `:` or `;` like `if x: do()` or `a = 1; f()`!), AND
-/// 2. Its span contains no triple-quoted strings (re-indenting would mutate string contents!).
+/// Skip `if __name__ == "__main__":` and `if TYPE_CHECKING:` blocks since tests don't execute them.
+fn is_untestable_python_if(node: Node<'_>, source: &str) -> bool {
+    if node.kind() != "if_statement" {
+        return false;
+    }
+    if let Some(cond) = node.child_by_field_name("condition") {
+        let txt = node_text(cond, source).trim();
+        let compact: String = txt.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.contains("__name__==\"__main__\"")
+            || compact.contains("__name__=='__main__'")
+            || compact == "TYPE_CHECKING"
+            || compact == "typing.TYPE_CHECKING"
+            || compact == "t.TYPE_CHECKING"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Only wrap a Python statement with `if not _bc_hit('...'):\n    stmt` when:
+/// 1. It starts on its own line (only whitespace precedes `node.start_byte()` on that line),
+/// 2. Its span contains no triple-quoted strings or backslash line continuations, AND
+/// 3. No second statement follows via `;` on the same line.
 fn is_safe_python_stmt_skip(node: Node<'_>, source: &str) -> bool {
     let start = node.start_byte();
     let line_start = source[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
@@ -43,9 +63,12 @@ fn is_safe_python_stmt_skip(node: Node<'_>, source: &str) -> bool {
     {
         return false;
     }
-    // Also reject if another statement follows on the same line via `;`
     let text = node_text(node, source);
-    if text.contains("\"\"\"") || text.contains("'''") {
+    if text.contains("\"\"\"")
+        || text.contains("'''")
+        || text.contains("\\\n")
+        || text.contains("\\\r\n")
+    {
         return false;
     }
     let after = &source[node.end_byte()..];
@@ -105,7 +128,7 @@ pub fn collect_mutants(
         ) {
             return;
         }
-        if is_log_call(node, source) {
+        if is_log_call(node, source) || is_untestable_python_if(node, source) {
             return;
         }
 
@@ -129,6 +152,7 @@ pub fn collect_mutants(
                         let orig = node_text(node, source);
                         out.push(Mutant {
                             id: 0,
+                            key: String::new(),
                             file: rel_path.to_string(),
                             language: LanguageId::Python,
                             line,
@@ -153,6 +177,7 @@ pub fn collect_mutants(
                             if !is_guard {
                                 out.push(Mutant {
                                     id: 0,
+                                    key: String::new(),
                                     file: rel_path.to_string(),
                                     language: LanguageId::Python,
                                     line: node_line(cond),
@@ -174,6 +199,7 @@ pub fn collect_mutants(
                             if has_alt {
                                 out.push(Mutant {
                                     id: 0,
+                                    key: String::new(),
                                     file: rel_path.to_string(),
                                     language: LanguageId::Python,
                                     line: node_line(cond),
@@ -218,6 +244,7 @@ pub fn collect_mutants(
                             };
                             out.push(Mutant {
                                 id: 0,
+                                key: String::new(),
                                 file: rel_path.to_string(),
                                 language: LanguageId::Python,
                                 line,
@@ -247,6 +274,7 @@ pub fn collect_mutants(
                         let orig = node_text(node, source);
                         out.push(Mutant {
                             id: 0,
+                            key: String::new(),
                             file: rel_path.to_string(),
                             language: LanguageId::Python,
                             line,
@@ -274,13 +302,16 @@ pub fn collect_mutants(
                             (node.child(0), node.child(1), node.child(2))
                     {
                         let op = node_text(op_node, source).trim();
-                        let mapped = match op {
+                        let op_norm: String = op.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let mapped = match op_norm.as_str() {
                             ">=" => Some((">", MutantKind::BoundaryFlip, Impact::High)),
                             ">" => Some((">=", MutantKind::BoundaryFlip, Impact::High)),
                             "<=" => Some(("<", MutantKind::BoundaryFlip, Impact::High)),
                             "<" => Some(("<=", MutantKind::BoundaryFlip, Impact::High)),
                             "==" => Some(("!=", MutantKind::EqualityFlip, Impact::High)),
                             "!=" => Some(("==", MutantKind::EqualityFlip, Impact::High)),
+                            "is" => Some(("is not", MutantKind::EqualityFlip, Impact::High)),
+                            "is not" => Some(("is", MutantKind::EqualityFlip, Impact::High)),
                             _ => None,
                         };
                         if let Some((new_op, kind, impact)) = mapped {
@@ -289,6 +320,7 @@ pub fn collect_mutants(
                             let repl = format!("({l} {new_op} {r})");
                             out.push(Mutant {
                                 id: 0,
+                                key: String::new(),
                                 file: rel_path.to_string(),
                                 language: LanguageId::Python,
                                 line,
@@ -302,8 +334,38 @@ pub fn collect_mutants(
                                 replacement: repl.clone(),
                                 display_replacement: clean_snippet(&repl, 100),
                                 hint: format!(
-                                    "Add a boundary test at {}:{} so changing `{op}` to `{new_op}` fails.",
+                                    "Add a boundary/equality test at {}:{} so changing `{op_norm}` to `{new_op}` fails.",
                                     rel_path, line
+                                ),
+                            });
+                        }
+                    }
+                }
+                "not_operator" => {
+                    if let Some(arg) = node.child_by_field_name("argument") {
+                        let arg_txt = node_text(arg, source).trim();
+                        if !arg_txt.is_empty() {
+                            let repl = format!("({arg_txt})");
+                            out.push(Mutant {
+                                id: 0,
+                                key: String::new(),
+                                file: rel_path.to_string(),
+                                language: LanguageId::Python,
+                                line,
+                                column: col,
+                                start_byte: node.start_byte(),
+                                end_byte: node.end_byte(),
+                                kind: MutantKind::BoolFlip,
+                                impact: Impact::High,
+                                wrap_mode: WrapMode::Expr,
+                                original: clean_snippet(node_text(node, source), 100),
+                                replacement: repl,
+                                display_replacement: clean_snippet(arg_txt, 100),
+                                hint: format!(
+                                    "Add a test at {}:{} so dropping `not` from `{}` fails.",
+                                    rel_path,
+                                    line,
+                                    clean_snippet(node_text(node, source), 60)
                                 ),
                             });
                         }
@@ -327,6 +389,7 @@ pub fn collect_mutants(
                             let repl = format!("({l} {new_op} {r})");
                             out.push(Mutant {
                                 id: 0,
+                                key: String::new(),
                                 file: rel_path.to_string(),
                                 language: LanguageId::Python,
                                 line,
@@ -361,6 +424,117 @@ pub fn collect_mutants(
     Ok(out)
 }
 
+fn is_python_assert_call(ft: &str) -> (bool, bool) {
+    let method = ft.rsplit('.').next().unwrap_or(ft);
+    if ft.starts_with("self.assert")
+        || ft == "self.fail"
+        || ft.contains("pytest.raises")
+        || ft.contains("pytest.warns")
+        || ft.contains("pytest.fail")
+        || ft.contains("testing.assert_")
+        || method.starts_with("assert_")
+    {
+        let is_weak = method == "assert_called";
+        return (true, !is_weak);
+    }
+    (false, false)
+}
+
+fn is_python_tautological_assert(node: Node<'_>, source: &str) -> bool {
+    let txt = node_text(node, source).trim();
+    if txt == "assert True" || txt == "assert 1" {
+        return true;
+    }
+    // Check `assert X == X` for simple literals/identifiers
+    if let Some(expr) = node.named_child(0)
+        && expr.kind() == "comparison_operator"
+        && expr.child_count() == 3
+        && let (Some(l), Some(op), Some(r)) = (expr.child(0), expr.child(1), expr.child(2))
+        && node_text(op, source).trim() == "=="
+    {
+        let lt = node_text(l, source).trim();
+        let rt = node_text(r, source).trim();
+        if !lt.is_empty() && lt == rt && !lt.contains('(') {
+            return true;
+        }
+    }
+    false
+}
+
+/// True ONLY when an `except_clause` body consists purely of `pass` or `...` (and optional comments).
+fn is_python_swallowed_except(except_node: Node<'_>) -> bool {
+    let mut cursor = except_node.walk();
+    let block = except_node
+        .named_children(&mut cursor)
+        .find(|ch| ch.kind() == "block");
+    let Some(block) = block else {
+        return false;
+    };
+    let mut non_comment_stmts = 0usize;
+    let mut all_noop = true;
+    let mut bc = block.walk();
+    for stmt in block.named_children(&mut bc) {
+        if stmt.kind() == "comment" {
+            continue;
+        }
+        non_comment_stmts += 1;
+        let is_pass_or_ellipsis = stmt.kind() == "pass_statement"
+            || (stmt.kind() == "expression_statement"
+                && stmt
+                    .named_child(0)
+                    .map(|e| e.kind() == "ellipsis")
+                    .unwrap_or(false));
+        if !is_pass_or_ellipsis {
+            all_noop = false;
+            break;
+        }
+    }
+    non_comment_stmts > 0 && all_noop
+}
+
+fn py_node_contains_assertion(node: Node<'_>, source: &str) -> bool {
+    match node.kind() {
+        "assert_statement" => return true,
+        "call" => {
+            if let Some(f) = node.child_by_field_name("function") {
+                let (is_a, _) = is_python_assert_call(node_text(f, source));
+                if is_a {
+                    return true;
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut c = node.walk();
+    for ch in node.children(&mut c) {
+        if py_node_contains_assertion(ch, source) {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_py_assertion_helpers(root: Node<'_>, source: &str) -> BTreeSet<String> {
+    let mut helpers = BTreeSet::new();
+    fn visit(node: Node<'_>, source: &str, helpers: &mut BTreeSet<String>) {
+        if node.kind() == "function_definition"
+            && let Some(name_n) = node.child_by_field_name("name")
+            && let Some(body) = node.child_by_field_name("body")
+        {
+            let name = node_text(name_n, source);
+            if !name.starts_with("test_") && py_node_contains_assertion(body, source) {
+                helpers.insert(name.to_string());
+            }
+        }
+        let mut c = node.walk();
+        for ch in node.children(&mut c) {
+            visit(ch, source, helpers);
+        }
+    }
+    visit(root, source, &mut helpers);
+    helpers
+}
+
 pub fn audit_hollow_tests(
     rel_path: &str,
     source: &str,
@@ -370,20 +544,26 @@ pub fn audit_hollow_tests(
     let tree = parser
         .parse(source, None)
         .context("failed to parse Python test file")?;
+    let assertion_helpers = collect_py_assertion_helpers(tree.root_node(), source);
     let mut findings = Vec::new();
 
+    #[allow(clippy::too_many_arguments)]
     fn scan_fn(
         node: Node<'_>,
         source: &str,
+        helpers: &BTreeSet<String>,
         asserts: &mut usize,
         strong: &mut usize,
+        tautologies: &mut usize,
         swallowed: &mut usize,
     ) {
         match node.kind() {
             "assert_statement" => {
                 *asserts += 1;
                 let txt = node_text(node, source);
-                if !txt.ends_with("is not None") && txt.trim() != "assert True" {
+                if is_python_tautological_assert(node, source) {
+                    *tautologies += 1;
+                } else if !txt.ends_with("is not None") {
                     *strong += 1;
                 }
             }
@@ -391,34 +571,26 @@ pub fn audit_hollow_tests(
                 if let Some(f) = node.child_by_field_name("function") {
                     let ft = node_text(f, source);
                     let method = ft.rsplit('.').next().unwrap_or(ft);
-                    let is_assert_call = ft.starts_with("self.assert")
-                        || ft.contains("pytest.raises")
-                        || ft.contains("pytest.warns")
-                        || ft.contains("testing.assert_")
-                        || method.starts_with("assert_called")
-                        || method.starts_with("assert_awaited")
-                        || method == "assert_has_calls"
-                        || method == "assert_not_called";
+                    let (is_assert_call, is_strong) = is_python_assert_call(ft);
                     if is_assert_call {
                         *asserts += 1;
-                        if method != "assert_called" {
+                        if is_strong {
                             *strong += 1;
                         }
+                    } else if helpers.contains(ft) || helpers.contains(method) {
+                        *asserts += 1;
+                        *strong += 1;
                     }
                 }
             }
-            "except_clause" => {
-                let txt = node_text(node, source);
-                if txt.lines().filter(|l| !l.trim().is_empty()).count() <= 2 && txt.contains("pass")
-                {
-                    *swallowed += 1;
-                }
+            "except_clause" if is_python_swallowed_except(node) => {
+                *swallowed += 1;
             }
             _ => {}
         }
         let mut cursor = node.walk();
         for ch in node.children(&mut cursor) {
-            scan_fn(ch, source, asserts, strong, swallowed);
+            scan_fn(ch, source, helpers, asserts, strong, tautologies, swallowed);
         }
     }
 
@@ -427,6 +599,7 @@ pub fn audit_hollow_tests(
         rel_path: &str,
         source: &str,
         changed_lines: &BTreeSet<usize>,
+        helpers: &BTreeSet<String>,
         findings: &mut Vec<HollowFinding>,
     ) {
         if node.kind() == "function_definition"
@@ -437,9 +610,18 @@ pub fn audit_hollow_tests(
             if name.starts_with("test_") {
                 let mut asserts = 0;
                 let mut strong = 0;
+                let mut tautologies = 0;
                 let mut swallowed = 0;
                 if let Some(body) = node.child_by_field_name("body") {
-                    scan_fn(body, source, &mut asserts, &mut strong, &mut swallowed);
+                    scan_fn(
+                        body,
+                        source,
+                        helpers,
+                        &mut asserts,
+                        &mut strong,
+                        &mut tautologies,
+                        &mut swallowed,
+                    );
                 }
                 let line = node_line(node);
                 if asserts == 0 {
@@ -451,6 +633,19 @@ pub fn audit_hollow_tests(
                         kind: FindingKind::ZeroAssertions,
                         detail: "Test executes code with 0 assertions.".to_string(),
                         hint: "Add concrete `assert` statements verifying expected behavior."
+                            .to_string(),
+                    });
+                } else if strong == 0 && tautologies > 0 && tautologies == asserts {
+                    findings.push(HollowFinding {
+                        file: rel_path.to_string(),
+                        line,
+                        test_name: name.to_string(),
+                        severity: FindingSeverity::High,
+                        kind: FindingKind::TautologicalAssertion,
+                        detail: format!(
+                            "All {tautologies} assertion(s) are tautologies (e.g. `assert True` or `assert x == x`)."
+                        ),
+                        hint: "Assert real outputs or state changes instead of tautologies."
                             .to_string(),
                     });
                 } else if strong == 0 {
@@ -482,7 +677,7 @@ pub fn audit_hollow_tests(
         }
         let mut cursor = node.walk();
         for ch in node.children(&mut cursor) {
-            walk(ch, rel_path, source, changed_lines, findings);
+            walk(ch, rel_path, source, changed_lines, helpers, findings);
         }
     }
 
@@ -491,7 +686,84 @@ pub fn audit_hollow_tests(
         rel_path,
         source,
         changed_lines,
+        &assertion_helpers,
         &mut findings,
     );
     Ok(findings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn except_password_is_not_swallowed_and_direct_assert_frame_equal_passes() {
+        let src = r#"
+def test_password_error():
+    try:
+        login("bad")
+    except ValueError as e:
+        assert "password" in str(e)
+
+def test_pandas():
+    assert_frame_equal(df1, df2)
+
+def test_real_swallow():
+    try:
+        login("bad")
+    except ValueError:
+        pass
+    assert 1 == 1
+"#;
+        let lines: BTreeSet<usize> = (1..=20).collect();
+        let findings = audit_hollow_tests("test_auth.py", src, &lines).unwrap();
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.test_name == "test_password_error"),
+            "password substring must not trigger except: pass! findings: {findings:?}"
+        );
+        assert!(
+            !findings.iter().any(|f| f.test_name == "test_pandas"),
+            "assert_frame_equal must count as assertion! findings: {findings:?}"
+        );
+        assert!(
+            findings.iter().any(
+                |f| f.test_name == "test_real_swallow" && f.kind == FindingKind::SwallowedError
+            )
+        );
+        assert!(
+            findings.iter().any(|f| f.test_name == "test_real_swallow"
+                && f.kind == FindingKind::TautologicalAssertion)
+        );
+    }
+
+    #[test]
+    fn skips_main_and_type_checking_blocks_and_mutates_is_none() {
+        let src = r#"
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    if True:
+        x = 1
+
+def check(val):
+    if val is None:
+        return False
+    return not val
+
+if __name__ == "__main__":
+    if check(None):
+        print("hi")
+"#;
+        let lines: BTreeSet<usize> = (1..=20).collect();
+        let mutants = collect_mutants("mod.py", src, &lines).unwrap();
+        assert!(!mutants.iter().any(|m| m.line <= 6 || m.line >= 13));
+        assert!(
+            mutants
+                .iter()
+                .any(|m| m.kind == MutantKind::EqualityFlip && m.replacement.contains("is not"))
+        );
+        assert!(mutants.iter().any(|m| m.kind == MutantKind::BoolFlip));
+    }
 }

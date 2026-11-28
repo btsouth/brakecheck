@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -16,7 +17,7 @@ pub enum LanguageId {
 impl LanguageId {
     pub fn from_path(rel_path: &str) -> Option<Self> {
         let lower = rel_path.to_ascii_lowercase();
-        if lower.ends_with(".d.ts") {
+        if lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts") {
             return None;
         }
         if lower.ends_with(".ts") || lower.ends_with(".mts") || lower.ends_with(".cts") {
@@ -116,6 +117,8 @@ pub enum WrapMode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Mutant {
     pub id: usize,
+    #[serde(default)]
+    pub key: String,
     pub file: String,
     pub language: LanguageId,
     pub line: usize,
@@ -135,6 +138,22 @@ pub struct Mutant {
     pub hint: String,
 }
 
+impl Mutant {
+    /// Deterministic 8-hex-char stable identifier derived from file, byte span, kind, and replacement.
+    pub fn compute_key(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(self.file.as_bytes());
+        h.update(b"\0");
+        h.update(self.start_byte.to_le_bytes());
+        h.update(self.end_byte.to_le_bytes());
+        h.update(self.kind.as_str().as_bytes());
+        h.update(b"\0");
+        h.update(self.replacement.as_bytes());
+        let d = h.finalize();
+        format!("{:02x}{:02x}{:02x}{:02x}", d[0], d[1], d[2], d[3])
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MutantStatus {
@@ -147,6 +166,8 @@ pub enum MutantStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MutantOutcome {
     pub id: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: String,
     pub file: String,
     pub line: usize,
     pub column: usize,
@@ -157,6 +178,12 @@ pub struct MutantOutcome {
     pub hint: String,
     pub status: MutantStatus,
     pub duration_ms: u64,
+    /// Whether the baseline test run executed this mutant site (`Some(false)` = uncovered code).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covered: Option<bool>,
+    /// Nearest matching test file for this source file, if discovered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nearest_test: Option<String>,
 }
 
 pub fn clean_snippet(raw: &str, max_chars: usize) -> String {
@@ -175,13 +202,15 @@ pub fn clean_snippet(raw: &str, max_chars: usize) -> String {
 /// Two mutants can coexist in a single-pass schemata file if:
 /// 1. Their byte spans are completely disjoint, OR
 /// 2. Both are `WrapMode::Expr` covering the EXACT same `(start_byte, end_byte)` (chained conditional!), OR
-/// 3. One is `StmtSkip` and strictly encloses an inner `Expr` mutant (the inner expression is mutated inside the skipped block — safe because `StmtSkip` only wraps outside the span, and only 1 mutant ID is active at runtime!).
+/// 3. One strictly encloses the other (`outer` is `StmtSkip` or `Expr`, `inner` is `Expr`) —
+///    applied inner-first in `instrument_source` so boundary flips inside logic expressions and
+///    guards all coexist cleanly!
 fn can_coexist(a: &Mutant, b: &Mutant) -> bool {
     // Disjoint
     if a.end_byte <= b.start_byte || a.start_byte >= b.end_byte {
         return true;
     }
-    // Identical Expr span -> chained in schemata (e.g., branch-false + branch-true + boundary-flip!)
+    // Identical Expr span -> chained in schemata (e.g., branch-false + branch-true + boundary-flip)
     if a.start_byte == b.start_byte
         && a.end_byte == b.end_byte
         && a.wrap_mode == WrapMode::Expr
@@ -190,21 +219,24 @@ fn can_coexist(a: &Mutant, b: &Mutant) -> bool {
     {
         return true;
     }
-    // Strictly nested: StmtSkip outside, Expr strictly inside
-    let a_encloses_b = a.start_byte < b.start_byte
-        && a.end_byte > b.end_byte
-        && a.wrap_mode == WrapMode::StmtSkip
+    // Strictly nested (no partial crossing): outer is StmtSkip or Expr, inner is Expr
+    let a_encloses_b = a.start_byte <= b.start_byte
+        && a.end_byte >= b.end_byte
+        && (a.start_byte < b.start_byte || a.end_byte > b.end_byte)
+        && matches!(a.wrap_mode, WrapMode::StmtSkip | WrapMode::Expr)
         && b.wrap_mode == WrapMode::Expr;
-    let b_encloses_a = b.start_byte < a.start_byte
-        && b.end_byte > a.end_byte
-        && b.wrap_mode == WrapMode::StmtSkip
+    let b_encloses_a = b.start_byte <= a.start_byte
+        && b.end_byte >= a.end_byte
+        && (b.start_byte < a.start_byte || b.end_byte > a.end_byte)
+        && matches!(b.wrap_mode, WrapMode::StmtSkip | WrapMode::Expr)
         && a.wrap_mode == WrapMode::Expr;
     if a_encloses_b || b_encloses_a {
-        // Python StmtSkip re-indents lines inside its span, so skip nesting StmtSkip+Expr in Python
-        // only if the Expr spans multiple lines; single-line Exprs are completely safe!
-        if a.language == LanguageId::Python {
-            let inner = if a_encloses_b { b } else { a };
-            return !inner.original.contains('\n');
+        let (outer, inner) = if a_encloses_b { (a, b) } else { (b, a) };
+        if outer.language == LanguageId::Python
+            && outer.wrap_mode == WrapMode::StmtSkip
+            && inner.original.contains('\n')
+        {
+            return false;
         }
         return true;
     }
@@ -212,22 +244,33 @@ fn can_coexist(a: &Mutant, b: &Mutant) -> bool {
 }
 
 /// Deduplicate incompatible overlapping spans within each file while preserving:
-/// - Same-span multi-expression mutants (e.g. `branch-false`, `branch-true`, AND `boundary-flip` on `if (a >= b)`)
-/// - Strictly nested `StmtSkip` + inner `Expr` mutants (e.g. `guard-delete` AND `boundary-flip` inside the guard!)
+/// - Same-span multi-expression mutants (e.g. `branch-false`, `branch-true`, AND `boundary-flip`)
+/// - Arbitrarily nested `StmtSkip` and `Expr` mutants (e.g. `guard-delete`, `logic-flip`, AND inner `boundary-flip`s!)
 ///
-/// Then select up to `max_mutants` fairly across files by impact priority.
+/// Then select up to `max_mutants` fairly across files by impact priority (or filter by `--only`).
 pub fn select_mutants(candidates: Vec<Mutant>, max_mutants: usize) -> (Vec<Mutant>, usize) {
+    select_mutants_filtered(candidates, max_mutants, &[])
+}
+
+pub fn select_mutants_filtered(
+    candidates: Vec<Mutant>,
+    max_mutants: usize,
+    only_filters: &[String],
+) -> (Vec<Mutant>, usize) {
     let total_candidates = candidates.len();
 
     let mut by_file: BTreeMap<String, Vec<Mutant>> = BTreeMap::new();
-    for m in candidates {
+    for mut m in candidates {
+        if m.key.is_empty() {
+            m.key = m.compute_key();
+        }
         by_file.entry(m.file.clone()).or_default().push(m);
     }
 
     let mut compatible_by_file: Vec<Vec<Mutant>> = Vec::new();
     for (_file, mut list) in by_file {
-        // Prefer more specific (narrower) Expr flips or higher-impact guards consistently
-        list.sort_by_key(|m| (m.impact, m.start_byte, std::cmp::Reverse(m.end_byte)));
+        // Prefer narrower spans first when impact and start_byte tie
+        list.sort_by_key(|m| (m.impact, m.start_byte, m.end_byte));
         let mut kept: Vec<Mutant> = Vec::new();
         for cand in list {
             // Avoid exact duplicate (same span + same replacement)
@@ -243,7 +286,7 @@ pub fn select_mutants(candidates: Vec<Mutant>, max_mutants: usize) -> (Vec<Mutan
                 kept.push(cand);
             }
         }
-        kept.sort_by_key(|m| (m.impact, m.line, m.start_byte));
+        kept.sort_by_key(|m| (m.impact, m.line, m.start_byte, m.end_byte));
         if !kept.is_empty() {
             compatible_by_file.push(kept);
         }
@@ -251,7 +294,7 @@ pub fn select_mutants(candidates: Vec<Mutant>, max_mutants: usize) -> (Vec<Mutan
 
     // Round-robin across files by impact so one large file doesn't starve the rest of the diff
     let mut chosen = Vec::new();
-    let limit = if max_mutants == 0 {
+    let limit = if max_mutants == 0 || !only_filters.is_empty() {
         usize::MAX
     } else {
         max_mutants
@@ -293,10 +336,66 @@ pub fn select_mutants(candidates: Vec<Mutant>, max_mutants: usize) -> (Vec<Mutan
             .cmp(&b.file)
             .then(a.line.cmp(&b.line))
             .then(a.start_byte.cmp(&b.start_byte))
+            .then(a.end_byte.cmp(&b.end_byte))
     });
     for (idx, m) in chosen.iter_mut().enumerate() {
         m.id = idx + 1;
     }
 
+    if !only_filters.is_empty() {
+        let norms: Vec<String> = only_filters
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        chosen.retain(|m| {
+            let id_str = m.id.to_string();
+            let key_low = m.key.to_ascii_lowercase();
+            norms
+                .iter()
+                .any(|f| f == &id_str || key_low == *f || (f.len() >= 4 && key_low.starts_with(f)))
+        });
+        for (idx, m) in chosen.iter_mut().enumerate() {
+            m.id = idx + 1;
+        }
+    }
+
     (chosen, total_candidates)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_expr(start: usize, end: usize, kind: MutantKind, repl: &str) -> Mutant {
+        Mutant {
+            id: 0,
+            key: String::new(),
+            file: "a.ts".into(),
+            language: LanguageId::TypeScript,
+            line: 1,
+            column: start + 1,
+            start_byte: start,
+            end_byte: end,
+            kind,
+            impact: Impact::High,
+            wrap_mode: WrapMode::Expr,
+            original: "orig".into(),
+            replacement: repl.into(),
+            display_replacement: repl.into(),
+            hint: String::new(),
+        }
+    }
+
+    #[test]
+    fn nested_expr_boundary_and_logic_mutants_all_coexist() {
+        // Simulates `a >= b && c < d` (0..15) with inner `a >= b` (0..6) and `c < d` (10..15)
+        let outer = mk_expr(0, 15, MutantKind::LogicFlip, "(a >= b || c < d)");
+        let left = mk_expr(0, 6, MutantKind::BoundaryFlip, "(a > b)");
+        let right = mk_expr(10, 15, MutantKind::BoundaryFlip, "(c <= d)");
+        let (selected, total) = select_mutants(vec![outer, left, right], 40);
+        assert_eq!(total, 3);
+        assert_eq!(selected.len(), 3, "all nested Expr mutants must coexist");
+        assert!(selected.iter().all(|m| m.key.len() == 8));
+    }
 }

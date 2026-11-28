@@ -128,7 +128,11 @@ pub fn collect_mutants(
             match node.kind() {
                 "if_statement" => {
                     let has_else = node.child_by_field_name("alternative").is_some();
+                    // If the `if` has an initializer (`if err := f(); err != nil`), deleting the whole
+                    // statement would also skip calling `f()`, overstating kills. Use BranchForceFalse instead!
+                    let has_init = node.child_by_field_name("initializer").is_some();
                     let is_guard = !has_else
+                        && !has_init
                         && node
                             .child_by_field_name("consequence")
                             .map(is_early_exit_block)
@@ -137,6 +141,7 @@ pub fn collect_mutants(
                         let orig = node_text(node, source);
                         out.push(Mutant {
                             id: 0,
+                            key: String::new(),
                             file: rel_path.to_string(),
                             language: LanguageId::Go,
                             line,
@@ -162,6 +167,7 @@ pub fn collect_mutants(
                             if !is_guard {
                                 out.push(Mutant {
                                     id: 0,
+                                    key: String::new(),
                                     file: rel_path.to_string(),
                                     language: LanguageId::Go,
                                     line: node_line(cond),
@@ -169,7 +175,11 @@ pub fn collect_mutants(
                                     start_byte: cond.start_byte(),
                                     end_byte: cond.end_byte(),
                                     kind: MutantKind::BranchForceFalse,
-                                    impact: Impact::High,
+                                    impact: if has_init {
+                                        Impact::Critical
+                                    } else {
+                                        Impact::High
+                                    },
                                     wrap_mode: WrapMode::Expr,
                                     original: clean_snippet(cond_txt, 100),
                                     replacement: "false".to_string(),
@@ -183,6 +193,7 @@ pub fn collect_mutants(
                             if has_else {
                                 out.push(Mutant {
                                     id: 0,
+                                    key: String::new(),
                                     file: rel_path.to_string(),
                                     language: LanguageId::Go,
                                     line: node_line(cond),
@@ -213,6 +224,7 @@ pub fn collect_mutants(
                         let orig = node_text(node, source);
                         out.push(Mutant {
                             id: 0,
+                            key: String::new(),
                             file: rel_path.to_string(),
                             language: LanguageId::Go,
                             line,
@@ -258,6 +270,7 @@ pub fn collect_mutants(
                             let repl = format!("({l} {new_op} {r})");
                             out.push(Mutant {
                                 id: 0,
+                                key: String::new(),
                                 file: rel_path.to_string(),
                                 language: LanguageId::Go,
                                 line,
@@ -326,7 +339,36 @@ pub fn audit_hollow_tests(
         }
     }
 
-    fn has_go_assertion(node: Node<'_>, source: &str, t_names: &BTreeSet<String>) -> bool {
+    fn passes_t_to_helper(
+        call_node: Node<'_>,
+        fn_txt: &str,
+        source: &str,
+        t_names: &BTreeSet<String>,
+    ) -> bool {
+        // Ignore methods called ON `t` itself (`t.Log`, `t.Parallel`, `t.Run`, etc.)
+        if let Some((recv, _)) = fn_txt.split_once('.')
+            && t_names.contains(recv)
+        {
+            return false;
+        }
+        let Some(args) = call_node.child_by_field_name("arguments") else {
+            return false;
+        };
+        let mut c = args.walk();
+        for arg in args.named_children(&mut c) {
+            if arg.kind() == "identifier" && t_names.contains(node_text(arg, source)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn has_go_assertion(
+        node: Node<'_>,
+        source: &str,
+        t_names: &BTreeSet<String>,
+        suite_recv: Option<&str>,
+    ) -> bool {
         if node.kind() == "call_expression"
             && let Some(f) = node.child_by_field_name("function")
         {
@@ -338,23 +380,54 @@ pub fn audit_hollow_tests(
                         "Error" | "Errorf" | "Fatal" | "Fatalf" | "Fail" | "FailNow"
                     )
             });
+            let is_suite_assert = suite_recv.is_some_and(|sr| {
+                ft.strip_prefix(sr)
+                    .and_then(|rest| rest.strip_prefix('.'))
+                    .is_some_and(|m| {
+                        matches!(
+                            m,
+                            "Equal"
+                                | "NotEqual"
+                                | "NoError"
+                                | "Error"
+                                | "ErrorIs"
+                                | "ErrorContains"
+                                | "True"
+                                | "False"
+                                | "Nil"
+                                | "NotNil"
+                                | "Empty"
+                                | "NotEmpty"
+                                | "Contains"
+                                | "Len"
+                                | "Panics"
+                                | "Require"
+                                | "Assert"
+                                | "Fail"
+                                | "FailNow"
+                        ) || m.starts_with("Require().")
+                            || m.starts_with("Assert().")
+                    })
+            });
             let is_gomega = matches!(ft, "Expect" | "Eventually" | "Consistently" | "Ω")
                 || ft.ends_with(".Expect")
                 || ft.ends_with(".Eventually")
                 || ft.ends_with(".Consistently");
             if is_testing_t
+                || is_suite_assert
                 || is_gomega
                 || ft.starts_with("assert.")
                 || ft.starts_with("require.")
                 || ft.starts_with("is.")
                 || ft == "panic"
+                || passes_t_to_helper(node, ft, source, t_names)
             {
                 return true;
             }
         }
         let mut cursor = node.walk();
         for ch in node.children(&mut cursor) {
-            if has_go_assertion(ch, source, t_names) {
+            if has_go_assertion(ch, source, t_names, suite_recv) {
                 return true;
             }
         }
@@ -368,26 +441,44 @@ pub fn audit_hollow_tests(
         changed_lines: &BTreeSet<usize>,
         findings: &mut Vec<HollowFinding>,
     ) {
-        if node.kind() == "function_declaration"
+        if matches!(node.kind(), "function_declaration" | "method_declaration")
             && touches_changed_lines(node, changed_lines)
             && let Some(name_node) = node.child_by_field_name("name")
         {
             let name = node_text(name_node, source);
-            // Skip `TestMain(m *testing.M)` harness entrypoints
             if name.starts_with("Test")
                 && name != "TestMain"
                 && let Some(body) = node.child_by_field_name("body")
             {
                 let mut t_names = BTreeSet::new();
                 collect_testing_param_names(node, source, &mut t_names);
-                if !has_go_assertion(body, source, &t_names) {
+                let suite_recv: Option<String> = if node.kind() == "method_declaration" {
+                    node.child_by_field_name("receiver").and_then(|r| {
+                        let mut c = r.walk();
+                        for p in r.named_children(&mut c) {
+                            if p.kind() == "parameter_declaration" {
+                                let mut pc = p.walk();
+                                for ch in p.named_children(&mut pc) {
+                                    if ch.kind() == "identifier" {
+                                        return Some(node_text(ch, source).to_string());
+                                    }
+                                }
+                            }
+                        }
+                        None
+                    })
+                } else {
+                    None
+                };
+
+                if !has_go_assertion(body, source, &t_names, suite_recv.as_deref()) {
                     findings.push(HollowFinding {
                         file: rel_path.to_string(),
                         line: node_line(node),
                         test_name: name.to_string(),
                         severity: FindingSeverity::High,
                         kind: FindingKind::ZeroAssertions,
-                        detail: "Go test never calls t.Error*/t.Fatal*/t.Fail* or assert/require."
+                        detail: "Go test never calls t.Error*/t.Fatal*/t.Fail*, assert/require, or a testing helper."
                             .to_string(),
                         hint: "Add explicit failure assertions verifying expected return values or state."
                             .to_string(),
@@ -416,7 +507,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn err_error_is_still_flagged_as_zero_assertions_while_subtest_t_and_gomega_pass() {
+    fn err_error_is_flagged_while_subtest_gomega_helper_and_suite_pass() {
         let src = r#"package demo
 import "testing"
 
@@ -435,10 +526,43 @@ func TestGomegaWithT(t *testing.T) {
     g := NewWithT(t)
     g.Expect(1).To(Equal(1))
 }
+
+func TestHelperDelegation(t *testing.T) {
+    checkEqual(t, 1, 1)
+}
+
+func (s *MySuite) TestSuiteHollow() {
+    doWork()
+}
+
+func (s *MySuite) TestSuiteGood() {
+    s.Equal(1, doWork())
+}
 "#;
-        let lines: BTreeSet<usize> = (1..=20).collect();
+        let lines: BTreeSet<usize> = (1..=35).collect();
         let findings = audit_hollow_tests("demo_test.go", src, &lines).unwrap();
-        assert_eq!(findings.len(), 1, "findings: {findings:?}");
-        assert_eq!(findings[0].test_name, "TestHollowErrCall");
+        assert_eq!(findings.len(), 2, "findings: {findings:?}");
+        assert!(findings.iter().any(|f| f.test_name == "TestHollowErrCall"));
+        assert!(findings.iter().any(|f| f.test_name == "TestSuiteHollow"));
+    }
+
+    #[test]
+    fn go_if_with_init_uses_branch_false_instead_of_skipping_init_call() {
+        let src = r#"package demo
+func f() error {
+    if err := work(); err != nil {
+        return err
+    }
+    return nil
+}
+"#;
+        let lines: BTreeSet<usize> = (1..=8).collect();
+        let mutants = collect_mutants("demo.go", src, &lines).unwrap();
+        assert!(!mutants.iter().any(|m| m.kind == MutantKind::GuardDelete));
+        assert!(
+            mutants
+                .iter()
+                .any(|m| m.kind == MutantKind::BranchForceFalse)
+        );
     }
 }

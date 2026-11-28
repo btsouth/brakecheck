@@ -41,12 +41,25 @@ function parseExpectedSha256(sumsText, archiveName) {
   return null;
 }
 
+function sha256File(filePath) {
+  return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex").toLowerCase();
+}
+
 async function ensureBinary() {
   const info = resolveTarget();
   const cacheDir = path.join(os.homedir(), ".cache", "brakecheck", VERSION, info.target);
   const binPath = path.join(cacheDir, info.bin);
-  if (fs.existsSync(binPath)) {
-    return binPath;
+  const sigPath = `${binPath}.sha256`;
+  if (fs.existsSync(binPath) && fs.existsSync(sigPath)) {
+    const recorded = fs.readFileSync(sigPath, "utf8").trim().toLowerCase();
+    if (recorded.length === 64 && sha256File(binPath) === recorded) {
+      return binPath;
+    }
+    // Cache corrupted or tampered; force clean re-download
+    try {
+      fs.rmSync(binPath, { force: true });
+      fs.rmSync(sigPath, { force: true });
+    } catch {}
   }
 
   fs.mkdirSync(cacheDir, { recursive: true });
@@ -101,10 +114,11 @@ async function ensureBinary() {
       fs.chmodSync(extractedBin, 0o755);
     }
 
+    const binHash = sha256File(extractedBin);
     try {
       fs.renameSync(extractedBin, binPath);
+      fs.writeFileSync(sigPath, `${binHash}\n`);
     } catch (renameErr) {
-      // Another concurrent invocation may have won the race on Windows
       if (!fs.existsSync(binPath)) {
         throw renameErr;
       }
@@ -120,7 +134,12 @@ try {
   const bin = await ensureBinary();
   const result = spawnSync(bin, process.argv.slice(2), { stdio: "inherit" });
   if (result.error) throw result.error;
-  process.exit(result.status ?? 1);
+  if (result.signal) {
+    // Do not report signal termination as exit 1 (which means mutation gate failed)
+    const sigNum = os.constants.signals[result.signal];
+    process.exit(typeof sigNum === "number" ? 128 + sigNum : 2);
+  }
+  process.exit(result.status ?? 2);
 } catch (err) {
   console.error(`brakecheck: ${err.message}`);
   process.exit(2);

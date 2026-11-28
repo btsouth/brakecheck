@@ -9,24 +9,128 @@ use anyhow::Result;
 use std::collections::BTreeSet;
 use tree_sitter::Node;
 
-const IGNORE_MARKERS: &[&str] = &[
+const FILE_IGNORE_MARKERS: &[&str] = &[
+    "brakecheck:ignore-file",
+    "brakecheck: ignore-file",
+    "brakecheck-ignore-file",
+    "brakecheck_ignore_file",
+];
+
+const INLINE_IGNORE_MARKERS: &[&str] = &[
     "brakecheck:ignore",
+    "brakecheck: ignore",
     "brakecheck-ignore",
+    "brakecheck_ignore",
     "pragma: no mutate",
     "mutants::skip",
 ];
 
+/// Single source of truth for file-wide suppression lines (shared by AST filtering and git tampering detection).
+pub fn is_file_suppression_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    FILE_IGNORE_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// Single source of truth for inline suppression lines (shared by AST filtering and git tampering detection).
+pub fn is_inline_suppression_line(line: &str) -> bool {
+    if is_file_suppression_line(line) {
+        return false;
+    }
+    let lower = line.to_ascii_lowercase();
+    INLINE_IGNORE_MARKERS.iter().any(|m| lower.contains(m))
+}
+
 /// Returns true if the top of the file contains a file-level suppression directive.
 pub fn is_file_suppressed(source: &str) -> bool {
-    source.lines().take(12).any(|line| {
-        let lower = line.to_ascii_lowercase();
-        lower.contains("brakecheck:ignore-file") || lower.contains("brakecheck-ignore-file")
+    source.lines().take(12).any(is_file_suppression_line)
+}
+
+/// Returns true if the file header indicates generated code that should not be mutated.
+pub fn is_generated_source(source: &str) -> bool {
+    source.lines().take(6).any(|line| {
+        let low = line.to_ascii_lowercase();
+        (low.contains("code generated") && low.contains("do not edit"))
+            || low.contains("@generated")
+            || low.contains("automatically generated")
+            || low.contains("auto-generated")
     })
 }
 
+/// Returns true if a Go file is gated to a different OS/architecture than the current host
+/// (either via filename suffix like `path_windows.go` or `//go:build <os>` / `// +build <os>` header).
+pub fn is_other_os_go_file(rel_path: &str, source: &str) -> bool {
+    let host_goos = match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    };
+    const KNOWN_GOOS: &[&str] = &[
+        "windows",
+        "darwin",
+        "linux",
+        "freebsd",
+        "openbsd",
+        "netbsd",
+        "dragonfly",
+        "solaris",
+        "illumos",
+        "plan9",
+        "aix",
+        "android",
+        "ios",
+        "js",
+        "wasip1",
+        "wasm",
+    ];
+
+    let stem = rel_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(rel_path)
+        .strip_suffix(".go")
+        .unwrap_or(rel_path);
+    let stem = stem.strip_suffix("_test").unwrap_or(stem);
+    // Check last one or two `_<tag>` segments (e.g. `foo_windows.go` or `foo_windows_amd64.go`)
+    let parts: Vec<&str> = stem.split('_').collect();
+    if parts.len() >= 2 {
+        for &part in parts.iter().rev().take(2) {
+            if KNOWN_GOOS.contains(&part) && part != host_goos {
+                return true;
+            }
+        }
+    }
+
+    // Check simple top-of-file `//go:build <os>` or `// +build <os>` directives
+    for line in source.lines().take(12) {
+        let t = line.trim();
+        if t.starts_with("package ") {
+            break;
+        }
+        let expr = if let Some(rest) = t.strip_prefix("//go:build ") {
+            Some(rest.trim())
+        } else {
+            t.strip_prefix("// +build ").map(str::trim)
+        };
+        if let Some(expr) = expr {
+            // Simple single-OS or `!host_goos` check (skip complex boolean expressions with `||` or `,`)
+            if !expr.contains("||") && !expr.contains(' ') {
+                if let Some(neg) = expr.strip_prefix('!') {
+                    if neg == host_goos || (neg == "unix" && cfg!(unix)) {
+                        return true;
+                    }
+                } else if (KNOWN_GOOS.contains(&expr) && expr != host_goos)
+                    || (expr == "unix" && !cfg!(unix))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
 /// Filter out any mutants on lines suppressed by an inline comment on the same line
-/// or immediately preceding line (`// brakecheck:ignore`, `# brakecheck:ignore`,
-/// `# pragma: no mutate`, or `#[mutants::skip]`).
+/// or immediately preceding line.
 pub fn filter_suppressed_mutants(source: &str, mutants: Vec<Mutant>) -> Vec<Mutant> {
     if is_file_suppressed(source) {
         return Vec::new();
@@ -42,11 +146,7 @@ pub fn filter_suppressed_mutants(source: &str, mutants: Vec<Mutant>) -> Vec<Muta
             } else {
                 ""
             };
-            let is_suppressed = |txt: &str| {
-                let lower = txt.to_ascii_lowercase();
-                IGNORE_MARKERS.iter().any(|marker| lower.contains(marker))
-            };
-            !is_suppressed(same_line) && !is_suppressed(prev_line)
+            !is_inline_suppression_line(same_line) && !is_inline_suppression_line(prev_line)
         })
         .collect()
 }
@@ -57,7 +157,10 @@ pub fn collect_mutants(
     source: &str,
     changed_lines: &BTreeSet<usize>,
 ) -> Result<Vec<Mutant>> {
-    if is_file_suppressed(source) {
+    if is_file_suppressed(source) || is_generated_source(source) {
+        return Ok(Vec::new());
+    }
+    if lang == LanguageId::Go && is_other_os_go_file(rel_path, source) {
         return Ok(Vec::new());
     }
     let raw = match lang {

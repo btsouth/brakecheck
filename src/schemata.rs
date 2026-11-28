@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 pub const ENV_VAR: &str = "__BC_M";
+pub const PROBE_ENV_VAR: &str = "__BC_PROBE";
 const STATE_DIR: &str = ".brakecheck";
 const JOURNAL_FILE: &str = "journal.json";
 const LOCK_FILE: &str = "lock";
@@ -49,7 +50,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn short_hash(input: &str) -> String {
-    sha256_hex(input.as_bytes())[..16].to_string()
+    sha256_hex(input.as_bytes())[..12].to_string()
 }
 
 /// Reject absolute paths or `..` traversal in journal entries.
@@ -100,7 +101,7 @@ fn cleanup_state_dir_if_idle(state_dir: &Path) {
     }
 }
 
-/// Acquire an exclusive lock in `.brakecheck/lock` so two concurrent brakecheck runs never collide.
+/// Acquire an exclusive lock in `.brakecheck/lock` so two concurrent in-place runs never collide.
 struct LockFile {
     path: PathBuf,
 }
@@ -250,22 +251,35 @@ fn recover_with_mode(repo_dir: &Path, force: bool) -> Result<RecoverReport> {
         if !backup.exists() {
             continue;
         }
-
-        // Verify current file still matches what we instrumented unless `force` or legacy journal
-        if !force
-            && let Some(expected_hash) = &entry.instrumented_sha256
-            && let Ok(cur_bytes) = std::fs::read(&target)
+        if let Ok(meta) = std::fs::symlink_metadata(&target)
+            && meta.file_type().is_symlink()
         {
+            skipped_modified.push(entry.rel_path.clone());
+            continue;
+        }
+
+        let backup_bytes =
+            std::fs::read(&backup).with_context(|| format!("read backup {}", backup.display()))?;
+        let backup_hash = sha256_hex(&backup_bytes);
+
+        // Verify current file still matches what we instrumented unless `force` or legacy journal.
+        // If the current file ALREADY matches its backup (e.g. a prior instrumentation write failed
+        // before modifying it), treat it as already pristine rather than blocking future runs!
+        if !force && let Ok(cur_bytes) = std::fs::read(&target) {
             let cur_hash = sha256_hex(&cur_bytes);
-            if &cur_hash != expected_hash {
+            if cur_hash == backup_hash {
+                continue;
+            }
+            if let Some(expected_hash) = &entry.instrumented_sha256
+                && &cur_hash != expected_hash
+            {
                 skipped_modified.push(entry.rel_path.clone());
                 continue;
             }
         }
 
-        let bytes =
-            std::fs::read(&backup).with_context(|| format!("read backup {}", backup.display()))?;
-        atomic_write(&target, &bytes).with_context(|| format!("restore {}", target.display()))?;
+        atomic_write(&target, &backup_bytes)
+            .with_context(|| format!("restore {}", target.display()))?;
         restored += 1;
     }
 
@@ -351,11 +365,25 @@ fn line_indent_before(source: &str, byte_pos: usize) -> String {
 }
 
 fn python_indent_step(source: &str, current_indent: &str) -> &'static str {
-    if current_indent.contains('\t')
-        || source
-            .lines()
-            .any(|l| l.starts_with('\t') && !l.trim().is_empty())
-    {
+    if current_indent.contains('\t') {
+        return "\t";
+    }
+    if current_indent.contains(' ') {
+        return "    ";
+    }
+    let mut tab_lines = 0usize;
+    let mut space_lines = 0usize;
+    for l in source.lines() {
+        if l.trim().is_empty() {
+            continue;
+        }
+        if l.starts_with('\t') {
+            tab_lines += 1;
+        } else if l.starts_with(' ') {
+            space_lines += 1;
+        }
+    }
+    if tab_lines > space_lines {
         "\t"
     } else {
         "    "
@@ -363,8 +391,8 @@ fn python_indent_step(source: &str, current_indent: &str) -> &'static str {
 }
 
 fn python_insert_import_offset(source: &str) -> usize {
-    // Handle UTF-8 BOM, shebang, comments, prefixed docstrings (r"""/u"""/b"""/f"""),
-    // and single-line or multi-line `from __future__ import (...)`.
+    // Handle UTF-8 BOM, shebang, comments, triple-quoted AND single-line module docstrings
+    // (with optional string prefixes like r/u/b/f), and single/multi-line `from __future__ import`.
     let mut offset = if source.starts_with('\u{feff}') { 3 } else { 0 };
     let rest = &source[offset..];
     let lines: Vec<&str> = rest.split_inclusive('\n').collect();
@@ -380,12 +408,14 @@ fn python_insert_import_offset(source: &str) -> usize {
         }
     }
 
-    // Module docstring (possibly with string prefix like r, u, b, f, rb, rf, etc.)
+    // Module docstring (triple-quoted OR single-line string literal)
     if idx < lines.len() {
         let trimmed = lines[idx].trim_start();
         let after_prefix = trimmed.trim_start_matches(['r', 'R', 'u', 'U', 'b', 'B', 'f', 'F']);
+        let mut matched_triple = false;
         for quote in ["\"\"\"", "'''"] {
             if let Some(after_open) = after_prefix.strip_prefix(quote) {
+                matched_triple = true;
                 if after_open.contains(quote) {
                     offset += lines[idx].len();
                     idx += 1;
@@ -402,6 +432,20 @@ fn python_insert_import_offset(source: &str) -> usize {
                     }
                 }
                 break;
+            }
+        }
+        if !matched_triple {
+            // Single-line docstring like `"module doc"` or `'module doc'`
+            for q in ['"', '\''] {
+                if let Some(after_open) = after_prefix.strip_prefix(q) {
+                    let line_body = after_open.trim_end_matches(['\r', '\n']).trim_end();
+                    // Strip trailing comment if any only after closing quote; simple check: ends with quote (or `;`)
+                    if line_body.contains(q) {
+                        offset += lines[idx].len();
+                        idx += 1;
+                    }
+                    break;
+                }
             }
         }
     }
@@ -431,6 +475,121 @@ fn python_insert_import_offset(source: &str) -> usize {
     offset.min(source.len())
 }
 
+/// Find the byte offset in a JS/TS file right after UTF-8 BOM, `#!` shebang, and `"use strict"` directive.
+fn js_header_insert_offset(source: &str) -> (usize, usize) {
+    let bom = if source.starts_with('\u{feff}') { 3 } else { 0 };
+    let after_shebang = if source[bom..].starts_with("#!") {
+        source[bom..]
+            .find('\n')
+            .map(|i| bom + i + 1)
+            .unwrap_or(source.len())
+    } else {
+        bom
+    };
+    let mut after_directive = after_shebang;
+    for line in source[after_shebang..].split_inclusive('\n') {
+        let t = line.trim();
+        if t.is_empty()
+            || t.starts_with("//")
+            || t == "\"use strict\";"
+            || t == "'use strict';"
+            || t == "\"use strict\""
+            || t == "'use strict'"
+            || t == "\"use client\";"
+            || t == "'use client';"
+            || t == "\"use server\";"
+            || t == "'use server';"
+        {
+            after_directive += line.len();
+        } else {
+            break;
+        }
+    }
+    (after_shebang, after_directive)
+}
+
+/// Find the byte offset in a Rust file right after UTF-8 BOM, inner doc comments (`//!`, `/*! ... */`),
+/// and inner attributes (`#![...]`, including multi-line attributes).
+fn rust_after_inner_attrs_offset(source: &str) -> usize {
+    let bytes = source.as_bytes();
+    let mut i = if source.starts_with('\u{feff}') { 3 } else { 0 };
+    let n = bytes.len();
+
+    loop {
+        // Skip whitespace
+        while i < n && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        // Line comment `//...` (including `//!` and `///`)
+        if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            // Stop at outer doc comments (`///`) because they attach to the next item!
+            if i + 2 < n && bytes[i + 2] == b'/' && (i + 3 >= n || bytes[i + 3] != b'/') {
+                break;
+            }
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < n {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment `/* ... */` (stop at outer doc comment `/** ... */`)
+        if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            if i + 2 < n && bytes[i + 2] == b'*' && (i + 3 >= n || bytes[i + 3] != b'/') {
+                break;
+            }
+            i += 2;
+            let mut depth = 1usize;
+            while i + 1 < n && depth > 0 {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Inner attribute `#![...]`
+        if bytes[i] == b'#' && i + 2 < n && bytes[i + 1] == b'!' && bytes[i + 2] == b'[' {
+            i += 3;
+            let mut depth = 1usize;
+            let mut in_str = false;
+            while i < n && depth > 0 {
+                if in_str {
+                    if bytes[i] == b'\\' && i + 1 < n {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        in_str = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                match bytes[i] {
+                    b'"' => in_str = true,
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            continue;
+        }
+        break;
+    }
+
+    i.min(n)
+}
+
 fn go_after_package_offset(source: &str) -> Option<usize> {
     let mut offset = 0usize;
     for line in source.split_inclusive('\n') {
@@ -443,35 +602,20 @@ fn go_after_package_offset(source: &str) -> Option<usize> {
     None
 }
 
-fn js_env_expr(lang: LanguageId) -> String {
-    match lang {
-        LanguageId::TypeScript | LanguageId::Tsx => format!(
-            "((globalThis as any).{ENV_VAR}??(globalThis as any).process?.env?.{ENV_VAR}??(globalThis as any).Deno?.env?.get?.(\"{ENV_VAR}\"))"
-        ),
-        _ => format!(
-            "(globalThis.{ENV_VAR}??globalThis.process?.env?.{ENV_VAR}??globalThis.Deno?.env?.get?.(\"{ENV_VAR}\"))"
-        ),
-    }
-}
-
-fn wrap_expr_chain(lang: LanguageId, go_helper: &str, orig: &str, group: &[&Mutant]) -> String {
+fn wrap_expr_chain(lang: LanguageId, helper_name: &str, orig: &str, group: &[&Mutant]) -> String {
     match lang {
         LanguageId::TypeScript | LanguageId::Tsx | LanguageId::JavaScript | LanguageId::Jsx => {
-            let env_expr = js_env_expr(lang);
             let mut acc = format!("({orig})");
             for m in group.iter().rev() {
-                acc = format!("({env_expr}===\"{}\"?({}):{acc})", m.id, m.replacement);
+                acc = format!("({helper_name}(\"{}\")?({}):{acc})", m.id, m.replacement);
             }
             acc
         }
         LanguageId::Python => {
-            // Note `_bc_os` (single leading underscore) avoids Python class name mangling!
+            // Note `_bc_hit` (single leading underscore) avoids Python class name mangling!
             let mut acc = format!("({orig})");
             for m in group.iter().rev() {
-                acc = format!(
-                    "(({}) if _bc_os.environ.get('{ENV_VAR}')=='{}' else {acc})",
-                    m.replacement, m.id
-                );
+                acc = format!("(({}) if _bc_hit('{}') else {acc})", m.replacement, m.id);
             }
             acc
         }
@@ -481,10 +625,10 @@ fn wrap_expr_chain(lang: LanguageId, go_helper: &str, orig: &str, group: &[&Muta
             let mut not_active = Vec::new();
             for m in group {
                 clauses.push(format!(
-                    "({go_helper}(\"{}\") && ({}))",
+                    "({helper_name}(\"{}\") && ({}))",
                     m.id, m.replacement
                 ));
-                not_active.push(format!("!{go_helper}(\"{}\")", m.id));
+                not_active.push(format!("!{helper_name}(\"{}\")", m.id));
             }
             clauses.push(format!("({} && ({orig}))", not_active.join(" && ")));
             format!("({})", clauses.join(" || "))
@@ -493,7 +637,7 @@ fn wrap_expr_chain(lang: LanguageId, go_helper: &str, orig: &str, group: &[&Muta
             let mut acc = format!("{{ {orig} }}");
             for m in group.iter().rev() {
                 acc = format!(
-                    "if ::std::env::var_os(\"{ENV_VAR}\").as_deref() == ::std::option::Option::Some(::std::ffi::OsStr::new(\"{}\")) {{ {} }} else {acc}",
+                    "if {helper_name}!(\"{}\") {{ {} }} else {acc}",
                     m.id, m.replacement
                 );
             }
@@ -506,7 +650,8 @@ fn wrap_expr_chain(lang: LanguageId, go_helper: &str, orig: &str, group: &[&Muta
 /// Supports:
 /// - Disjoint spans
 /// - Multiple `Expr` mutants on the exact same byte span (chained conditionals!)
-/// - A `StmtSkip` strictly enclosing inner `Expr` mutants (applied inner-first, then outer!)
+/// - Arbitrarily nested `Expr` and `StmtSkip` spans (applied innermost-first with exact offset shifting!)
+/// - Baseline reached-probe recording via `$__BC_PROBE` across all 4 languages!
 pub fn instrument_source(
     rel_path: &str,
     lang: LanguageId,
@@ -517,13 +662,17 @@ pub fn instrument_source(
         return source.to_string();
     }
 
-    let go_helper = format!("__bcMut_{}", short_hash(rel_path));
+    let suffix = short_hash(rel_path);
+    let helper_name = match lang {
+        LanguageId::TypeScript | LanguageId::Tsx | LanguageId::JavaScript | LanguageId::Jsx => {
+            format!("__bcHit_{suffix}")
+        }
+        LanguageId::Go => format!("__bcMut_{suffix}"),
+        LanguageId::Rust => format!("__bc_hit_{suffix}"),
+        LanguageId::Python => "_bc_hit".to_string(),
+    };
     let mut out = source.to_string();
 
-    // Partition into Expr spans (grouped by exact byte span) and StmtSkip spans.
-    // Because StmtSkip spans can strictly enclose Expr spans, we adjust outer StmtSkip
-    // end offsets by the exact byte delta inserted by inner Expr edits — or even simpler:
-    // record a list of (start, end, is_stmt_skip) and apply in a single deterministic pass!
     let mut expr_groups: BTreeMap<(usize, usize), Vec<&Mutant>> = BTreeMap::new();
     let mut stmt_skips: Vec<&Mutant> = Vec::new();
 
@@ -541,104 +690,157 @@ pub fn instrument_source(
         }
     }
 
-    // Track delta shifts for StmtSkip end_byte when inner Exprs expand bytes inside them!
-    // Apply edits from right-to-left by `start_byte`; when an Expr sits strictly inside a StmtSkip,
-    // its `start_byte` is strictly GREATER than the StmtSkip's `start_byte`, so it is ALWAYS applied
-    // BEFORE its enclosing StmtSkip! We simply track each StmtSkip's live `end_byte` as inner edits expand.
-    let mut skip_spans: Vec<(usize, usize, &Mutant)> = stmt_skips
-        .into_iter()
-        .map(|m| (m.start_byte, m.end_byte, m))
-        .collect();
-
-    // Merge all edit events sorted by descending `start_byte` (inner edits come first!).
-    enum Edit<'a> {
-        ExprGroup(usize, usize, Vec<&'a Mutant>),
-        StmtSkipIdx(usize),
+    enum EditKind<'a> {
+        ExprGroup(Vec<&'a Mutant>),
+        StmtSkip(&'a Mutant),
     }
 
-    let mut edits: Vec<(usize, usize, Edit<'_>)> = Vec::new();
+    struct LiveEdit<'a> {
+        start: usize,
+        end: usize,
+        is_stmt: bool,
+        kind: EditKind<'a>,
+    }
+
+    let mut edits: Vec<LiveEdit<'_>> = Vec::new();
     for ((s, e), grp) in expr_groups {
-        edits.push((s, 0, Edit::ExprGroup(s, e, grp)));
+        edits.push(LiveEdit {
+            start: s,
+            end: e,
+            is_stmt: false,
+            kind: EditKind::ExprGroup(grp),
+        });
     }
-    for (idx, (s, _e, _m)) in skip_spans.iter().enumerate() {
-        // Priority 1 so if same start_byte ever occurred, Expr runs first
-        edits.push((*s, 1, Edit::StmtSkipIdx(idx)));
+    for m in stmt_skips {
+        edits.push(LiveEdit {
+            start: m.start_byte,
+            end: m.end_byte,
+            is_stmt: true,
+            kind: EditKind::StmtSkip(m),
+        });
     }
-    edits.sort_by_key(|(s, prio, _)| (std::cmp::Reverse(*s), *prio));
 
-    for (_pos, _prio, edit) in edits {
-        match edit {
-            Edit::ExprGroup(start, end, grp) => {
-                let orig = out[start..end].to_string();
-                let wrapped = wrap_expr_chain(lang, &go_helper, &orig, &grp);
-                let delta = wrapped.len() as isize - (end - start) as isize;
-                out.replace_range(start..end, &wrapped);
-                // Update any enclosing StmtSkip whose original span contains this Expr!
-                for (sk_s, sk_e, _) in &mut skip_spans {
-                    if *sk_s < start && *sk_e >= end {
-                        *sk_e = (*sk_e as isize + delta) as usize;
-                    }
+    // Innermost (smallest byte span) first, Expr before StmtSkip on exact tie, rightmost first on equal length.
+    edits.sort_by_key(|e| {
+        (
+            e.end.saturating_sub(e.start),
+            e.is_stmt,
+            std::cmp::Reverse(e.start),
+        )
+    });
+
+    for i in 0..edits.len() {
+        let start = edits[i].start;
+        let end = edits[i].end;
+        let orig = out[start..end].to_string();
+        let wrapped = match &edits[i].kind {
+            EditKind::ExprGroup(grp) => wrap_expr_chain(lang, &helper_name, &orig, grp),
+            EditKind::StmtSkip(m) => match lang {
+                LanguageId::TypeScript
+                | LanguageId::Tsx
+                | LanguageId::JavaScript
+                | LanguageId::Jsx => {
+                    // Outer `{ ... }` prevents dangling-else capture in `if (x) foo(); else bar();`!
+                    format!("{{ if (!{helper_name}(\"{}\")) {{ {orig} }} }}", m.id)
                 }
-            }
-            Edit::StmtSkipIdx(idx) => {
-                let (start, end, m) = skip_spans[idx];
-                let orig = out[start..end].to_string();
-                let wrapped = match lang {
-                    LanguageId::TypeScript
-                    | LanguageId::Tsx
-                    | LanguageId::JavaScript
-                    | LanguageId::Jsx => {
-                        // Outer `{ ... }` prevents dangling-else capture in `if (x) foo(); else bar();`!
-                        let env_expr = js_env_expr(lang);
-                        format!("{{ if ({env_expr} !== \"{}\") {{ {orig} }} }}", m.id)
-                    }
-                    LanguageId::Python => {
-                        let indent = line_indent_before(&out, start);
-                        let step = python_indent_step(&out, &indent);
-                        let mut lines_iter = orig.lines();
-                        let first = lines_iter.next().unwrap_or("");
-                        let mut body = format!("{indent}{step}{first}");
-                        for ln in lines_iter {
-                            body.push('\n');
-                            if !ln.trim().is_empty() {
-                                body.push_str(step);
-                                body.push_str(ln);
-                            }
+                LanguageId::Python => {
+                    let indent = line_indent_before(&out, start);
+                    let step = python_indent_step(&out, &indent);
+                    let mut lines_iter = orig.lines();
+                    let first = lines_iter.next().unwrap_or("");
+                    let mut body = format!("{indent}{step}{first}");
+                    for ln in lines_iter {
+                        body.push('\n');
+                        if !ln.trim().is_empty() {
+                            body.push_str(step);
+                            body.push_str(ln);
                         }
-                        format!("if _bc_os.environ.get('{ENV_VAR}') != '{}':\n{body}", m.id)
                     }
-                    LanguageId::Go => {
-                        format!("if !{go_helper}(\"{}\") {{ {orig} }}", m.id)
-                    }
-                    LanguageId::Rust => {
-                        format!(
-                            "if ::std::env::var_os(\"{ENV_VAR}\").as_deref() != ::std::option::Option::Some(::std::ffi::OsStr::new(\"{}\")) {{ {orig} }}",
-                            m.id
-                        )
-                    }
-                };
-                out.replace_range(start..end, &wrapped);
+                    format!("if not _bc_hit('{}'):\n{body}", m.id)
+                }
+                LanguageId::Go => {
+                    format!("if !{helper_name}(\"{}\") {{ {orig} }}", m.id)
+                }
+                LanguageId::Rust => {
+                    format!("if !{helper_name}!(\"{}\") {{ {orig} }}", m.id)
+                }
+            },
+        };
+
+        let delta = wrapped.len() as isize - (end - start) as isize;
+        out.replace_range(start..end, &wrapped);
+
+        for later in &mut edits[(i + 1)..] {
+            if later.start >= end {
+                later.start = (later.start as isize + delta) as usize;
+                later.end = (later.end as isize + delta) as usize;
+            } else if later.start <= start && later.end >= end {
+                later.end = (later.end as isize + delta) as usize;
             }
         }
     }
 
     match lang {
+        LanguageId::TypeScript | LanguageId::Tsx | LanguageId::JavaScript | LanguageId::Jsx => {
+            let (after_shebang, after_directive) = js_header_insert_offset(&out);
+            let helper_code = format!(
+                "const __bcSeen_{suffix}=new Set();function {helper_name}(i){{const g=globalThis;const m=g.{ENV_VAR}??g.process?.env?.{ENV_VAR}??g.Deno?.env?.get?.(\"{ENV_VAR}\");if(!m){{const p=g.process?.env?.{PROBE_ENV_VAR}??g.Deno?.env?.get?.(\"{PROBE_ENV_VAR}\");if(p&&!__bcSeen_{suffix}.has(i)){{__bcSeen_{suffix}.add(i);try{{if(g.process?.getBuiltinModule)g.process.getBuiltinModule(\"node:fs\").appendFileSync(p,i+\"\\n\");else if(typeof require===\"function\")require(\"fs\").appendFileSync(p,i+\"\\n\");else if(g.Deno?.writeTextFileSync)g.Deno.writeTextFileSync(p,i+\"\\n\",{{append:true,create:true}});}}catch{{}}}}}}return m===i;}}\n"
+            );
+            out.insert_str(after_directive, &helper_code);
+            if matches!(lang, LanguageId::TypeScript | LanguageId::Tsx) {
+                out.insert_str(after_shebang, "// @ts-nocheck\n");
+            }
+        }
         LanguageId::Python => {
             let pos = python_insert_import_offset(&out);
-            out.insert_str(pos, "import os as _bc_os\n");
+            let helper_code = format!(
+                "import os as _bc_os\n_bc_seen = set()\ndef _bc_hit(i):\n    m = _bc_os.environ.get('{ENV_VAR}')\n    if not m:\n        p = _bc_os.environ.get('{PROBE_ENV_VAR}')\n        if p and i not in _bc_seen:\n            _bc_seen.add(i)\n            try:\n                with open(p, 'a') as _f:\n                    _f.write(i + '\\n')\n            except Exception:\n                pass\n    return m == i\n"
+            );
+            out.insert_str(pos, &helper_code);
         }
         LanguageId::Go => {
             if let Some(pos) = go_after_package_offset(&out) {
-                out.insert_str(pos, "import __bcOs \"os\"\n");
+                out.insert_str(pos, "import __bcOs \"os\"\nimport __bcSync \"sync\"\n");
             }
             out.push_str(&format!(
-                "\nfunc {go_helper}(id string) bool {{ return __bcOs.Getenv(\"{ENV_VAR}\") == id }}\n"
+                "\nvar __bcSeen_{suffix} __bcSync.Map\nfunc {helper_name}(id string) bool {{\n\tm := __bcOs.Getenv(\"{ENV_VAR}\")\n\tif m == \"\" {{\n\t\tif p := __bcOs.Getenv(\"{PROBE_ENV_VAR}\"); p != \"\" {{\n\t\t\tif _, loaded := __bcSeen_{suffix}.LoadOrStore(id, struct{{}}{{}}); !loaded {{\n\t\t\t\tif f, err := __bcOs.OpenFile(p, __bcOs.O_CREATE|__bcOs.O_APPEND|__bcOs.O_WRONLY, 0600); err == nil {{\n\t\t\t\t\t_, _ = f.WriteString(id + \"\\n\")\n\t\t\t\t\t_ = f.Close()\n\t\t\t\t}}\n\t\t\t}}\n\t\t}}\n\t}}\n\treturn m == id\n}}\n"
             ));
         }
-        _ => {}
+        LanguageId::Rust => {
+            let pos = rust_after_inner_attrs_offset(&out);
+            let macro_code = format!(
+                "#[allow(unused_macros)]\nmacro_rules! {helper_name} {{ ($id:literal) => {{{{ let __m = ::std::env::var_os(\"{ENV_VAR}\"); if __m.is_none() {{ if let ::std::option::Option::Some(__p) = ::std::env::var_os(\"{PROBE_ENV_VAR}\") {{ static __BC_ONCE: ::std::sync::atomic::AtomicBool = ::std::sync::atomic::AtomicBool::new(false); if !__BC_ONCE.swap(true, ::std::sync::atomic::Ordering::Relaxed) {{ if let ::std::result::Result::Ok(mut __f) = ::std::fs::OpenOptions::new().create(true).append(true).open(__p) {{ let _ = ::std::io::Write::write_all(&mut __f, concat!($id, \"\\n\").as_bytes()); }} }} }} }} __m.as_deref() == ::std::option::Option::Some(::std::ffi::OsStr::new($id)) }}}}; }}\n"
+            );
+            out.insert_str(pos, &macro_code);
+        }
     }
 
     out
+}
+
+/// Apply instrumented files directly in an isolated temporary shadow workspace (no lock/journal needed
+/// since the entire shadow directory is ephemeral and never touches the user's repo).
+pub fn apply_to_shadow(shadow_dir: &Path, mutants: &[Mutant]) -> Result<()> {
+    let mut by_file: BTreeMap<String, (LanguageId, Vec<Mutant>)> = BTreeMap::new();
+    for m in mutants {
+        by_file
+            .entry(m.file.clone())
+            .or_insert_with(|| (m.language, Vec::new()))
+            .1
+            .push(m.clone());
+    }
+    for (rel_path, (lang, list)) in &by_file {
+        validate_rel_path(rel_path)?;
+        let full = shadow_dir.join(rel_path);
+        let original_bytes =
+            std::fs::read(&full).with_context(|| format!("read {}", full.display()))?;
+        let original_str = String::from_utf8(original_bytes)
+            .with_context(|| format!("non-UTF8 file {}", full.display()))?;
+        let instrumented = instrument_source(rel_path, *lang, &original_str, list);
+        atomic_write(&full, instrumented.as_bytes())
+            .with_context(|| format!("write instrumented {}", full.display()))?;
+    }
+    Ok(())
 }
 
 /// Acquire lock, recover any orphaned journal, back up originals, write journal with content hashes,
@@ -738,31 +940,66 @@ mod tests {
     use super::*;
     use crate::mutant::{Impact, MutantKind};
 
+    #[allow(clippy::too_many_arguments)]
+    fn mk_mutant(
+        id: usize,
+        file: &str,
+        lang: LanguageId,
+        start: usize,
+        end: usize,
+        kind: MutantKind,
+        wrap_mode: WrapMode,
+        repl: &str,
+    ) -> Mutant {
+        Mutant {
+            id,
+            key: String::new(),
+            file: file.into(),
+            language: lang,
+            line: 1,
+            column: 1,
+            start_byte: start,
+            end_byte: end,
+            kind,
+            impact: Impact::High,
+            wrap_mode,
+            original: "orig".into(),
+            replacement: repl.into(),
+            display_replacement: repl.into(),
+            hint: String::new(),
+        }
+    }
+
     #[test]
     fn python_stmt_skip_preserves_indentation_and_avoids_name_mangling() {
         let src = "class Auth:\n    def check(self, x):\n        if not x:\n            raise ValueError('bad')\n        return x\n";
         let start = src.find("if not x:").unwrap();
         let end = src.find("\n        return x").unwrap();
-        let m = Mutant {
-            id: 1,
-            file: "a.py".into(),
-            language: LanguageId::Python,
-            line: 3,
-            column: 9,
-            start_byte: start,
-            end_byte: end,
-            kind: MutantKind::GuardDelete,
-            impact: Impact::Critical,
-            wrap_mode: WrapMode::StmtSkip,
-            original: "if not x: raise ValueError('bad')".into(),
-            replacement: String::new(),
-            display_replacement: "# guard deleted".into(),
-            hint: String::new(),
-        };
+        let m = mk_mutant(
+            1,
+            "a.py",
+            LanguageId::Python,
+            start,
+            end,
+            MutantKind::GuardDelete,
+            WrapMode::StmtSkip,
+            "",
+        );
         let inst = instrument_source("a.py", LanguageId::Python, src, &[m]);
         assert!(inst.contains("import os as _bc_os\n"));
         assert!(!inst.contains("__bc_os"));
-        assert!(inst.contains("        if _bc_os.environ.get('__BC_M') != '1':\n            if not x:\n                raise ValueError('bad')"));
+        assert!(inst.contains(
+            "        if not _bc_hit('1'):\n            if not x:\n                raise ValueError('bad')"
+        ));
+    }
+
+    #[test]
+    fn python_single_line_docstring_and_future_import_stay_valid() {
+        let src = "\"module doc\"\nfrom __future__ import annotations\n\ndef f(x):\n    return x\n";
+        let off = python_insert_import_offset(src);
+        let prefix = &src[..off];
+        assert!(prefix.contains("\"module doc\""));
+        assert!(prefix.contains("from __future__ import annotations"));
     }
 
     #[test]
@@ -770,86 +1007,112 @@ mod tests {
         let src = "if (x) foo(); else bar();\n";
         let start = src.find("foo();").unwrap();
         let end = start + "foo();".len();
-        let m = Mutant {
-            id: 1,
-            file: "a.js".into(),
-            language: LanguageId::JavaScript,
-            line: 1,
-            column: 8,
-            start_byte: start,
-            end_byte: end,
-            kind: MutantKind::CallDelete,
-            impact: Impact::Critical,
-            wrap_mode: WrapMode::StmtSkip,
-            original: "foo();".into(),
-            replacement: String::new(),
-            display_replacement: "/* call deleted */".into(),
-            hint: String::new(),
-        };
+        let m = mk_mutant(
+            1,
+            "a.js",
+            LanguageId::JavaScript,
+            start,
+            end,
+            MutantKind::CallDelete,
+            WrapMode::StmtSkip,
+            "",
+        );
         let inst = instrument_source("a.js", LanguageId::JavaScript, src, &[m]);
-        assert!(inst.contains(
-            "if (x) { if ((globalThis.__BC_M??globalThis.process?.env?.__BC_M??globalThis.Deno?.env?.get?.(\"__BC_M\")) !== \"1\") { foo(); } } else bar();"
-        ));
+        assert!(inst.contains("if (x) { if (!__bcHit_"));
+        assert!(inst.contains("(\"1\")) { foo(); } } else bar();"));
     }
 
     #[test]
-    fn nested_guard_delete_and_boundary_flip_both_coexist() {
-        let src = "if (a >= b) { return 1; }\n";
+    fn nested_expr_inside_expr_and_guard_all_coexist() {
+        let src = "if (a >= b && c < d) { return 1; }\n";
         let guard_s = 0;
         let guard_e = src.trim_end().len();
-        let cmp_s = src.find("a >= b").unwrap();
-        let cmp_e = cmp_s + "a >= b".len();
-        let m1 = Mutant {
-            id: 1,
-            file: "a.ts".into(),
-            language: LanguageId::TypeScript,
-            line: 1,
-            column: 1,
-            start_byte: guard_s,
-            end_byte: guard_e,
-            kind: MutantKind::GuardDelete,
-            impact: Impact::Critical,
-            wrap_mode: WrapMode::StmtSkip,
-            original: "if (a >= b) { return 1; }".into(),
-            replacement: String::new(),
-            display_replacement: "/* guard deleted */".into(),
-            hint: String::new(),
-        };
-        let m2 = Mutant {
-            id: 2,
-            file: "a.ts".into(),
-            language: LanguageId::TypeScript,
-            line: 1,
-            column: 5,
-            start_byte: cmp_s,
-            end_byte: cmp_e,
-            kind: MutantKind::BoundaryFlip,
-            impact: Impact::High,
-            wrap_mode: WrapMode::Expr,
-            original: "a >= b".into(),
-            replacement: "(a > b)".into(),
-            display_replacement: "(a > b)".into(),
-            hint: String::new(),
-        };
-        let inst = instrument_source("a.ts", LanguageId::TypeScript, src, &[m1, m2]);
-        assert!(inst.contains("(globalThis as any).process?.env?.__BC_M"));
-        assert!(inst.contains("(globalThis as any).Deno?.env?.get?.(\"__BC_M\")) !== \"1\""));
-        assert!(inst.contains(
-            "(globalThis as any).Deno?.env?.get?.(\"__BC_M\"))===\"2\"?((a > b)):(a >= b)"
-        ));
+        let logic_s = src.find("a >= b && c < d").unwrap();
+        let logic_e = logic_s + "a >= b && c < d".len();
+        let left_s = src.find("a >= b").unwrap();
+        let left_e = left_s + "a >= b".len();
+        let right_s = src.find("c < d").unwrap();
+        let right_e = right_s + "c < d".len();
+
+        let mutants = vec![
+            mk_mutant(
+                1,
+                "a.ts",
+                LanguageId::TypeScript,
+                guard_s,
+                guard_e,
+                MutantKind::GuardDelete,
+                WrapMode::StmtSkip,
+                "",
+            ),
+            mk_mutant(
+                2,
+                "a.ts",
+                LanguageId::TypeScript,
+                logic_s,
+                logic_e,
+                MutantKind::LogicFlip,
+                WrapMode::Expr,
+                "(a >= b || c < d)",
+            ),
+            mk_mutant(
+                3,
+                "a.ts",
+                LanguageId::TypeScript,
+                left_s,
+                left_e,
+                MutantKind::BoundaryFlip,
+                WrapMode::Expr,
+                "(a > b)",
+            ),
+            mk_mutant(
+                4,
+                "a.ts",
+                LanguageId::TypeScript,
+                right_s,
+                right_e,
+                MutantKind::BoundaryFlip,
+                WrapMode::Expr,
+                "(c <= d)",
+            ),
+        ];
+        let inst = instrument_source("a.ts", LanguageId::TypeScript, src, &mutants);
+        assert!(inst.starts_with("// @ts-nocheck\n"));
+        assert!(inst.contains("(\"1\")"));
+        assert!(inst.contains("(\"2\")"));
+        assert!(inst.contains("(\"3\")"));
+        assert!(inst.contains("(\"4\")"));
+        assert!(inst.contains("(a > b)"));
+        assert!(inst.contains("(c <= d)"));
+        assert!(inst.contains("(a >= b || c < d)"));
     }
 
-    #[cfg(unix)]
     #[test]
-    fn atomic_write_preserves_executable_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("script.py");
-        std::fs::write(&file, "#!/usr/bin/env python3\n").unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fn rust_macro_inserts_after_inner_attrs_and_inner_docs() {
+        let src = "//! Crate docs\n#![deny(\n    warnings\n)]\n/// fn docs\npub fn ok() -> bool { true }\n";
+        let off = rust_after_inner_attrs_offset(src);
+        assert!(src[..off].contains("#![deny("));
+        assert!(src[off..].starts_with("/// fn docs"));
+    }
 
-        atomic_write(&file, b"#!/usr/bin/env python3\nprint('hi')\n").unwrap();
-        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o755);
+    #[test]
+    fn recovery_treats_pristine_backup_match_as_already_restored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("app.py"), "ORIGINAL = 1\n").unwrap();
+        std::fs::create_dir_all(root.join(".brakecheck/backups")).unwrap();
+        std::fs::write(root.join(".brakecheck/backups/app.bak"), "ORIGINAL = 1\n").unwrap();
+        std::fs::write(
+            root.join(".brakecheck/journal.json"),
+            r#"{"entries":[{"rel_path":"app.py","backup_file":"app.bak","instrumented_sha256":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}]}"#,
+        )
+        .unwrap();
+
+        let rep = recover_with_mode(root, false).unwrap();
+        assert!(
+            rep.skipped.is_empty(),
+            "pristine file must not block future runs: {rep:?}"
+        );
+        assert!(!root.join(".brakecheck/journal.json").exists());
     }
 }

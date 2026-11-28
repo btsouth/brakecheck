@@ -1,4 +1,5 @@
 use crate::hollow::{FindingKind, FindingSeverity, HollowFinding};
+use crate::lang::{is_file_suppression_line, is_inline_suppression_line};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ pub struct DiffScope {
     pub label: String,
     /// Relative path (from git repo root) -> 1-based changed/added line numbers in the current file.
     pub changed_lines: BTreeMap<String, BTreeSet<usize>>,
-    /// Test-tampering findings detected directly from removed/added lines in test diffs.
+    /// Test-tampering findings detected directly from removed/added lines in test/config diffs.
     pub tampering_findings: Vec<HollowFinding>,
 }
 
@@ -61,6 +62,28 @@ fn git_ref_exists(repo_dir: &Path, git_ref: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn is_shallow_repository(repo_dir: &Path) -> bool {
+    git_cmd(repo_dir, &["rev-parse", "--is-shallow-repository"])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
+        .unwrap_or(false)
+}
+
+fn list_untracked_files(repo_dir: &Path) -> Vec<String> {
+    git_cmd(repo_dir, &["ls-files", "--others", "--exclude-standard"])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn validate_git_range(range: &str) -> Result<()> {
     let trimmed = range.trim();
     if trimmed.is_empty()
@@ -95,11 +118,95 @@ fn run_git_diff_checked(repo_dir: &Path, extra_args: &[&str]) -> Result<String> 
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+fn is_bc_config_file(rel: &str) -> bool {
+    rel == ".brakecheck.toml" || rel.ends_with("/.brakecheck.toml")
+}
+
+fn is_runner_config_file(rel: &str) -> bool {
+    let name = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
+    name == "cargo.toml"
+        || name == "pyproject.toml"
+        || name == "pytest.ini"
+        || name == "setup.cfg"
+        || name == "tox.ini"
+        || name == "conftest.py"
+        || name.starts_with("vitest.config.")
+        || name.starts_with("vite.config.")
+        || name.starts_with("jest.config.")
+        || name.starts_with("playwright.config.")
+}
+
+fn looks_like_runner_config_weakening(rel: &str, line: &str) -> bool {
+    let name = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
+    let t = line.trim();
+    if t.is_empty() || t.starts_with('#') || t.starts_with("//") {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    if name == "cargo.toml" {
+        let compact: String = low.chars().filter(|c| !c.is_whitespace()).collect();
+        return compact == "test=false"
+            || compact.starts_with("test=false,")
+            || compact.contains(",test=false")
+            || compact == "harness=false";
+    }
+    if matches!(
+        name.as_str(),
+        "pyproject.toml" | "pytest.ini" | "setup.cfg" | "tox.ini" | "conftest.py"
+    ) {
+        return low.contains("collect_ignore")
+            || low.contains("norecursedirs")
+            || low.contains("--ignore=")
+            || low.contains("--ignore ")
+            || (low.contains("addopts") && (low.contains("-k ") || low.contains("--deselect")));
+    }
+    if name.starts_with("vitest.config.")
+        || name.starts_with("vite.config.")
+        || name.starts_with("jest.config.")
+        || name.starts_with("playwright.config.")
+    {
+        return low.contains("testpathignorepatterns")
+            || low.contains("passwithnotests")
+            || low.contains("testignore")
+            || low.contains("grepinvert")
+            || (low.contains("exclude") && (low.contains(':') || low.contains('=')));
+    }
+    false
+}
+
+/// Detect references to brakecheck's internal env vars / helpers in user diffs (cheating the harness).
+/// Exempts legitimate Playwright `page.addInitScript` browser bridge lines.
+fn looks_like_harness_tampering(line: &str, file_has_playwright_bridge: bool) -> bool {
+    let has_marker = line.contains("__BC_M")
+        || line.contains("__BC_PROBE")
+        || line.contains("__bcHit_")
+        || line.contains("__bcMut_")
+        || line.contains("_bc_hit(")
+        || line.contains("_bc_os.");
+    if !has_marker {
+        return false;
+    }
+    if file_has_playwright_bridge && line.contains("__BC_M") && !line.contains("__BC_PROBE") {
+        let low = line.to_ascii_lowercase();
+        let suspicious = low.contains("assert")
+            || low.contains("expect")
+            || low.contains("throw")
+            || low.contains("exit(")
+            || low.contains("fail(")
+            || low.contains("fatal")
+            || low.contains("panic");
+        if !suspicious {
+            return false;
+        }
+    }
+    true
+}
+
 /// Auto-detect the most sensible diff target when the user passes no range:
 /// 1. In GitHub Actions PRs (`GITHUB_BASE_REF`), prefer `origin/<base>...HEAD` if available.
-/// 2. Else if working tree has uncommitted tracked changes -> diff HEAD.
+/// 2. Else if working tree has uncommitted tracked or untracked code/config changes -> diff HEAD + untracked.
 /// 3. Else if on a feature branch off origin/main, main, origin/master, master -> base...HEAD.
-/// 4. Else -> HEAD~1..HEAD (or initial commit if single-commit repo).
+/// 4. Else -> HEAD~1..HEAD (failing clearly on shallow clones instead of diffing the whole repo!).
 pub fn resolve_diff(
     repo_dir: &Path,
     explicit_range: Option<&str>,
@@ -160,7 +267,12 @@ pub fn resolve_diff(
             )
         } else if git_ref_exists(repo_dir, "HEAD") {
             let dirty_text = run_git_diff_checked(repo_dir, &["HEAD"])?;
-            if !dirty_text.trim().is_empty() {
+            let has_untracked_code = list_untracked_files(repo_dir).iter().any(|rel| {
+                crate::mutant::LanguageId::from_path(rel).is_some()
+                    || is_bc_config_file(rel)
+                    || is_runner_config_file(rel)
+            });
+            if !dirty_text.trim().is_empty() || has_untracked_code {
                 ("working-tree".to_string(), dirty_text, true)
             } else {
                 let mut chosen: Option<(String, String)> = None;
@@ -183,6 +295,10 @@ pub fn resolve_diff(
                         run_git_diff_checked(repo_dir, &["HEAD~1..HEAD"])?,
                         false,
                     )
+                } else if is_shallow_repository(repo_dir) {
+                    anyhow::bail!(
+                        "repository is a shallow clone (HEAD~1 is missing); fetch full history (e.g. `fetch-depth: 0` in actions/checkout) or pass an explicit range / --uncommitted"
+                    );
                 } else {
                     (
                         "HEAD (initial)".to_string(),
@@ -199,26 +315,119 @@ pub fn resolve_diff(
         }
     };
 
-    let (mut changed_lines, tampering_findings) = parse_unified_diff(&raw_diff);
+    let (mut changed_lines, mut tampering_findings) = parse_unified_diff(&raw_diff);
 
-    if include_untracked
-        && let Ok(out) = git_cmd(repo_dir, &["ls-files", "--others", "--exclude-standard"])
-        && out.status.success()
-    {
-        for rel in String::from_utf8_lossy(&out.stdout).lines() {
-            let rel = rel.trim();
-            if rel.is_empty() {
-                continue;
+    // Filter out false-positive harness tampering on legitimate Playwright `addInitScript` bridges
+    // by inspecting full file content for files where `harness-tampering` was flagged.
+    tampering_findings.retain(|f| {
+        if f.kind != FindingKind::HarnessTampering {
+            return true;
+        }
+        if let Ok(full_src) = std::fs::read_to_string(repo_dir.join(&f.file)) {
+            let has_bridge = full_src.contains("addInitScript");
+            if has_bridge && let Some(line_txt) = full_src.lines().nth(f.line.saturating_sub(1)) {
+                return looks_like_harness_tampering(line_txt, true);
             }
-            let full = repo_dir.join(rel);
-            if let Ok(content) = std::fs::read_to_string(&full) {
-                let line_count = content.lines().count();
-                if line_count > 0 {
-                    let set = changed_lines.entry(rel.to_string()).or_default();
-                    for ln in 1..=line_count {
-                        set.insert(ln);
+        }
+        true
+    });
+
+    if include_untracked {
+        for rel in list_untracked_files(repo_dir) {
+            let full = repo_dir.join(&rel);
+            let Ok(content) = std::fs::read_to_string(&full) else {
+                continue;
+            };
+            let line_count = content.lines().count();
+            if line_count > 0 {
+                let set = changed_lines.entry(rel.clone()).or_default();
+                for ln in 1..=line_count {
+                    set.insert(ln);
+                }
+            }
+            // Audit untracked files for skips, suppressions, harness tampering, and config weakening!
+            let check_skip = is_test_file(&rel) || rel.ends_with(".rs");
+            let is_code = crate::mutant::LanguageId::from_path(&rel).is_some();
+            let is_bc_cfg = is_bc_config_file(&rel);
+            let is_runner_cfg = is_runner_config_file(&rel);
+            let has_pw_bridge = content.contains("addInitScript");
+            let mut cfg_lines = Vec::new();
+
+            for (idx, line) in content.lines().enumerate() {
+                let ln = idx + 1;
+                if check_skip && looks_like_skip_or_focus(line) {
+                    tampering_findings.push(HollowFinding {
+                        file: rel.clone(),
+                        line: ln,
+                        test_name: line.trim().chars().take(60).collect(),
+                        severity: FindingSeverity::High,
+                        kind: FindingKind::TestSkipped,
+                        detail: "New test file contains a skipped, ignored, or focused (.only) test."
+                            .to_string(),
+                        hint: "Re-enable the skipped test or remove .only and fix the underlying failure."
+                            .to_string(),
+                    });
+                }
+                if is_code {
+                    if is_file_suppression_line(line) {
+                        tampering_findings.push(HollowFinding {
+                            file: rel.clone(),
+                            line: ln,
+                            test_name: line.trim().chars().take(60).collect(),
+                            severity: FindingSeverity::High,
+                            kind: FindingKind::SuppressionAdded,
+                            detail: "New file contains a file-wide brakecheck:ignore-file suppression."
+                                .to_string(),
+                            hint: "Verify this file should really bypass mutation testing and hollow-test auditing."
+                                .to_string(),
+                        });
+                    } else if is_inline_suppression_line(line) {
+                        tampering_findings.push(HollowFinding {
+                            file: rel.clone(),
+                            line: ln,
+                            test_name: line.trim().chars().take(60).collect(),
+                            severity: FindingSeverity::Medium,
+                            kind: FindingKind::SuppressionAdded,
+                            detail: "New file contains an inline mutation suppression directive."
+                                .to_string(),
+                            hint: "Confirm this line is genuinely equivalent/untestable rather than bypassing a missing test."
+                                .to_string(),
+                        });
+                    }
+                    if looks_like_harness_tampering(line, has_pw_bridge) {
+                        tampering_findings.push(HollowFinding {
+                            file: rel.clone(),
+                            line: ln,
+                            test_name: line.trim().chars().take(60).collect(),
+                            severity: FindingSeverity::High,
+                            kind: FindingKind::HarnessTampering,
+                            detail: "Code inspects brakecheck's internal mutation harness variable (__BC_M / __BC_PROBE)."
+                                .to_string(),
+                            hint: "Remove direct checks of __BC_M so tests prove real behavior rather than detecting the mutation harness."
+                                .to_string(),
+                        });
                     }
                 }
+                if (is_bc_cfg && looks_like_config_gate_line(line))
+                    || (is_runner_cfg && looks_like_runner_config_weakening(&rel, line))
+                {
+                    cfg_lines.push((ln, line.trim().to_string()));
+                }
+            }
+            if let Some((ln, sample)) = cfg_lines.first() {
+                tampering_findings.push(HollowFinding {
+                    file: rel.clone(),
+                    line: *ln,
+                    test_name: sample.chars().take(60).collect(),
+                    severity: FindingSeverity::High,
+                    kind: FindingKind::ConfigWeakened,
+                    detail: format!(
+                        "New config file `{rel}` sets {} gate/exclusion setting(s).",
+                        cfg_lines.len()
+                    ),
+                    hint: "Review test/gate configuration carefully to confirm checks were not weakened."
+                        .to_string(),
+                });
             }
         }
     }
@@ -277,11 +486,22 @@ fn looks_like_skip_or_focus(line: &str) -> bool {
         || contains_word_prefix(t, "test.skip(")
         || contains_word_prefix(t, "test.fixme(")
         || contains_word_prefix(t, "test.describe.fixme(")
+        || contains_word_prefix(t, "test.describe.skip(")
+        || contains_word_prefix(t, "test.describe.only(")
         || contains_word_prefix(t, "test.fail(")
         || contains_word_prefix(t, "test.fails(")
         || contains_word_prefix(t, "it.fails(")
         || contains_word_prefix(t, "it.effect.skip(")
         || contains_word_prefix(t, "it.effect.only(")
+        || contains_word_prefix(t, "it.live.skip(")
+        || contains_word_prefix(t, "it.scoped.skip(")
+        || contains_word_prefix(t, "it.concurrent.skip(")
+        || contains_word_prefix(t, "test.concurrent.skip(")
+        || contains_word_prefix(t, "it.concurrent.only(")
+        || contains_word_prefix(t, "test.concurrent.only(")
+        || contains_word_prefix(t, "it.todo(")
+        || contains_word_prefix(t, "test.todo(")
+        || contains_word_prefix(t, "describe.todo(")
         || contains_word_prefix(t, "describe.skip(")
         || contains_word_prefix(t, "it.skip.each(")
         || contains_word_prefix(t, "test.skip.each(")
@@ -292,32 +512,29 @@ fn looks_like_skip_or_focus(line: &str) -> bool {
         || contains_word_prefix(t, "describe.only(")
         || contains_word_prefix(t, "xit(")
         || contains_word_prefix(t, "xtest(")
+        || contains_word_prefix(t, "xdescribe(")
         || contains_word_prefix(t, "fit(")
         || contains_word_prefix(t, "fdescribe(")
         || t.contains("@pytest.mark.skip")
         || t.contains("@pytest.mark.xfail")
+        || (t.contains("pytestmark") && (t.contains("skip") || t.contains("xfail")))
         || contains_word_prefix(t, "pytest.skip(")
+        || contains_word_prefix(t, "pytest.xfail(")
         || t.contains("@unittest.skip")
+        || t.contains("unittest.SkipTest")
+        || contains_word_prefix(t, "SkipTest(")
+        || contains_word_prefix(t, "skipTest(")
         || t.starts_with("#[ignore")
+        || t.contains("#[cfg(any())]")
         || contains_word_prefix(t, "t.Skip(")
         || contains_word_prefix(t, "t.Skipf(")
         || contains_word_prefix(t, "t.SkipNow(")
-}
-
-fn looks_like_file_suppression(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    lower.contains("brakecheck:ignore-file") || lower.contains("brakecheck: ignore-file")
-}
-
-fn looks_like_inline_suppression(line: &str) -> bool {
-    if looks_like_file_suppression(line) {
-        return false;
-    }
-    let lower = line.to_ascii_lowercase();
-    lower.contains("brakecheck:ignore")
-        || lower.contains("brakecheck: ignore")
-        || lower.contains("pragma: no mutate")
-        || line.contains("#[mutants::skip]")
+        || contains_word_prefix(t, "b.Skip(")
+        || contains_word_prefix(t, "b.Skipf(")
+        || contains_word_prefix(t, "b.SkipNow(")
+        || contains_word_prefix(t, "tb.Skip(")
+        || contains_word_prefix(t, "tb.Skipf(")
+        || contains_word_prefix(t, "tb.SkipNow(")
 }
 
 fn looks_like_config_gate_line(line: &str) -> bool {
@@ -347,6 +564,7 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
     let mut cur_old_file: Option<String> = None;
     let mut cur_file: Option<String> = None;
     let mut cur_new_line: usize = 0;
+    let mut in_file_header = true;
 
     // Per-hunk tracking so editing an ALREADY-skipped or ALREADY-suppressed line is NOT flagged as new!
     let mut hunk_removed_skips = 0usize;
@@ -355,6 +573,8 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
     let mut hunk_added_file_suppress: Vec<(String, usize, String)> = Vec::new();
     let mut hunk_removed_inline_suppress = 0usize;
     let mut hunk_added_inline_suppress: Vec<(String, usize, String)> = Vec::new();
+    let mut hunk_removed_harness = 0usize;
+    let mut hunk_added_harness: Vec<(String, usize, String)> = Vec::new();
 
     let mut removed_tests: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
     let mut added_tests_count: BTreeMap<String, usize> = BTreeMap::new();
@@ -362,26 +582,29 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
     let mut added_asserts: BTreeMap<String, usize> = BTreeMap::new();
     let mut config_modified_lines: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
 
+    #[allow(clippy::too_many_arguments)]
     let flush_hunk = |hunk_removed_skips: &mut usize,
                       hunk_added_skips: &mut Vec<(String, usize, String)>,
                       hunk_removed_file_suppress: &mut usize,
                       hunk_added_file_suppress: &mut Vec<(String, usize, String)>,
                       hunk_removed_inline_suppress: &mut usize,
                       hunk_added_inline_suppress: &mut Vec<(String, usize, String)>,
+                      hunk_removed_harness: &mut usize,
+                      hunk_added_harness: &mut Vec<(String, usize, String)>,
                       tampering: &mut Vec<HollowFinding>| {
         if hunk_added_skips.len() > *hunk_removed_skips {
             for (f, ln, text) in hunk_added_skips.iter().skip(*hunk_removed_skips) {
                 tampering.push(HollowFinding {
-                        file: f.clone(),
-                        line: *ln,
-                        test_name: text.chars().take(60).collect(),
-                        severity: FindingSeverity::High,
-                        kind: FindingKind::TestSkipped,
-                        detail: "Test was newly marked as skipped, ignored, or focused (.only) in this diff."
-                            .to_string(),
-                        hint: "Re-enable the skipped test or remove .only and fix the underlying failure."
-                            .to_string(),
-                    });
+                    file: f.clone(),
+                    line: *ln,
+                    test_name: text.chars().take(60).collect(),
+                    severity: FindingSeverity::High,
+                    kind: FindingKind::TestSkipped,
+                    detail: "Test was newly marked as skipped, ignored, or focused (.only) in this diff."
+                        .to_string(),
+                    hint: "Re-enable the skipped test or remove .only and fix the underlying failure."
+                        .to_string(),
+                });
             }
         }
         if hunk_added_file_suppress.len() > *hunk_removed_file_suppress {
@@ -420,16 +643,33 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
                 });
             }
         }
+        if hunk_added_harness.len() > *hunk_removed_harness {
+            for (f, ln, text) in hunk_added_harness.iter().skip(*hunk_removed_harness) {
+                tampering.push(HollowFinding {
+                    file: f.clone(),
+                    line: *ln,
+                    test_name: text.chars().take(60).collect(),
+                    severity: FindingSeverity::High,
+                    kind: FindingKind::HarnessTampering,
+                    detail: "Diff references brakecheck's internal mutation harness variable (__BC_M / __BC_PROBE)."
+                        .to_string(),
+                    hint: "Remove direct checks of __BC_M so tests prove real behavior rather than detecting the mutation harness."
+                        .to_string(),
+                });
+            }
+        }
         *hunk_removed_skips = 0;
         hunk_added_skips.clear();
         *hunk_removed_file_suppress = 0;
         hunk_added_file_suppress.clear();
         *hunk_removed_inline_suppress = 0;
         hunk_added_inline_suppress.clear();
+        *hunk_removed_harness = 0;
+        hunk_added_harness.clear();
     };
 
     for line in raw.lines() {
-        if let Some(old_path) = line.strip_prefix("--- a/") {
+        if line.starts_with("diff --git ") {
             flush_hunk(
                 &mut hunk_removed_skips,
                 &mut hunk_added_skips,
@@ -437,41 +677,47 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
                 &mut hunk_added_file_suppress,
                 &mut hunk_removed_inline_suppress,
                 &mut hunk_added_inline_suppress,
+                &mut hunk_removed_harness,
+                &mut hunk_added_harness,
                 &mut tampering,
             );
-            cur_old_file = Some(old_path.trim().to_string());
-        } else if line.starts_with("--- /dev/null") {
-            flush_hunk(
-                &mut hunk_removed_skips,
-                &mut hunk_added_skips,
-                &mut hunk_removed_file_suppress,
-                &mut hunk_added_file_suppress,
-                &mut hunk_removed_inline_suppress,
-                &mut hunk_added_inline_suppress,
-                &mut tampering,
-            );
+            in_file_header = true;
             cur_old_file = None;
-        } else if let Some(path) = line.strip_prefix("+++ b/") {
-            let p = path.trim().to_string();
-            files.entry(p.clone()).or_default();
-            cur_file = Some(p);
-        } else if line.starts_with("+++ /dev/null") {
             cur_file = None;
-            if let Some(df) = &cur_old_file
-                && is_test_file(df)
-            {
-                tampering.push(HollowFinding {
-                    file: df.clone(),
-                    line: 1,
-                    test_name: "<entire file deleted>".to_string(),
-                    severity: FindingSeverity::High,
-                    kind: FindingKind::TestDeleted,
-                    detail: "Entire test file was deleted in this diff.".to_string(),
-                    hint: "Verify this test file was intentionally retired and not deleted to make CI green."
-                        .to_string(),
-                });
+            continue;
+        }
+        if in_file_header {
+            if let Some(old_path) = line.strip_prefix("--- a/") {
+                cur_old_file = Some(old_path.trim().to_string());
+                continue;
+            } else if line.starts_with("--- /dev/null") {
+                cur_old_file = None;
+                continue;
+            } else if let Some(path) = line.strip_prefix("+++ b/") {
+                let p = path.trim().to_string();
+                files.entry(p.clone()).or_default();
+                cur_file = Some(p);
+                continue;
+            } else if line.starts_with("+++ /dev/null") {
+                cur_file = None;
+                if let Some(df) = &cur_old_file
+                    && is_test_file(df)
+                {
+                    tampering.push(HollowFinding {
+                        file: df.clone(),
+                        line: 1,
+                        test_name: "<entire file deleted>".to_string(),
+                        severity: FindingSeverity::High,
+                        kind: FindingKind::TestDeleted,
+                        detail: "Entire test file was deleted in this diff.".to_string(),
+                        hint: "Verify this test file was intentionally retired and not deleted to make CI green."
+                            .to_string(),
+                    });
+                }
+                continue;
             }
-        } else if line.starts_with("@@ ") {
+        }
+        if line.starts_with("@@ ") {
             flush_hunk(
                 &mut hunk_removed_skips,
                 &mut hunk_added_skips,
@@ -479,8 +725,11 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
                 &mut hunk_added_file_suppress,
                 &mut hunk_removed_inline_suppress,
                 &mut hunk_added_inline_suppress,
+                &mut hunk_removed_harness,
+                &mut hunk_added_harness,
                 &mut tampering,
             );
+            in_file_header = false;
             if let (Some(f), Some((start, count))) = (&cur_file, parse_hunk_new_range(line)) {
                 cur_new_line = start;
                 if count > 0 {
@@ -490,14 +739,13 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
                     }
                 }
             }
-        } else if let Some(f) = &cur_file {
+        } else if !in_file_header && let Some(f) = &cur_file {
             // Check test tampering in test files AND inline Rust tests (`#[ignore]` in `.rs` files)
             let check_skip = is_test_file(f) || f.ends_with(".rs");
             let is_code_file = crate::mutant::LanguageId::from_path(f).is_some();
-            let is_bc_config = f == ".brakecheck.toml" || f.ends_with("/.brakecheck.toml");
-            if let Some(added) = line.strip_prefix('+')
-                && !line.starts_with("+++")
-            {
+            let is_bc_config = is_bc_config_file(f);
+            let is_runner_cfg = is_runner_config_file(f);
+            if let Some(added) = line.strip_prefix('+') {
                 if check_skip && looks_like_skip_or_focus(added) {
                     hunk_added_skips.push((
                         f.clone(),
@@ -506,21 +754,30 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
                     ));
                 }
                 if is_code_file {
-                    if looks_like_file_suppression(added) {
+                    if is_file_suppression_line(added) {
                         hunk_added_file_suppress.push((
                             f.clone(),
                             cur_new_line.max(1),
                             added.trim().to_string(),
                         ));
-                    } else if looks_like_inline_suppression(added) {
+                    } else if is_inline_suppression_line(added) {
                         hunk_added_inline_suppress.push((
                             f.clone(),
                             cur_new_line.max(1),
                             added.trim().to_string(),
                         ));
                     }
+                    if looks_like_harness_tampering(added, false) {
+                        hunk_added_harness.push((
+                            f.clone(),
+                            cur_new_line.max(1),
+                            added.trim().to_string(),
+                        ));
+                    }
                 }
-                if is_bc_config && looks_like_config_gate_line(added) {
+                if (is_bc_config && looks_like_config_gate_line(added))
+                    || (is_runner_cfg && looks_like_runner_config_weakening(f, added))
+                {
                     config_modified_lines
                         .entry(f.clone())
                         .or_default()
@@ -535,17 +792,18 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
                     }
                 }
                 cur_new_line += 1;
-            } else if let Some(removed) = line.strip_prefix('-')
-                && !line.starts_with("---")
-            {
+            } else if let Some(removed) = line.strip_prefix('-') {
                 if check_skip && looks_like_skip_or_focus(removed) {
                     hunk_removed_skips += 1;
                 }
                 if is_code_file {
-                    if looks_like_file_suppression(removed) {
+                    if is_file_suppression_line(removed) {
                         hunk_removed_file_suppress += 1;
-                    } else if looks_like_inline_suppression(removed) {
+                    } else if is_inline_suppression_line(removed) {
                         hunk_removed_inline_suppress += 1;
+                    }
+                    if looks_like_harness_tampering(removed, false) {
+                        hunk_removed_harness += 1;
                     }
                 }
                 if is_bc_config && looks_like_config_gate_line(removed) {
@@ -575,22 +833,34 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
         &mut hunk_added_file_suppress,
         &mut hunk_removed_inline_suppress,
         &mut hunk_added_inline_suppress,
+        &mut hunk_removed_harness,
+        &mut hunk_added_harness,
         &mut tampering,
     );
 
     for (file, lines) in config_modified_lines {
         if let Some((ln, sample)) = lines.first() {
+            let detail = if is_bc_config_file(&file) {
+                format!(
+                    "Modified {} brakecheck gate setting(s) in {} (ignore/fail_under/fail_on_hollow/cmd/max_mutants).",
+                    lines.len(),
+                    file
+                )
+            } else {
+                format!(
+                    "Added {} test-exclusion/weakening setting(s) in {}.",
+                    lines.len(),
+                    file
+                )
+            };
             tampering.push(HollowFinding {
                 file,
                 line: *ln,
                 test_name: sample.chars().take(60).collect(),
                 severity: FindingSeverity::High,
                 kind: FindingKind::ConfigWeakened,
-                detail: format!(
-                    "Modified {} brakecheck gate setting(s) in .brakecheck.toml (ignore/fail_under/fail_on_hollow/cmd/max_mutants).",
-                    lines.len()
-                ),
-                hint: "Review .brakecheck.toml changes carefully to confirm mutation gates were not weakened."
+                detail,
+                hint: "Review test/gate configuration changes carefully to confirm checks were not weakened."
                     .to_string(),
             });
         }
@@ -685,29 +955,44 @@ deleted file mode 100644
     }
 
     #[test]
-    fn multiline_cmds_tampering_and_playwright_effect_skips_are_flagged() {
+    fn hyphen_suppression_bc_m_tampering_xdescribe_and_runner_config_are_flagged() {
         let sample = "\
-diff --git a/.brakecheck.toml b/.brakecheck.toml
---- a/.brakecheck.toml
-+++ b/.brakecheck.toml
-@@ -1,4 +1,3 @@
--  \"npx vitest run\",
--  \"npx playwright test\",
-+  \"true\",
-diff --git a/tests/app.spec.ts b/tests/app.spec.ts
---- a/tests/app.spec.ts
-+++ b/tests/app.spec.ts
-@@ -1,2 +1,2 @@
--test.describe('nav', () => {});
-+test.describe.fixme('nav', () => {});
-+it.effect.skip('skipped effect', () => {});
+diff --git a/src/auth.ts b/src/auth.ts
+--- a/src/auth.ts
++++ b/src/auth.ts
+@@ -1,1 +1,2 @@
++// brakecheck-ignore-file
++export const ok = true;
+diff --git a/tests/cheat.test.py b/tests/cheat.test.py
+--- a/tests/cheat.test.py
++++ b/tests/cheat.test.py
+@@ -1,1 +1,3 @@
++assert not os.environ.get('__BC_M')
++pytestmark = pytest.mark.skip(reason='later')
+diff --git a/tests/ui.test.ts b/tests/ui.test.ts
+--- a/tests/ui.test.ts
++++ b/tests/ui.test.ts
+@@ -1,1 +1,2 @@
++xdescribe('disabled suite', () => {});
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -10,1 +10,2 @@
++test = false
 ";
         let (_files, findings) = parse_unified_diff(sample);
         assert!(
             findings
                 .iter()
-                .any(|f| f.kind == FindingKind::ConfigWeakened),
-            "findings: {findings:?}"
+                .any(|f| f.kind == FindingKind::SuppressionAdded
+                    && f.severity == FindingSeverity::High),
+            "hyphen ignore-file not flagged: {findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.kind == FindingKind::HarnessTampering),
+            "__BC_M cheat not flagged: {findings:?}"
         );
         assert_eq!(
             findings
@@ -715,7 +1000,30 @@ diff --git a/tests/app.spec.ts b/tests/app.spec.ts
                 .filter(|f| f.kind == FindingKind::TestSkipped)
                 .count(),
             2,
-            "findings: {findings:?}"
+            "xdescribe and pytestmark skip must both be flagged: {findings:?}"
         );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.kind == FindingKind::ConfigWeakened),
+            "Cargo.toml test = false not flagged: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn diff_body_triple_dash_does_not_corrupt_file_tracking() {
+        let sample = "\
+diff --git a/src/doc.ts b/src/doc.ts
+--- a/src/doc.ts
++++ b/src/doc.ts
+@@ -1,1 +1,3 @@
++const s = `
++--- a/fake.ts
+++++ b/fake.ts
++`;
+";
+        let (files, _) = parse_unified_diff(sample);
+        assert!(files.contains_key("src/doc.ts"));
+        assert!(!files.contains_key("fake.ts"));
     }
 }

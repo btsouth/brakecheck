@@ -17,12 +17,18 @@ pub struct RunReport {
     pub timed_out: usize,
     pub unviable: usize,
     pub survived_count: usize,
+    #[serde(default)]
+    pub uncovered_count: usize,
     pub score_pct: f64,
     pub baseline_ms: u64,
     pub total_ms: u64,
     pub workers: usize,
     pub gate_passed: bool,
     pub fail_under: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cache_hit: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub survivors: Vec<MutantOutcome>,
     pub hollow_findings: Vec<HollowFinding>,
 }
@@ -36,12 +42,14 @@ pub struct ReportInput {
     pub total_candidates: usize,
     pub outcomes: Vec<MutantOutcome>,
     pub hollow_findings: Vec<HollowFinding>,
+    pub warnings: Vec<String>,
     pub baseline_ms: u64,
     pub total_ms: u64,
     pub workers: usize,
     pub fail_under: Option<f64>,
     pub fail_on_hollow: bool,
     pub dry_run: bool,
+    pub cache_hit: bool,
 }
 
 impl RunReport {
@@ -55,12 +63,14 @@ impl RunReport {
             total_candidates,
             outcomes,
             hollow_findings,
+            mut warnings,
             baseline_ms,
             total_ms,
             workers,
             fail_under,
             fail_on_hollow,
             dry_run,
+            cache_hit,
         } = input;
 
         let unviable = outcomes
@@ -80,14 +90,28 @@ impl RunReport {
             .filter(|o| o.status == MutantStatus::Survived)
             .collect();
         let survived_count = survivors.len();
+        let uncovered_count = survivors
+            .iter()
+            .filter(|s| s.covered == Some(false))
+            .count();
 
         let effective_killed = killed + timed_out;
         let tested = effective_killed + survived_count;
 
         let all_unviable = tested == 0 && unviable > 0 && !dry_run;
+        let majority_unviable = !dry_run && unviable > 0 && unviable > tested;
+
+        if majority_unviable && !all_unviable {
+            warnings.push(format!(
+                "{unviable} of {} candidate mutant(s) were quarantined as unviable; score only reflects {tested} viable mutant(s).",
+                unviable + tested
+            ));
+        }
 
         // Unviable (compile-error quarantined) mutants are excluded from the denominator,
-        // EXCEPT if EVERY mutant was quarantined (0 tested, >0 unviable), which must NEVER pass as 100%!
+        // EXCEPT if EVERY mutant was quarantined (0 tested, >0 unviable), which reports 0.0%.
+        // If a majority of mutants are unviable, `--fail-under` also fails so quarantined runs
+        // cannot silently pass a gate.
         let score_pct = if all_unviable {
             0.0
         } else if tested == 0 || dry_run {
@@ -98,7 +122,7 @@ impl RunReport {
 
         let score_ok = if dry_run {
             true
-        } else if all_unviable {
+        } else if all_unviable || majority_unviable {
             fail_under.is_none()
         } else {
             fail_under.map(|min| score_pct >= min).unwrap_or(true)
@@ -124,12 +148,15 @@ impl RunReport {
             timed_out,
             unviable,
             survived_count,
+            uncovered_count,
             score_pct,
             baseline_ms,
             total_ms,
             workers,
             gate_passed: score_ok && hollow_ok,
             fail_under,
+            cache_hit,
+            warnings,
             survivors,
             hollow_findings,
         }
@@ -241,8 +268,13 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
                     Impact::High => c_yellow_bold(s.impact.label(), color),
                     Impact::Medium => c_cyan(s.impact.label(), color),
                 };
+                let key_tag = if s.key.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", c_dim(&format!("[{}]", s.key), color))
+                };
                 out.push_str(&format!(
-                    "  {}  {:<14} {}:{}\n        {} {}\n        {} {}\n",
+                    "  {}  {:<14} {}:{}{key_tag}\n        {} {}\n        {} {}\n",
                     sev,
                     c_dim(s.kind.as_str(), color),
                     c_bold(&s.file, color),
@@ -262,8 +294,9 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
             report.tested,
             report.runner
         ));
+        let cache_note = if report.cache_hit { ", cached" } else { "" };
         out.push_str(&format!(
-            "  {}    {:.2}s total (baseline {}ms, {} workers)\n",
+            "  {}    {:.2}s total (baseline {}ms, {} workers{cache_note})\n",
             c_dim("time", color),
             report.total_ms as f64 / 1000.0,
             report.baseline_ms,
@@ -302,19 +335,28 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
             } else {
                 c_red_bold(&score_str, color)
             };
+            let uncov_note = if report.uncovered_count > 0 {
+                format!(" ({} uncovered)", report.uncovered_count)
+            } else {
+                String::new()
+            };
             let unviable_note = if report.unviable > 0 {
                 format!(", {} unviable skipped", report.unviable)
             } else {
                 String::new()
             };
             out.push_str(&format!(
-                "  {}  {} ({}/{} killed, {} survived{unviable_note})\n",
+                "  {}  {} ({}/{} killed, {} survived{uncov_note}{unviable_note})\n",
                 c_dim("score", color),
                 score_colored,
                 report.killed,
                 report.tested,
                 report.survived_count
             ));
+        }
+
+        for w in &report.warnings {
+            out.push_str(&format!("\n  {} {w}\n", c_yellow_bold("WARN", color)));
         }
 
         if report.tested == 0 && report.unviable == 0 && report.hollow_findings.is_empty() {
@@ -342,8 +384,18 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
                     Impact::High => c_yellow_bold(s.impact.label(), color),
                     Impact::Medium => c_cyan(s.impact.label(), color),
                 };
+                let cov_tag = match s.covered {
+                    Some(false) => format!(" {}", c_red("[not covered]", color)),
+                    Some(true) => format!(" {}", c_yellow_bold("[covered, unasserted]", color)),
+                    None => String::new(),
+                };
+                let key_tag = if s.key.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", c_dim(&format!("[{}]", s.key), color))
+                };
                 out.push_str(&format!(
-                    "\n  {}  {:<14} {}:{}\n",
+                    "\n  {}  {:<14} {}:{}{key_tag}{cov_tag}\n",
                     sev,
                     c_dim(s.kind.as_str(), color),
                     c_bold(&s.file, color),
@@ -359,6 +411,12 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
                     c_green("+", color),
                     c_dim(&s.replacement, color)
                 ));
+                if let Some(ref nt) = s.nearest_test {
+                    out.push_str(&format!(
+                        "        {}\n",
+                        c_dim(&format!("test: {nt}"), color)
+                    ));
+                }
             }
             if !show_all && report.survivors.len() > limit {
                 out.push_str(&format!(
@@ -467,13 +525,18 @@ pub fn render_markdown(report: &RunReport) -> String {
             "## brakecheck · `{status_badge}` · **{:.1}%** (`{}`)\n\n",
             report.score_pct, report.diff_range
         ));
+        let uncov_str = if report.uncovered_count > 0 {
+            format!(" ({} uncovered)", report.uncovered_count)
+        } else {
+            String::new()
+        };
         let unviable_str = if report.unviable > 0 {
             format!(" · **{}** unviable skipped", report.unviable)
         } else {
             String::new()
         };
         md.push_str(&format!(
-            "`{bar}` **{}/{}** mutants killed · **{}** survived{unviable_str} · **{}** hollow/tampering issue(s) · **{:.2}s** (`{}`)\n\n",
+            "`{bar}` **{}/{}** mutants killed · **{}** survived{uncov_str}{unviable_str} · **{}** hollow/tampering issue(s) · **{:.2}s** (`{}`)\n\n",
             report.killed,
             report.tested,
             report.survived_count,
@@ -483,15 +546,27 @@ pub fn render_markdown(report: &RunReport) -> String {
         ));
     }
 
+    for w in &report.warnings {
+        md.push_str(&format!("> **Warning:** {w}\n\n"));
+    }
+
     if !report.survivors.is_empty() {
         md.push_str("### Surviving mutations (tests stayed green)\n\n");
-        md.push_str("| Impact | Kind | Location | Broken code |\n|---|---|---|---|\n");
+        md.push_str(
+            "| Impact | Kind | Coverage | Location | Broken code |\n|---|---|---|---|---|\n",
+        );
         for s in report.survivors.iter().take(15) {
             let orig = s.original.replace('|', "\\|").replace('`', "'");
+            let cov = match s.covered {
+                Some(false) => "not covered",
+                Some(true) => "covered",
+                None => "-",
+            };
             md.push_str(&format!(
-                "| **{}** | `{}` | `{}:{}` | `{}` |\n",
+                "| **{}** | `{}` | {} | `{}:{}` | `{}` |\n",
                 s.impact.label(),
                 s.kind.as_str(),
+                cov,
                 s.file,
                 s.line,
                 orig
@@ -553,8 +628,8 @@ pub fn render_sarif(report: &RunReport) -> String {
             "level": level,
             "message": {
                 "text": format!(
-                    "Surviving {} mutation: `{}` -> `{}` left all tests green. {}",
-                    s.kind.as_str(), s.original, s.replacement, s.hint
+                    "Surviving {} mutation [{}]: `{}` -> `{}` left all tests green. {}",
+                    s.kind.as_str(), s.key, s.original, s.replacement, s.hint
                 )
             },
             "locations": [{
@@ -627,8 +702,13 @@ pub fn render_github_annotations(report: &RunReport) -> String {
             s.impact.label()
         ));
         let file = escape_gha_prop(&s.file);
+        let cov_prefix = match s.covered {
+            Some(false) => "[not covered] ",
+            Some(true) => "[covered, unasserted] ",
+            None => "",
+        };
         let msg = escape_gha_data(&format!(
-            "Surviving {} mutation left tests green: `{}` -> `{}`. {}",
+            "{cov_prefix}Surviving {} mutation left tests green: `{}` -> `{}`. {}",
             s.kind.as_str(),
             s.original,
             s.replacement,
