@@ -13,8 +13,18 @@ In the same pass, it audits changed test files and configs for coverage theater 
 ## Install
 
 ```bash
+# Run immediately with Node (no global install needed)
+npx brakecheck
+```
+
+```bash
 # macOS / Linux (Homebrew)
 brew install btsouth/tap/brakecheck
+```
+
+```bash
+# Rust (crates.io)
+cargo install --locked brakecheck
 ```
 
 ```bash
@@ -25,11 +35,6 @@ curl -fsSL https://raw.githubusercontent.com/btsouth/brakecheck/main/scripts/ins
 ```powershell
 # Windows PowerShell (prebuilt binary)
 irm https://raw.githubusercontent.com/btsouth/brakecheck/main/scripts/install.ps1 | iex
-```
-
-```bash
-# From source (Rust toolchain)
-cargo install --locked --git https://github.com/btsouth/brakecheck
 ```
 
 ## Try it in 3 seconds
