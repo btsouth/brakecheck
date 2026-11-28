@@ -346,7 +346,7 @@ pub fn prepare_plan_for_group(
     match family {
         "js" => detect_js_plan(work_dir, project_root, &changed_files, all_tests),
         "python" => detect_python_plan(work_dir, project_root, &changed_files, all_tests),
-        "go" => prepare_go_compile_once(work_dir, project_root, &changed_files),
+        "go" => prepare_go_compile_once(work_dir, project_root, &changed_files, all_tests),
         "rust" => prepare_rust_compile_once(project_root, all_tests),
         _ => detect_python_plan(work_dir, project_root, &changed_files, all_tests),
     }
@@ -372,6 +372,23 @@ fn rel_to_project(work_dir: &Path, project_root: &Path, changed_files: &[String]
         .collect()
 }
 
+/// Walk up from `project_root` to `work_dir` to locate hoisted workspace binaries (pnpm/yarn/npm monorepos).
+fn find_hoisted_node_bin(project_root: &Path, work_dir: &Path, tool: &str) -> Option<PathBuf> {
+    let bin = bin_name(tool);
+    let mut cur = Some(project_root);
+    while let Some(dir) = cur {
+        let candidate = dir.join("node_modules/.bin").join(&bin);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+        if dir == work_dir {
+            break;
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
 fn detect_js_plan(
     work_dir: &Path,
     project_root: &Path,
@@ -379,21 +396,24 @@ fn detect_js_plan(
     all_tests: bool,
 ) -> Result<ExecPlan> {
     let pkg_raw = std::fs::read_to_string(project_root.join("package.json")).unwrap_or_default();
-    let local_vitest = project_root
-        .join("node_modules/.bin")
-        .join(bin_name("vitest"));
-    let local_jest = project_root
-        .join("node_modules/.bin")
-        .join(bin_name("jest"));
+    let root_pkg_raw = if project_root != work_dir {
+        std::fs::read_to_string(work_dir.join("package.json")).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let local_vitest = find_hoisted_node_bin(project_root, work_dir, "vitest");
+    let local_jest = find_hoisted_node_bin(project_root, work_dir, "jest");
     let rel_files = rel_to_project(work_dir, project_root, changed_files);
 
-    if local_vitest.exists() || pkg_raw.contains("\"vitest\"") {
-        let use_npx = !local_vitest.exists();
-        let prog = if local_vitest.exists() {
-            local_vitest.to_string_lossy().to_string()
-        } else {
-            bin_name("npx")
-        };
+    if local_vitest.is_some()
+        || pkg_raw.contains("\"vitest\"")
+        || root_pkg_raw.contains("\"vitest\"")
+    {
+        let use_npx = local_vitest.is_none();
+        let prog = local_vitest
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| bin_name("npx"));
 
         // `vitest related <files> --run --passWithNoTests` works across Vitest v1-v5 and traces the
         // full ESM/CJS import graph, keeping huge repos fast!
@@ -433,13 +453,12 @@ fn detect_js_plan(
         });
     }
 
-    if local_jest.exists() || pkg_raw.contains("\"jest\"") {
-        let use_npx = !local_jest.exists();
-        let prog = if local_jest.exists() {
-            local_jest.to_string_lossy().to_string()
-        } else {
-            bin_name("npx")
-        };
+    if local_jest.is_some() || pkg_raw.contains("\"jest\"") || root_pkg_raw.contains("\"jest\"") {
+        let use_npx = local_jest.is_none();
+        let prog = local_jest
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| bin_name("npx"));
         let mut args = vec!["--bail".into(), "--silent".into(), "--maxWorkers=2".into()];
         let mut label = "jest".to_string();
         if !all_tests && !rel_files.is_empty() && rel_files.len() <= 25 {
@@ -615,6 +634,72 @@ fn detect_python_plan(
         }
     }
 
+    if (project_root.join("uv.lock").exists() || _work_dir.join("uv.lock").exists())
+        && which_exists("uv")
+    {
+        let has_uv_pytest = Command::new("uv")
+            .args(["run", "--no-sync", "pytest", "--version"])
+            .current_dir(project_root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if has_uv_pytest {
+            let mut args = vec![
+                "run".into(),
+                "--no-sync".into(),
+                "pytest".into(),
+                "-q".into(),
+                "-x".into(),
+            ];
+            let label = if let Some(ref rel) = related {
+                for f in rel {
+                    args.push(f.clone());
+                }
+                format!("uv run pytest ({} matched file(s))", rel.len())
+            } else {
+                "uv run pytest".to_string()
+            };
+            return Ok(ExecPlan::Shell {
+                label,
+                program: "uv".into(),
+                args,
+                cwd: project_root.to_path_buf(),
+            });
+        }
+    }
+
+    if (project_root.join("poetry.lock").exists() || _work_dir.join("poetry.lock").exists())
+        && which_exists("poetry")
+    {
+        let has_poetry_pytest = Command::new("poetry")
+            .args(["run", "pytest", "--version"])
+            .current_dir(project_root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if has_poetry_pytest {
+            let mut args = vec!["run".into(), "pytest".into(), "-q".into(), "-x".into()];
+            let label = if let Some(ref rel) = related {
+                for f in rel {
+                    args.push(f.clone());
+                }
+                format!("poetry run pytest ({} matched file(s))", rel.len())
+            } else {
+                "poetry run pytest".to_string()
+            };
+            return Ok(ExecPlan::Shell {
+                label,
+                program: "poetry".into(),
+                args,
+                cwd: project_root.to_path_buf(),
+            });
+        }
+    }
+
     let py = if which_exists("python3") {
         "python3"
     } else {
@@ -653,7 +738,17 @@ fn prepare_go_compile_once(
     work_dir: &Path,
     project_root: &Path,
     changed_files: &[String],
+    all_tests: bool,
 ) -> Result<ExecPlan> {
+    if all_tests {
+        return Ok(ExecPlan::Shell {
+            label: "go test ./...".into(),
+            program: "go".into(),
+            args: vec!["test".into(), "-failfast".into(), "./...".into()],
+            cwd: project_root.to_path_buf(),
+        });
+    }
+
     let mut pkg_dirs: BTreeSet<String> = BTreeSet::new();
     for f in changed_files {
         let abs = work_dir.join(f);
@@ -666,7 +761,12 @@ fn prepare_go_compile_once(
         }
     }
     if pkg_dirs.is_empty() {
-        pkg_dirs.insert("./...".to_string());
+        return Ok(ExecPlan::Shell {
+            label: "go test ./...".into(),
+            program: "go".into(),
+            args: vec!["test".into(), "-failfast".into(), "./...".into()],
+            cwd: project_root.to_path_buf(),
+        });
     }
 
     let bin_dir = work_dir.join(".brakecheck/go-bins");
@@ -700,9 +800,11 @@ fn prepare_go_compile_once(
         }
     }
 
-    if binaries.is_empty() {
+    // If any changed package had no local `*_test.go` files (e.g., tests live in `./tests/` or
+    // another package that imports it), fall back to `go test ./...` so we don't miss external tests.
+    if binaries.len() < pkg_dirs.len() {
         return Ok(ExecPlan::Shell {
-            label: "go test".into(),
+            label: "go test ./...".into(),
             program: "go".into(),
             args: vec!["test".into(), "-failfast".into(), "./...".into()],
             cwd: project_root.to_path_buf(),
@@ -831,6 +933,37 @@ pub fn run_mutants(
             plan.label(),
             tail.trim()
         );
+    }
+
+    // Fast path: if the test runner itself explicitly reported 0 tests executed (e.g. vitest/jest
+    // `--passWithNoTests` or python unittest), don't waste time running N mutants against 0 tests!
+    if base_out.contains("No test files found")
+        || base_out.contains("No tests found, exiting with code 0")
+        || base_out.contains("Ran 0 tests")
+    {
+        eprintln!(
+            "brakecheck: note: 0 matching tests ran for {} ({} mutant(s) survived immediately; pass --all-tests to run the full suite)",
+            plan.label(),
+            mutants.len()
+        );
+        let mut outcomes: Vec<MutantOutcome> = mutants
+            .iter()
+            .map(|m| MutantOutcome {
+                id: m.id,
+                file: m.file.clone(),
+                line: m.line,
+                column: m.column,
+                kind: m.kind,
+                impact: m.impact,
+                original: m.original.clone(),
+                replacement: m.display_replacement.clone(),
+                hint: m.hint.clone(),
+                status: MutantStatus::Survived,
+                duration_ms: 0,
+            })
+            .collect();
+        outcomes.sort_by_key(|o| (o.impact, o.id));
+        return Ok((base_ms, outcomes));
     }
 
     let timeout_ms = ((base_ms as f64) * timeout_factor)

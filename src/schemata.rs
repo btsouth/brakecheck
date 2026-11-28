@@ -449,7 +449,7 @@ fn wrap_expr_chain(lang: LanguageId, go_helper: &str, orig: &str, group: &[&Muta
             let mut acc = format!("({orig})");
             for m in group.iter().rev() {
                 acc = format!(
-                    "(globalThis.process?.env?.{ENV_VAR}===\"{}\"?({}):{acc})",
+                    "((globalThis.process?.env?.{ENV_VAR}??globalThis.Deno?.env?.get?.(\"{ENV_VAR}\"))===\"{}\"?({}):{acc})",
                     m.id, m.replacement
                 );
             }
@@ -581,7 +581,7 @@ pub fn instrument_source(
                     | LanguageId::Jsx => {
                         // Outer `{ ... }` prevents dangling-else capture in `if (x) foo(); else bar();`!
                         format!(
-                            "{{ if (globalThis.process?.env?.{ENV_VAR} !== \"{}\") {{ {orig} }} }}",
+                            "{{ if ((globalThis.process?.env?.{ENV_VAR}??globalThis.Deno?.env?.get?.(\"{ENV_VAR}\")) !== \"{}\") {{ {orig} }} }}",
                             m.id
                         )
                     }
@@ -781,7 +781,7 @@ mod tests {
         };
         let inst = instrument_source("a.js", LanguageId::JavaScript, src, &[m]);
         assert!(inst.contains(
-            "if (x) { if (globalThis.process?.env?.__BC_M !== \"1\") { foo(); } } else bar();"
+            "if (x) { if ((globalThis.process?.env?.__BC_M??globalThis.Deno?.env?.get?.(\"__BC_M\")) !== \"1\") { foo(); } } else bar();"
         ));
     }
 
@@ -825,8 +825,8 @@ mod tests {
             hint: String::new(),
         };
         let inst = instrument_source("a.ts", LanguageId::TypeScript, src, &[m1, m2]);
-        assert!(inst.contains("__BC_M !== \"1\""));
-        assert!(inst.contains("__BC_M===\"2\"?((a > b)):(a >= b)"));
+        assert!(inst.contains("__BC_M??globalThis.Deno?.env?.get?.(\"__BC_M\")) !== \"1\""));
+        assert!(inst.contains("__BC_M??globalThis.Deno?.env?.get?.(\"__BC_M\"))===\"2\"?((a > b)):(a >= b)"));
     }
 
     #[cfg(unix)]

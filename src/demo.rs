@@ -95,6 +95,8 @@ class TestRefunds(unittest.TestCase):
         min_timeout_ms: 4000,
         baseline_timeout_secs: 60,
         format: OutputFormat::Terminal,
+        output_path: None,
+        github_annotations: false,
         use_color,
         show_all: true,
         isolated: false,

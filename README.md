@@ -13,7 +13,12 @@ In the same pass, it audits changed test files and configs for coverage theater 
 ## Install
 
 ```bash
-# macOS / Linux (prebuilt binary)
+# macOS / Linux (Homebrew)
+brew install btsouth/tap/brakecheck
+```
+
+```bash
+# macOS / Linux (prebuilt static binary)
 curl -fsSL https://raw.githubusercontent.com/btsouth/brakecheck/main/scripts/install.sh | bash
 ```
 
@@ -50,25 +55,33 @@ brakecheck main...HEAD --fail-under 80 --fail-on-hollow
 # Audit specific critical files directly (no git diff needed)
 brakecheck --files src/auth.ts,src/billing.ts
 
-# Output Markdown for a PR comment or SARIF for GitHub Code Scanning
-brakecheck main...HEAD --format markdown
-brakecheck main...HEAD --format sarif > brakecheck.sarif
+# Output Markdown, SARIF, or GitHub Actions inline diff annotations
+brakecheck main...HEAD --format markdown -o brakecheck-report.md --github-annotations
+brakecheck main...HEAD --format sarif -o brakecheck.sarif
 
 # Run the entire test suite instead of targeting affected tests/crates
 brakecheck --all-tests
 ```
 
-## Connect to coding agents (MCP + Agent Skill)
+## Connect to coding agents (Claude Code Stop Hook + MCP + Skill)
 
-`brakecheck mcp` runs a stdio JSON-RPC 2.0 MCP server exposing `verify_diff_tests` and `audit_tests`, so Claude Code, Codex, Cursor, OpenCode, and T3 Code can check their own tests and kill surviving mutants before saying "done".
+The fastest way to make coding agents prove their tests before saying "done":
 
 ```bash
-# Print MCP config JSON
-brakecheck init --mcp
+# Install a Claude Code Stop hook that blocks finishing while critical mutants survive
+brakecheck init --claude-hook
+
+# Install a git pre-push hook for local repos
+brakecheck init --pre-push
 
 # Write .agents/skills/brakecheck/SKILL.md so coding agents know the loop
 brakecheck init --skill
+
+# Print MCP server config JSON (Claude Code, Codex, Cursor, OpenCode, T3 Code)
+brakecheck init --mcp
 ```
+
+`brakecheck mcp` runs a stdio JSON-RPC 2.0 MCP server exposing `verify_diff_tests` and `audit_tests`.
 
 ```json
 {
@@ -101,7 +114,7 @@ Add `// brakecheck:ignore-file` (or `# brakecheck:ignore-file`) near the top of 
 
 - **Diff-scoped Tree-sitter AST:** Parses TS/TSX/JS/JSX, Python, Go, and Rust natively. Skips comments, imports, type annotations, logger/tracing calls, `const fn` / `#![no_std]`, and platform `cfg!(...)` guards.
 - **High-impact mutations plus boundary/logic flips:** Guard deletions (`if (!auth) return 403`), side-effect call deletions, return-value corruptions, branch forcing, boundary/equality/logic flips, and React JSX prop flips. Same-span and nested mutants coexist in a single schemata pass.
-- **Compile-once schemata + affected-test targeting:** Instruments changed files once behind `__BC_M`. Uses `vitest related`, `jest --findRelatedTests`, matched `pytest` files, `go test -c` per package, and `cargo test --no-run -p <crate>` so large repos stay fast.
+- **Compile-once schemata + affected-test targeting:** Instruments changed files once behind `__BC_M`. Resolves hoisted monorepo binaries, `vitest related`, `jest --findRelatedTests`, `uv` / `poetry` / matched `pytest` files, `go test -c` per package (with external-test `./...` fallback), and `cargo test --no-run -p <crate>` so large repos stay fast. Short-circuits immediately when 0 matching tests run.
 - **Automatic compile-error quarantine:** If an edge-case mutant breaks compilation or strict type-checking while uninstrumented code passes, `brakecheck` bisects and marks only the unviable mutant as `unviable` instead of aborting the run.
 - **Crash-safe in-place restore:** Acquires `.brakecheck/lock`, saves backups with SHA-256 hashes in `.brakecheck/journal.json`, preserves executable file permissions, restores atomically on normal exit, panic, `SIGINT`, `SIGTERM`, and `SIGHUP`, and refuses to clobber files edited externally mid-run. Pass `--isolated` to use a temp shadow workspace instead.
 
@@ -120,6 +133,8 @@ Add `// brakecheck:ignore-file` (or `# brakecheck:ignore-file`) near the top of 
 ```bash
 brakecheck init --github-action
 ```
+
+Posts a Markdown PR summary comment and emits inline `::error` / `::warning` annotations directly on the changed lines in the PR diff.
 
 ## Configuration (`.brakecheck.toml`)
 

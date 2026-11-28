@@ -78,6 +78,14 @@ pub struct Cli {
     #[arg(short = 'f', long, value_enum, default_value_t = OutputFormat::Terminal)]
     pub format: OutputFormat,
 
+    /// Write formatted report to a file instead of stdout
+    #[arg(short = 'o', long, value_name = "PATH")]
+    pub output: Option<PathBuf>,
+
+    /// Emit GitHub Actions inline diff annotations (::error / ::warning) for survivors and findings
+    #[arg(long)]
+    pub github_annotations: bool,
+
     /// Disable ANSI color output (also respects NO_COLOR and non-TTY stdout)
     #[arg(long)]
     pub no_color: bool,
@@ -117,6 +125,12 @@ pub enum Commands {
         /// Write .agents/skills/brakecheck/SKILL.md for coding agents
         #[arg(long)]
         skill: bool,
+        /// Install a Claude Code Stop hook (.claude/hooks/brakecheck-stop.sh + .claude/settings.json)
+        #[arg(long)]
+        claude_hook: bool,
+        /// Install a git pre-push hook (.git/hooks/pre-push)
+        #[arg(long)]
+        pre_push: bool,
         /// Overwrite existing files if they already exist
         #[arg(long)]
         force: bool,
@@ -140,6 +154,7 @@ pub enum OutputFormat {
     Json,
     Markdown,
     Sarif,
+    Github,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -190,6 +205,8 @@ pub struct RunOptions {
     pub min_timeout_ms: u64,
     pub baseline_timeout_secs: u64,
     pub format: OutputFormat,
+    pub output_path: Option<PathBuf>,
+    pub github_annotations: bool,
     pub use_color: bool,
     pub show_all: bool,
     pub isolated: bool,
@@ -291,6 +308,8 @@ impl RunOptions {
                 .or(fc.baseline_timeout_secs)
                 .unwrap_or(120),
             format: cli.format,
+            output_path: cli.output.clone(),
+            github_annotations: cli.github_annotations,
             use_color,
             show_all: cli.all,
             isolated: cli.isolated || fc.isolated.unwrap_or(false),
@@ -342,6 +361,8 @@ impl RunOptions {
             min_timeout_ms: fc.min_timeout_ms.unwrap_or(4000),
             baseline_timeout_secs: fc.baseline_timeout_secs.unwrap_or(120),
             format: OutputFormat::Json,
+            output_path: None,
+            github_annotations: false,
             use_color: false,
             show_all: true,
             isolated: fc.isolated.unwrap_or(false),

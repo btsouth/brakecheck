@@ -1,6 +1,8 @@
 use anyhow::Result;
 use brakecheck::config::{Cli, Commands, OutputFormat, RunOptions};
-use brakecheck::report::{render_json, render_markdown, render_sarif, render_terminal};
+use brakecheck::report::{
+    render_github_annotations, render_json, render_markdown, render_sarif, render_terminal,
+};
 use clap::Parser;
 use std::process::ExitCode;
 
@@ -37,6 +39,8 @@ fn run() -> Result<ExitCode> {
                 mcp,
                 config,
                 skill,
+                claude_hook,
+                pre_push,
                 force,
             } => {
                 brakecheck::init::run_init(
@@ -45,6 +49,8 @@ fn run() -> Result<ExitCode> {
                     *mcp,
                     *config,
                     *skill,
+                    *claude_hook,
+                    *pre_push,
                     *force,
                 )?;
                 return Ok(ExitCode::SUCCESS);
@@ -90,8 +96,28 @@ fn run() -> Result<ExitCode> {
         OutputFormat::Json => render_json(&report),
         OutputFormat::Markdown => render_markdown(&report),
         OutputFormat::Sarif => render_sarif(&report),
+        OutputFormat::Github => render_github_annotations(&report),
     };
-    print!("{rendered}");
+
+    if let Some(ref out_path) = opts.output_path {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(out_path, &rendered)?;
+    } else {
+        print!("{rendered}");
+    }
+
+    if opts.github_annotations && opts.format != OutputFormat::Github {
+        let annotations = render_github_annotations(&report);
+        if opts.output_path.is_some() {
+            print!("{annotations}");
+        } else {
+            eprint!("{annotations}");
+        }
+    }
 
     if report.gate_passed {
         Ok(ExitCode::SUCCESS)

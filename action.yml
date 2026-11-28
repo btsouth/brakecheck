@@ -29,6 +29,10 @@ inputs:
     description: "Post a Markdown summary comment on the pull request"
     required: false
     default: "true"
+  annotations:
+    description: "Emit inline GitHub Actions annotations on surviving mutants and test-integrity findings"
+    required: false
+    default: "true"
   version:
     description: "Release tag to download (defaults to action ref when tagged, else builds from source)"
     required: false
@@ -116,8 +120,9 @@ runs:
         BC_FAIL_ON_HOLLOW: ${{ inputs.fail-on-hollow }}
         BC_CMD: ${{ inputs.cmd }}
         BC_ALL_TESTS: ${{ inputs.all-tests }}
+        BC_ANNOTATIONS: ${{ inputs.annotations }}
       run: |
-        ARGS=(--format markdown --max-mutants "$BC_MAX_MUTANTS")
+        ARGS=(--format markdown -o brakecheck-report.md --max-mutants "$BC_MAX_MUTANTS")
         if [ -n "$BC_RANGE" ]; then
           ARGS=("$BC_RANGE" "${ARGS[@]}")
         fi
@@ -130,11 +135,14 @@ runs:
         if [ "$BC_ALL_TESTS" = "true" ]; then
           ARGS+=(--all-tests)
         fi
+        if [ "$BC_ANNOTATIONS" = "true" ]; then
+          ARGS+=(--github-annotations)
+        fi
         if [ -n "$BC_CMD" ]; then
           ARGS+=(--cmd "$BC_CMD")
         fi
         set +e
-        brakecheck "${ARGS[@]}" > brakecheck-report.md
+        brakecheck "${ARGS[@]}"
         EXIT_CODE=$?
         set -e
         if [ -s brakecheck-report.md ]; then

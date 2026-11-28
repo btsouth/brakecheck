@@ -602,3 +602,55 @@ pub fn render_sarif(report: &RunReport) -> String {
 
     serde_json::to_string_pretty(&sarif).unwrap_or_else(|_| "{}".to_string())
 }
+
+fn escape_gha_data(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
+}
+
+fn escape_gha_prop(s: &str) -> String {
+    escape_gha_data(s)
+        .replace(':', "%3A")
+        .replace(',', "%2C")
+}
+
+/// Render GitHub Actions workflow commands (`::error` / `::warning`) that appear inline on PR diffs.
+pub fn render_github_annotations(report: &RunReport) -> String {
+    let mut out = String::new();
+    for s in &report.survivors {
+        let level = match s.impact {
+            Impact::Critical => "error",
+            Impact::High | Impact::Medium => "warning",
+        };
+        let title = escape_gha_prop(&format!("brakecheck: {} ({})", s.kind.as_str(), s.impact.label()));
+        let file = escape_gha_prop(&s.file);
+        let msg = escape_gha_data(&format!(
+            "Surviving {} mutation left tests green: `{}` -> `{}`. {}",
+            s.kind.as_str(),
+            s.original,
+            s.replacement,
+            s.hint
+        ));
+        out.push_str(&format!(
+            "::{level} file={file},line={},col={},title={title}::{msg}\n",
+            s.line, s.column
+        ));
+    }
+
+    for h in &report.hollow_findings {
+        let level = match h.severity {
+            FindingSeverity::High => "error",
+            FindingSeverity::Medium | FindingSeverity::Low => "warning",
+        };
+        let title = escape_gha_prop(&format!("brakecheck: {}", h.kind.as_str()));
+        let file = escape_gha_prop(&h.file);
+        let msg = escape_gha_data(&format!("{} - {} {}", h.test_name, h.detail, h.hint));
+        out.push_str(&format!(
+            "::{level} file={file},line={},title={title}::{msg}\n",
+            h.line
+        ));
+    }
+
+    out
+}

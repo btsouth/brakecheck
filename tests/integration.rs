@@ -1000,6 +1000,204 @@ fn suppression_and_config_tampering_are_flagged_m5() {
 }
 
 #[test]
+fn init_claude_hook_merges_settings_and_pre_push_installs_hook() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q"]);
+    std::fs::create_dir_all(root.join(".claude")).unwrap();
+    std::fs::write(
+        root.join(".claude/settings.json"),
+        r#"{"permissions":{"allow":["Bash(git status)"]}}"#,
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "init",
+            "--claude-hook",
+            "--pre-push",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(root.join(".claude/hooks/brakecheck-stop.sh").exists());
+    assert!(root.join(".git/hooks/pre-push").exists());
+
+    let settings: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join(".claude/settings.json")).unwrap())
+            .unwrap();
+    // Existing settings preserved!
+    assert_eq!(settings["permissions"]["allow"][0], "Bash(git status)");
+    assert_eq!(settings["hooks"]["Stop"].as_array().unwrap().len(), 1);
+
+    // Re-running with --force must not duplicate the Stop hook entry
+    let out2 = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "init",
+            "--claude-hook",
+            "--force",
+        ])
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+    let settings2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join(".claude/settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(settings2["hooks"]["Stop"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn output_file_and_github_annotations_emit_inline_commands() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(root.join("pkg/__init__.py"), "").unwrap();
+    std::fs::write(
+        root.join("pkg/gate.py"),
+        "def allow(x):\n    if x < 0:\n        return False\n    return True\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/test_gate.py"),
+        "import unittest\nfrom pkg.gate import allow\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(allow(5))\n",
+    )
+    .unwrap();
+
+    let md_file = root.join("report.md");
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "pkg/gate.py",
+            "--format",
+            "markdown",
+            "-o",
+            md_file.to_str().unwrap(),
+            "--github-annotations",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let md = std::fs::read_to_string(&md_file).unwrap();
+    assert!(md.contains("## brakecheck"));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("::error file=pkg/gate.py,line=2,"),
+        "stdout:\n{stdout}"
+    );
+}
+
+#[test]
+fn zero_matching_tests_short_circuits_immediately() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join("app.py"),
+        "def f(x):\n    if x < 0:\n        return 0\n    if x > 10:\n        return 10\n    return x\n",
+    )
+    .unwrap();
+
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    let cmd = format!("{py} -c \"print('No test files found, exiting with code 0')\"");
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "app.py",
+            "--cmd",
+            &cmd,
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(report["survived_count"].as_u64().unwrap() >= 2);
+    assert_eq!(report["killed"].as_u64().unwrap(), 0);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("0 matching tests ran"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn go_external_test_package_falls_back_to_module_tests() {
+    let has_go = StdCmd::new("go")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_go {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("pkg/calc")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(root.join("go.mod"), "module example.com/ext\n\ngo 1.21\n").unwrap();
+    std::fs::write(
+        root.join("pkg/calc/calc.go"),
+        "package calc\n\nfunc Clamp(x int) int {\n\tif x < 0 {\n\t\treturn 0\n\t}\n\treturn x\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/calc_test.go"),
+        "package tests\n\nimport (\n\t\"testing\"\n\t\"example.com/ext/pkg/calc\"\n)\n\nfunc TestClampNeg(t *testing.T) {\n\tif got := calc.Clamp(-5); got != 0 {\n\t\tt.Fatalf(\"got %d\", got)\n\t}\n\tif got := calc.Clamp(5); got != 5 {\n\t\tt.Fatalf(\"got %d\", got)\n\t}\n}\n",
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "pkg/calc/calc.go",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["runner"].as_str().unwrap(), "go test ./...");
+    assert!(
+        report["killed"].as_u64().unwrap() >= 1,
+        "external Go test should kill the guard mutant! report: {report}"
+    );
+}
+
+#[test]
 fn rust_compile_error_quarantine_isolates_unviable_mutant() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
