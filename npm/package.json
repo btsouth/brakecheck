@@ -5,7 +5,7 @@
   "license": "MIT",
   "type": "module",
   "bin": {
-    "brakecheck": "./bin/brakecheck.mjs"
+    "brakecheck": "bin/brakecheck.mjs"
   },
   "files": [
     "bin/"
@@ -15,7 +15,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/btsouth/brakecheck.git",
+    "url": "git+https://github.com/btsouth/brakecheck.git",
     "directory": "npm"
   },
   "keywords": [
