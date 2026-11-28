@@ -417,7 +417,8 @@ fn detect_js_plan(
         .join(bin_name("jest"))
         .exists();
 
-    let pkg_declares_vp = own_vp || pkg_raw.contains("\"vite-plus\"") || pkg_raw.contains("vp test");
+    let pkg_declares_vp =
+        own_vp || pkg_raw.contains("\"vite-plus\"") || pkg_raw.contains("vp test");
     let pkg_declares_vitest = own_vitest || pkg_raw.contains("\"vitest\"");
     let pkg_declares_jest = own_jest || pkg_raw.contains("\"jest\"");
 
