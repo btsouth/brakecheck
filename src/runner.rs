@@ -404,6 +404,10 @@ fn detect_js_plan(
         String::new()
     };
 
+    let own_vp = project_root
+        .join("node_modules/.bin")
+        .join(bin_name("vp"))
+        .exists();
     let own_vitest = project_root
         .join("node_modules/.bin")
         .join(bin_name("vitest"))
@@ -413,15 +417,22 @@ fn detect_js_plan(
         .join(bin_name("jest"))
         .exists();
 
+    let pkg_declares_vp = own_vp || pkg_raw.contains("\"vite-plus\"") || pkg_raw.contains("vp test");
     let pkg_declares_vitest = own_vitest || pkg_raw.contains("\"vitest\"");
     let pkg_declares_jest = own_jest || pkg_raw.contains("\"jest\"");
 
     // Package's own declared runner always wins in mixed monorepos; only fall back to root
-    // workspace detection when the package declares neither Vitest nor Jest.
-    let chosen_runner = if pkg_declares_vitest {
+    // workspace detection when the package declares none of vite-plus, Vitest, or Jest.
+    let chosen_runner = if pkg_declares_vp {
+        Some("vp")
+    } else if pkg_declares_vitest {
         Some("vitest")
     } else if pkg_declares_jest {
         Some("jest")
+    } else if root_pkg_raw.contains("\"vite-plus\"")
+        || find_hoisted_node_bin(project_root, work_dir, "vp").is_some()
+    {
+        Some("vp")
     } else if root_pkg_raw.contains("\"vitest\"")
         || find_hoisted_node_bin(project_root, work_dir, "vitest").is_some()
     {
@@ -435,6 +446,58 @@ fn detect_js_plan(
     };
 
     let rel_files = rel_to_project(work_dir, project_root, changed_files);
+
+    if chosen_runner == Some("vp") {
+        let local_vp = find_hoisted_node_bin(project_root, work_dir, "vp");
+        let use_npx = local_vp.is_none();
+        let prog = local_vp
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| bin_name("npx"));
+
+        let (mut args, label, zero_fast) =
+            if !all_tests && !rel_files.is_empty() && rel_files.len() <= 25 {
+                let mut a = vec!["test".to_string(), "related".to_string()];
+                for f in &rel_files {
+                    a.push(f.clone());
+                }
+                a.extend([
+                    "--run".into(),
+                    "--reporter=dot".into(),
+                    "--bail=1".into(),
+                    "--maxWorkers=2".into(),
+                    "--passWithNoTests".into(),
+                ]);
+                (
+                    a,
+                    format!("vp test related ({} file(s))", rel_files.len()),
+                    true,
+                )
+            } else {
+                (
+                    vec![
+                        "test".into(),
+                        "run".into(),
+                        "--reporter=dot".into(),
+                        "--bail=1".into(),
+                        "--maxWorkers=2".into(),
+                    ],
+                    "vp test".to_string(),
+                    false,
+                )
+            };
+
+        if use_npx {
+            args.insert(0, "vite-plus".into());
+        }
+        return Ok(ExecPlan::Shell {
+            label,
+            program: prog,
+            args,
+            cwd: project_root.to_path_buf(),
+            allow_zero_test_fast_path: zero_fast,
+        });
+    }
 
     if chosen_runner == Some("vitest") {
         let local_vitest = find_hoisted_node_bin(project_root, work_dir, "vitest");
@@ -1147,6 +1210,44 @@ mod tests {
                 program.contains("node_modules"),
                 "expected hoisted jest bin, got {program}"
             );
+        } else {
+            panic!("expected Shell plan");
+        }
+    }
+
+    #[test]
+    fn vite_plus_monorepo_detects_hoisted_vp_test_related() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+        std::fs::write(root.join("node_modules/.bin").join(bin_name("vp")), "").unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"devDependencies":{"vite-plus":"^1.8.0"}}"#,
+        )
+        .unwrap();
+
+        let pkg = root.join("apps/server");
+        std::fs::create_dir_all(pkg.join("src")).unwrap();
+        std::fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"server","scripts":{"test":"vp test run"},"devDependencies":{"vite-plus":"catalog:"}}"#,
+        )
+        .unwrap();
+        std::fs::write(pkg.join("src/app.ts"), "export const ok = true;\n").unwrap();
+
+        let plan =
+            detect_js_plan(root, &pkg, &["apps/server/src/app.ts".to_string()], false).unwrap();
+        assert!(
+            plan.label().starts_with("vp test related"),
+            "expected vp test related, got {}",
+            plan.label()
+        );
+        if let ExecPlan::Shell { program, args, .. } = plan {
+            assert!(program.contains("node_modules"));
+            assert_eq!(args[0], "test");
+            assert_eq!(args[1], "related");
+            assert_eq!(args[2], "src/app.ts");
         } else {
             panic!("expected Shell plan");
         }
