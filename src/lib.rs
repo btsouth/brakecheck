@@ -246,7 +246,7 @@ fn bisect_viable_mutants(
             family,
             proj_root,
             subset,
-            opts.cmd.as_deref(),
+            &opts.cmds,
             opts.all_tests,
         ) {
             Ok(plan) => {
@@ -435,7 +435,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         work_dir = opts.repo_dir.clone();
     }
 
-    let groups = runner::partition_mutant_groups(&work_dir, &selected, opts.cmd.as_deref());
+    let groups = runner::partition_mutant_groups(&work_dir, &selected, &opts.cmds);
     let mut all_outcomes = Vec::with_capacity(selected.len());
     let mut runner_labels = Vec::new();
     let mut total_baseline_ms = 0u64;
@@ -448,7 +448,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             &family,
             &proj_root,
             &group_mutants,
-            opts.cmd.as_deref(),
+            &opts.cmds,
             opts.all_tests,
         )
         .and_then(|plan| {
@@ -479,7 +479,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                     &family,
                     &proj_root,
                     &group_mutants,
-                    opts.cmd.as_deref(),
+                    &opts.cmds,
                     opts.all_tests,
                 );
                 let (uninstrumented_ok, clean_label) = match clean_plan {
@@ -534,7 +534,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                         &family,
                         &proj_root,
                         &viable,
-                        opts.cmd.as_deref(),
+                        &opts.cmds,
                         opts.all_tests,
                     )?;
                     runner_labels.push(plan2.label().to_string());

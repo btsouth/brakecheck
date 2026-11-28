@@ -1222,6 +1222,148 @@ fn go_external_test_package_falls_back_to_module_tests() {
 }
 
 #[test]
+fn tiered_multi_cmd_fails_fast_and_browser_globalthis_activates_mutants() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/chapter.mjs"),
+        "\
+export function openChapter(heading, key) {
+  if (key !== 'Enter') return false;
+  heading.focus();
+  return true;
+}
+",
+    )
+    .unwrap();
+    // Simulate:
+    // 1. Fast unit test (kills guard-delete on `key !== 'Enter'`, misses `heading.focus()`).
+    // 2. Browser/Playwright-style test where `globalThis.process` is absent and `globalThis.__BC_M`
+    //    is bridged in (catches `heading.focus()` deletion!). Also logs invocations to prove step 2
+    //    is SKIPPED for mutants already killed by step 1!
+    std::fs::write(
+        root.join("unit.mjs"),
+        "\
+import { openChapter } from './src/chapter.mjs';
+const noop = { focus() {} };
+if (openChapter(noop, 'Escape') !== false) process.exit(1);
+if (openChapter(noop, 'Enter') !== true) process.exit(1);
+",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("e2e.mjs"),
+        "\
+import fs from 'node:fs';
+const active = process.env.__BC_M;
+fs.appendFileSync('e2e-runs.log', (active || 'baseline') + '\\n');
+// Simulate real browser runtime where `globalThis.process` is undefined and `window.__BC_M` is injected
+const savedProcess = globalThis.process;
+if (active) globalThis.__BC_M = active;
+delete globalThis.process;
+const { openChapter } = await import('./src/chapter.mjs?m=' + (active || '0'));
+let focused = false;
+const ok = openChapter({ focus() { focused = true; } }, 'Enter');
+globalThis.process = savedProcess;
+if (!ok || !focused) process.exit(1);
+",
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "src/chapter.mjs",
+            "--cmd",
+            "node unit.mjs",
+            "--cmd",
+            "node e2e.mjs",
+            "--workers",
+            "1",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["survived_count"].as_u64().unwrap(),
+        0,
+        "tiered unit + browser globalThis.__BC_M must kill every mutant including focus()! report: {report}"
+    );
+    assert!(report["runner"].as_str().unwrap().contains("->"));
+
+    let e2e_runs: Vec<String> = std::fs::read_to_string(root.join("e2e-runs.log"))
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    let total_tested = report["tested"].as_u64().unwrap() as usize;
+    // Baseline + only the mutants that survived `unit.mjs` (strictly fewer than 1 + total_tested)!
+    assert!(
+        e2e_runs.len() < 1 + total_tested,
+        "step 2 (e2e) should have skipped mutants killed by step 1! runs={e2e_runs:?}, tested={total_tested}"
+    );
+}
+
+#[test]
+fn playwright_fixme_and_effect_vitest_hollow_tests_are_caught() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(
+        root.join("tests/app.spec.ts"),
+        "test('opens chapter', async () => { expect(1).toBe(1); });\n",
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    std::fs::write(
+        root.join("tests/app.spec.ts"),
+        "\
+test.fixme('opens chapter', async () => { expect(1).toBe(1); });
+it.effect('hollow effect test', () => { doSomething(); });
+",
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--fail-on-hollow",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let findings = report["hollow_findings"].as_array().unwrap();
+    assert!(
+        findings.iter().any(|f| f["kind"] == "test-skipped"),
+        "test.fixme not flagged: {findings:?}"
+    );
+    assert!(
+        findings.iter().any(|f| f["kind"] == "zero-assertions"),
+        "it.effect zero-assertions not flagged: {findings:?}"
+    );
+}
+
+#[test]
 fn rust_compile_error_quarantine_isolates_unviable_mutant() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

@@ -446,10 +446,10 @@ fn go_after_package_offset(source: &str) -> Option<usize> {
 fn js_env_expr(lang: LanguageId) -> String {
     match lang {
         LanguageId::TypeScript | LanguageId::Tsx => format!(
-            "((globalThis as any).process?.env?.{ENV_VAR}??(globalThis as any).Deno?.env?.get?.(\"{ENV_VAR}\"))"
+            "((globalThis as any).{ENV_VAR}??(globalThis as any).process?.env?.{ENV_VAR}??(globalThis as any).Deno?.env?.get?.(\"{ENV_VAR}\"))"
         ),
         _ => format!(
-            "(globalThis.process?.env?.{ENV_VAR}??globalThis.Deno?.env?.get?.(\"{ENV_VAR}\"))"
+            "(globalThis.{ENV_VAR}??globalThis.process?.env?.{ENV_VAR}??globalThis.Deno?.env?.get?.(\"{ENV_VAR}\"))"
         ),
     }
 }
@@ -788,7 +788,7 @@ mod tests {
         };
         let inst = instrument_source("a.js", LanguageId::JavaScript, src, &[m]);
         assert!(inst.contains(
-            "if (x) { if ((globalThis.process?.env?.__BC_M??globalThis.Deno?.env?.get?.(\"__BC_M\")) !== \"1\") { foo(); } } else bar();"
+            "if (x) { if ((globalThis.__BC_M??globalThis.process?.env?.__BC_M??globalThis.Deno?.env?.get?.(\"__BC_M\")) !== \"1\") { foo(); } } else bar();"
         ));
     }
 

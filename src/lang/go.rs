@@ -308,18 +308,17 @@ pub fn audit_hollow_tests(
             && let Some(f) = node.child_by_field_name("function")
         {
             let ft = node_text(f, source);
-            let is_testing_t =
-                (ft.starts_with("t.") || ft.starts_with("b.") || ft.starts_with("tb."))
-                    && (ft.ends_with(".Error")
-                        || ft.ends_with(".Errorf")
-                        || ft.ends_with(".Fatal")
-                        || ft.ends_with(".Fatalf")
-                        || ft.ends_with(".Fail")
-                        || ft.ends_with(".FailNow"));
+            let is_testing_t = ft.ends_with(".Error")
+                || ft.ends_with(".Errorf")
+                || ft.ends_with(".Fatal")
+                || ft.ends_with(".Fatalf")
+                || ft.ends_with(".Fail")
+                || ft.ends_with(".FailNow");
             if is_testing_t
                 || ft.starts_with("assert.")
                 || ft.starts_with("require.")
                 || ft.starts_with("is.")
+                || ft == "Expect"
                 || ft == "panic"
             {
                 return true;

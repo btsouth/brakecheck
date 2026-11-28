@@ -50,9 +50,9 @@ pub struct Cli {
     #[arg(long)]
     pub fail_on_hollow: bool,
 
-    /// Override the test command (e.g. "python3 -m pytest -q" or "npx vitest run")
+    /// Override the test command (repeatable for tiered fail-fast suites, e.g. Vitest then Playwright)
     #[arg(long)]
-    pub cmd: Option<String>,
+    pub cmd: Vec<String>,
 
     /// Run the full test suite instead of targeting affected test files/crates
     #[arg(long)]
@@ -166,6 +166,8 @@ pub struct FileConfig {
     pub fail_under: Option<f64>,
     pub fail_on_hollow: Option<bool>,
     pub cmd: Option<String>,
+    #[serde(default)]
+    pub cmds: Vec<String>,
     pub all_tests: Option<bool>,
     pub timeout_factor: Option<f64>,
     pub min_timeout_ms: Option<u64>,
@@ -198,7 +200,7 @@ pub struct RunOptions {
     pub workers: usize,
     pub fail_under: Option<f64>,
     pub fail_on_hollow: bool,
-    pub cmd: Option<String>,
+    pub cmds: Vec<String>,
     pub all_tests: bool,
     pub dry_run: bool,
     pub timeout_factor: f64,
@@ -288,6 +290,14 @@ impl RunOptions {
         let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
         let use_color = !cli.no_color && !no_color_env && is_tty && cli.output.is_none();
 
+        let cmds = if !cli.cmd.is_empty() {
+            cli.cmd.clone()
+        } else if !fc.cmds.is_empty() {
+            fc.cmds
+        } else {
+            fc.cmd.into_iter().collect()
+        };
+
         Ok(Self {
             repo_dir: repo_root,
             range: cli.range.clone().or(config_range),
@@ -298,7 +308,7 @@ impl RunOptions {
             workers,
             fail_under: cli.fail_under.or(fc.fail_under),
             fail_on_hollow: cli.fail_on_hollow || fc.fail_on_hollow.unwrap_or(false),
-            cmd: cli.cmd.clone().or(fc.cmd),
+            cmds,
             all_tests: cli.all_tests || fc.all_tests.unwrap_or(false),
             dry_run: cli.dry_run,
             timeout_factor: cli.timeout_factor.or(fc.timeout_factor).unwrap_or(5.0),
@@ -344,6 +354,14 @@ impl RunOptions {
             }
         });
 
+        let cmds = if let Some(c) = cmd {
+            vec![c]
+        } else if !fc.cmds.is_empty() {
+            fc.cmds
+        } else {
+            fc.cmd.into_iter().collect()
+        };
+
         Ok(Self {
             repo_dir: repo_root,
             range: range.or(config_range),
@@ -354,7 +372,7 @@ impl RunOptions {
             workers: fc.workers.unwrap_or(default_workers).max(1),
             fail_under: fail_under.or(fc.fail_under),
             fail_on_hollow: fc.fail_on_hollow.unwrap_or(false),
-            cmd: cmd.or(fc.cmd),
+            cmds,
             all_tests: fc.all_tests.unwrap_or(false),
             dry_run,
             timeout_factor: fc.timeout_factor.unwrap_or(5.0),

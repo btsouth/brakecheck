@@ -546,7 +546,7 @@ pub fn audit_hollow_tests(
             && let Some(func) = node.child_by_field_name("function")
         {
             let fn_txt = node_text(func, source);
-            if fn_txt == "expect" || fn_txt == "expect.soft" {
+            if matches!(fn_txt, "expect" | "expect.soft" | "expect.poll" | "expectTypeOf") {
                 *expect_count += 1;
                 let mut matcher = String::new();
                 let mut cur = node.parent();
@@ -612,6 +612,11 @@ pub fn audit_hollow_tests(
                     | "test.concurrent"
                     | "it.sequential"
                     | "test.sequential"
+                    | "it.effect"
+                    | "it.live"
+                    | "it.scoped"
+                    | "it.scopedLive"
+                    | "test.effect"
             ) || fname.starts_with("it.each(")
                 || fname.starts_with("test.each(");
             if is_test_call

@@ -88,7 +88,7 @@ class TestRefunds(unittest.TestCase):
         workers: 4,
         fail_under: Some(80.0),
         fail_on_hollow: true,
-        cmd: None,
+        cmds: Vec::new(),
         all_tests: false,
         dry_run: false,
         timeout_factor: 5.0,

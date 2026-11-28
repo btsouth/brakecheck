@@ -275,6 +275,8 @@ fn looks_like_skip_or_focus(line: &str) -> bool {
     let t = line.trim();
     contains_word_prefix(t, "it.skip(")
         || contains_word_prefix(t, "test.skip(")
+        || contains_word_prefix(t, "test.fixme(")
+        || contains_word_prefix(t, "test.fail(")
         || contains_word_prefix(t, "describe.skip(")
         || contains_word_prefix(t, "it.skip.each(")
         || contains_word_prefix(t, "test.skip.each(")
@@ -323,7 +325,7 @@ fn looks_like_config_gate_line(line: &str) -> bool {
     };
     matches!(
         key.trim(),
-        "fail_under" | "fail_on_hollow" | "ignore" | "cmd" | "max_mutants"
+        "fail_under" | "fail_on_hollow" | "ignore" | "cmd" | "cmds" | "max_mutants"
     )
 }
 

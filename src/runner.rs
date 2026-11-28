@@ -53,6 +53,11 @@ pub enum ExecPlan {
         cwd: PathBuf,
         allow_zero_test_fast_path: bool,
     },
+    /// Tiered fail-fast sequence of shell commands (e.g. fast Vitest first, then Playwright only on survivors).
+    ShellChain {
+        label: String,
+        steps: Vec<(String, Vec<String>, PathBuf)>,
+    },
     PrebuiltBinaries {
         label: String,
         binaries: Vec<(PathBuf, Vec<String>, PathBuf)>,
@@ -64,6 +69,7 @@ impl ExecPlan {
     pub fn label(&self) -> &str {
         match self {
             Self::Shell { label, .. } => label,
+            Self::ShellChain { label, .. } => label,
             Self::PrebuiltBinaries { label, .. } => label,
         }
     }
@@ -243,6 +249,29 @@ pub fn execute_plan(
         ExecPlan::Shell {
             program, args, cwd, ..
         } => run_with_timeout(Path::new(program), args, cwd, mutant_id, timeout),
+        ExecPlan::ShellChain { steps, .. } => {
+            let start = Instant::now();
+            for (program, args, cwd) in steps {
+                let remaining = timeout.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    return (
+                        MutantStatus::Timeout,
+                        start.elapsed().as_millis() as u64,
+                        "timed out".to_string(),
+                    );
+                }
+                let (st, _ms, out) =
+                    run_with_timeout(Path::new(program), args, cwd, mutant_id, remaining);
+                if st != MutantStatus::Survived {
+                    return (st, start.elapsed().as_millis() as u64, out);
+                }
+            }
+            (
+                MutantStatus::Survived,
+                start.elapsed().as_millis() as u64,
+                String::new(),
+            )
+        }
         ExecPlan::PrebuiltBinaries { binaries, .. } => {
             let start = Instant::now();
             for (bin, args, cwd) in binaries {
@@ -295,9 +324,9 @@ fn find_project_root(repo_dir: &Path, rel_file: &str, family: &str) -> PathBuf {
 pub fn partition_mutant_groups(
     work_dir: &Path,
     mutants: &[Mutant],
-    explicit_cmd: Option<&str>,
+    explicit_cmds: &[String],
 ) -> Vec<(String, PathBuf, Vec<Mutant>)> {
-    if explicit_cmd.is_some() {
+    if !explicit_cmds.is_empty() {
         return vec![(
             "custom".to_string(),
             work_dir.to_path_buf(),
@@ -316,25 +345,43 @@ pub fn partition_mutant_groups(
         .collect()
 }
 
+fn shell_step_for_cmd(cmd_str: &str, cwd: &Path) -> (String, Vec<String>, PathBuf) {
+    let program = if cfg!(windows) { "cmd" } else { "sh" }.to_string();
+    let args = if cfg!(windows) {
+        vec!["/C".into(), cmd_str.into()]
+    } else {
+        vec!["-c".into(), cmd_str.into()]
+    };
+    (program, args, cwd.to_path_buf())
+}
+
 pub fn prepare_plan_for_group(
     work_dir: &Path,
     family: &str,
     project_root: &Path,
     mutants: &[Mutant],
-    explicit_cmd: Option<&str>,
+    explicit_cmds: &[String],
     all_tests: bool,
 ) -> Result<ExecPlan> {
-    if let Some(cmd_str) = explicit_cmd {
+    if explicit_cmds.len() == 1 {
+        let cmd_str = &explicit_cmds[0];
+        let (program, args, cwd) = shell_step_for_cmd(cmd_str, work_dir);
         return Ok(ExecPlan::Shell {
             label: cmd_str.to_string(),
-            program: if cfg!(windows) { "cmd" } else { "sh" }.to_string(),
-            args: if cfg!(windows) {
-                vec!["/C".into(), cmd_str.into()]
-            } else {
-                vec!["-c".into(), cmd_str.into()]
-            },
-            cwd: work_dir.to_path_buf(),
+            program,
+            args,
+            cwd,
             allow_zero_test_fast_path: false,
+        });
+    }
+    if explicit_cmds.len() > 1 {
+        let steps = explicit_cmds
+            .iter()
+            .map(|c| shell_step_for_cmd(c, work_dir))
+            .collect();
+        return Ok(ExecPlan::ShellChain {
+            label: explicit_cmds.join(" -> "),
+            steps,
         });
     }
 
@@ -584,7 +631,9 @@ fn detect_js_plan(
         });
     }
 
-    if project_root.join("bun.lockb").exists() || project_root.join("bun.lock").exists() {
+    if (project_root.join("bun.lockb").exists() || project_root.join("bun.lock").exists())
+        && which_exists("bun")
+    {
         return Ok(ExecPlan::Shell {
             label: "bun test".into(),
             program: "bun".into(),
@@ -594,14 +643,63 @@ fn detect_js_plan(
         });
     }
 
+    if (project_root.join("deno.json").exists() || project_root.join("deno.jsonc").exists())
+        && which_exists("deno")
+    {
+        return Ok(ExecPlan::Shell {
+            label: "deno test".into(),
+            program: "deno".into(),
+            args: vec![
+                "test".into(),
+                "--allow-env".into(),
+                "--fail-fast".into(),
+            ],
+            cwd: project_root.to_path_buf(),
+            allow_zero_test_fast_path: false,
+        });
+    }
+
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&pkg_raw)
         && let Some(test_script) = val.pointer("/scripts/test").and_then(|v| v.as_str())
         && !test_script.contains("no test specified")
     {
+        if (project_root.join("pnpm-lock.yaml").exists() || work_dir.join("pnpm-lock.yaml").exists())
+            && which_exists(&bin_name("pnpm"))
+        {
+            return Ok(ExecPlan::Shell {
+                label: "pnpm test".into(),
+                program: bin_name("pnpm"),
+                args: vec!["test".into()],
+                cwd: project_root.to_path_buf(),
+                allow_zero_test_fast_path: false,
+            });
+        }
         return Ok(ExecPlan::Shell {
             label: "npm test".into(),
             program: bin_name("npm"),
             args: vec!["test".into(), "--silent".into()],
+            cwd: project_root.to_path_buf(),
+            allow_zero_test_fast_path: false,
+        });
+    }
+
+    let has_playwright_cfg = ["playwright.config.ts", "playwright.config.js", "playwright.config.mjs"]
+        .iter()
+        .any(|f| project_root.join(f).exists());
+    if has_playwright_cfg {
+        let local_pw = find_hoisted_node_bin(project_root, work_dir, "playwright");
+        let prog = local_pw
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| bin_name("npx"));
+        let mut args = vec!["test".into(), "--max-failures=1".into()];
+        if local_pw.is_none() {
+            args.insert(0, "playwright".into());
+        }
+        return Ok(ExecPlan::Shell {
+            label: "playwright test".into(),
+            program: prog,
+            args,
             cwd: project_root.to_path_buf(),
             allow_zero_test_fast_path: false,
         });

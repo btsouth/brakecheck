@@ -99,6 +99,28 @@ brakecheck init --mcp
 }
 ```
 
+## Browser tests, Playwright, and tiered runners
+
+JS/TS schemata reads `globalThis.__BC_M` before `process.env.__BC_M`, so mutations work in real browsers, Vitest Browser Mode, Playwright, Cypress, and Edge runtimes.
+
+For Playwright E2E specs, bridge `process.env.__BC_M` into the browser page once in your test fixture or `beforeEach`:
+
+```ts
+if (process.env.__BC_M) {
+  await page.addInitScript((id) => {
+    (window as any).__BC_M = id;
+  }, process.env.__BC_M);
+}
+```
+
+Pass `--cmd` multiple times (or set `cmds = [...]` in `.brakecheck.toml`) for **tiered fail-fast runs**. `brakecheck` runs the fast unit suite first and only invokes Playwright on mutants that survive it:
+
+```bash
+brakecheck \
+  --cmd "npx vitest related --run" \
+  --cmd "npx playwright test e2e/chapters.spec.ts"
+```
+
 ## Suppressing intentional or equivalent mutants
 
 `brakecheck` respects inline suppression comments on the same line or the immediately preceding line across all 4 languages (plus existing `#[mutants::skip]` and `# pragma: no mutate` pragmas):
