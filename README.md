@@ -113,11 +113,11 @@ if (process.env.__BC_M) {
 }
 ```
 
-Pass `--cmd` multiple times (or set `cmds = [...]` in `.brakecheck.toml`) for **tiered fail-fast runs**. `brakecheck` runs the fast unit suite first and only invokes Playwright on mutants that survive it:
+Pass `--cmd` multiple times (or set `cmds = [...]` in `.brakecheck.toml`) for **tiered fail-fast runs**. `brakecheck` runs the fast unit suite in parallel first and only invokes Playwright (automatically serialized to avoid dev-server port collisions) on mutants that survive it:
 
 ```bash
 brakecheck \
-  --cmd "npx vitest related --run" \
+  --cmd "npx vitest run" \
   --cmd "npx playwright test e2e/chapters.spec.ts"
 ```
 

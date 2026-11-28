@@ -290,7 +290,12 @@ impl RunOptions {
         let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
         let use_color = !cli.no_color && !no_color_env && is_tty && cli.output.is_none();
 
-        let cmds = if !cli.cmd.is_empty() {
+        let cmds: Vec<String> = if !cli.cmd.is_empty() {
+            for c in &cli.cmd {
+                if c.trim().is_empty() {
+                    anyhow::bail!("--cmd cannot be empty");
+                }
+            }
             cli.cmd.clone()
         } else if !fc.cmds.is_empty() {
             fc.cmds

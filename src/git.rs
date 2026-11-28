@@ -276,7 +276,12 @@ fn looks_like_skip_or_focus(line: &str) -> bool {
     contains_word_prefix(t, "it.skip(")
         || contains_word_prefix(t, "test.skip(")
         || contains_word_prefix(t, "test.fixme(")
+        || contains_word_prefix(t, "test.describe.fixme(")
         || contains_word_prefix(t, "test.fail(")
+        || contains_word_prefix(t, "test.fails(")
+        || contains_word_prefix(t, "it.fails(")
+        || contains_word_prefix(t, "it.effect.skip(")
+        || contains_word_prefix(t, "it.effect.only(")
         || contains_word_prefix(t, "describe.skip(")
         || contains_word_prefix(t, "it.skip.each(")
         || contains_word_prefix(t, "test.skip.each(")
@@ -316,17 +321,8 @@ fn looks_like_inline_suppression(line: &str) -> bool {
 }
 
 fn looks_like_config_gate_line(line: &str) -> bool {
-    let t = line.trim_start();
-    if t.is_empty() || t.starts_with('#') {
-        return false;
-    }
-    let Some((key, _)) = t.split_once('=') else {
-        return false;
-    };
-    matches!(
-        key.trim(),
-        "fail_under" | "fail_on_hollow" | "ignore" | "cmd" | "cmds" | "max_mutants"
-    )
+    let t = line.trim();
+    !t.is_empty() && !t.starts_with('#')
 }
 
 fn looks_like_assertion_line(line: &str) -> bool {
@@ -552,6 +548,12 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
                         hunk_removed_inline_suppress += 1;
                     }
                 }
+                if is_bc_config && looks_like_config_gate_line(removed) {
+                    config_modified_lines
+                        .entry(f.clone())
+                        .or_default()
+                        .push((cur_new_line.max(1), removed.trim().to_string()));
+                }
                 if is_test_file(f) {
                     if looks_like_test_decl(removed) {
                         removed_tests
@@ -680,5 +682,38 @@ deleted file mode 100644
 ";
         let (_files, findings) = parse_unified_diff(sample);
         assert!(findings.iter().any(|f| f.kind == FindingKind::TestDeleted));
+    }
+
+    #[test]
+    fn multiline_cmds_tampering_and_playwright_effect_skips_are_flagged() {
+        let sample = "\
+diff --git a/.brakecheck.toml b/.brakecheck.toml
+--- a/.brakecheck.toml
++++ b/.brakecheck.toml
+@@ -1,4 +1,3 @@
+-  \"npx vitest run\",
+-  \"npx playwright test\",
++  \"true\",
+diff --git a/tests/app.spec.ts b/tests/app.spec.ts
+--- a/tests/app.spec.ts
++++ b/tests/app.spec.ts
+@@ -1,2 +1,2 @@
+-test.describe('nav', () => {});
++test.describe.fixme('nav', () => {});
++it.effect.skip('skipped effect', () => {});
+";
+        let (_files, findings) = parse_unified_diff(sample);
+        assert!(
+            findings.iter().any(|f| f.kind == FindingKind::ConfigWeakened),
+            "findings: {findings:?}"
+        );
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|f| f.kind == FindingKind::TestSkipped)
+                .count(),
+            2,
+            "findings: {findings:?}"
+        );
     }
 }

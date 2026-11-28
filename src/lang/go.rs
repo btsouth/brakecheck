@@ -303,22 +303,47 @@ pub fn audit_hollow_tests(
         .context("failed to parse Go test file")?;
     let mut findings = Vec::new();
 
-    fn has_go_assertion(node: Node<'_>, source: &str) -> bool {
+    fn collect_testing_param_names(node: Node<'_>, source: &str, names: &mut BTreeSet<String>) {
+        if node.kind() == "parameter_declaration"
+            && let Some(ty) = node.child_by_field_name("type")
+        {
+            let ty_txt = node_text(ty, source);
+            if ty_txt.contains("testing.T") || ty_txt.contains("testing.B") || ty_txt.contains("testing.TB") {
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c) {
+                    if ch.kind() == "identifier" {
+                        names.insert(node_text(ch, source).to_string());
+                    }
+                }
+            }
+        }
+        let mut cursor = node.walk();
+        for ch in node.children(&mut cursor) {
+            collect_testing_param_names(ch, source, names);
+        }
+    }
+
+    fn has_go_assertion(node: Node<'_>, source: &str, t_names: &BTreeSet<String>) -> bool {
         if node.kind() == "call_expression"
             && let Some(f) = node.child_by_field_name("function")
         {
             let ft = node_text(f, source);
-            let is_testing_t = ft.ends_with(".Error")
-                || ft.ends_with(".Errorf")
-                || ft.ends_with(".Fatal")
-                || ft.ends_with(".Fatalf")
-                || ft.ends_with(".Fail")
-                || ft.ends_with(".FailNow");
+            let is_testing_t = ft.split_once('.').is_some_and(|(recv, method)| {
+                t_names.contains(recv)
+                    && matches!(
+                        method,
+                        "Error" | "Errorf" | "Fatal" | "Fatalf" | "Fail" | "FailNow"
+                    )
+            });
+            let is_gomega = matches!(ft, "Expect" | "Eventually" | "Consistently" | "Ω")
+                || ft.ends_with(".Expect")
+                || ft.ends_with(".Eventually")
+                || ft.ends_with(".Consistently");
             if is_testing_t
+                || is_gomega
                 || ft.starts_with("assert.")
                 || ft.starts_with("require.")
                 || ft.starts_with("is.")
-                || ft == "Expect"
                 || ft == "panic"
             {
                 return true;
@@ -326,7 +351,7 @@ pub fn audit_hollow_tests(
         }
         let mut cursor = node.walk();
         for ch in node.children(&mut cursor) {
-            if has_go_assertion(ch, source) {
+            if has_go_assertion(ch, source, t_names) {
                 return true;
             }
         }
@@ -349,20 +374,22 @@ pub fn audit_hollow_tests(
             if name.starts_with("Test")
                 && name != "TestMain"
                 && let Some(body) = node.child_by_field_name("body")
-                && !has_go_assertion(body, source)
             {
-                findings.push(HollowFinding {
-                    file: rel_path.to_string(),
-                    line: node_line(node),
-                    test_name: name.to_string(),
-                    severity: FindingSeverity::High,
-                    kind: FindingKind::ZeroAssertions,
-                    detail: "Go test never calls t.Error*/t.Fatal*/t.Fail* or assert/require."
-                        .to_string(),
-                    hint:
-                        "Add explicit failure assertions verifying expected return values or state."
+                let mut t_names = BTreeSet::new();
+                collect_testing_param_names(node, source, &mut t_names);
+                if !has_go_assertion(body, source, &t_names) {
+                    findings.push(HollowFinding {
+                        file: rel_path.to_string(),
+                        line: node_line(node),
+                        test_name: name.to_string(),
+                        severity: FindingSeverity::High,
+                        kind: FindingKind::ZeroAssertions,
+                        detail: "Go test never calls t.Error*/t.Fatal*/t.Fail* or assert/require."
                             .to_string(),
-                });
+                        hint: "Add explicit failure assertions verifying expected return values or state."
+                            .to_string(),
+                    });
+                }
             }
         }
         let mut cursor = node.walk();
@@ -379,4 +406,36 @@ pub fn audit_hollow_tests(
         &mut findings,
     );
     Ok(findings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn err_error_is_still_flagged_as_zero_assertions_while_subtest_t_and_gomega_pass() {
+        let src = r#"package demo
+import "testing"
+
+func TestHollowErrCall(t *testing.T) {
+    var err error
+    _ = err.Error()
+}
+
+func TestSubtestReceiver(t *testing.T) {
+    t.Run("sub", func(st *testing.T) {
+        st.Fatalf("boom")
+    })
+}
+
+func TestGomegaWithT(t *testing.T) {
+    g := NewWithT(t)
+    g.Expect(1).To(Equal(1))
+}
+"#;
+        let lines: BTreeSet<usize> = (1..=20).collect();
+        let findings = audit_hollow_tests("demo_test.go", src, &lines).unwrap();
+        assert_eq!(findings.len(), 1, "findings: {findings:?}");
+        assert_eq!(findings[0].test_name, "TestHollowErrCall");
+    }
 }

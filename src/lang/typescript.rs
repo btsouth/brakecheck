@@ -548,7 +548,7 @@ pub fn audit_hollow_tests(
             let fn_txt = node_text(func, source);
             if matches!(
                 fn_txt,
-                "expect" | "expect.soft" | "expect.poll" | "expectTypeOf"
+                "expect" | "expect.soft" | "expect.poll" | "expect.element"
             ) {
                 *expect_count += 1;
                 let mut matcher = String::new();
@@ -619,9 +619,11 @@ pub fn audit_hollow_tests(
                     | "it.live"
                     | "it.scoped"
                     | "it.scopedLive"
+                    | "it.prop"
                     | "test.effect"
             ) || fname.starts_with("it.each(")
-                || fname.starts_with("test.each(");
+                || fname.starts_with("test.each(")
+                || fname.starts_with("it.effect.each(");
             if is_test_call
                 && let Some(args) = node.child_by_field_name("arguments")
                 && let Some(name_arg) = args.named_child(0)
@@ -714,4 +716,29 @@ pub fn audit_hollow_tests(
         &mut findings,
     );
     Ok(findings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expect_element_and_poll_count_while_expect_type_of_is_not_runtime_assertion() {
+        let src = r#"
+test('browser mode', async () => {
+  await expect.element(page.getByRole('heading')).toBeVisible();
+});
+test('poll mode', async () => {
+  await expect.poll(() => ready).toBe(true);
+});
+test('type only', () => {
+  expectTypeOf(1).toBeNumber();
+});
+"#;
+        let lines: BTreeSet<usize> = (1..=12).collect();
+        let findings = audit_hollow_tests("ui.test.ts", LanguageId::TypeScript, src, &lines).unwrap();
+        assert_eq!(findings.len(), 1, "findings: {findings:?}");
+        assert_eq!(findings[0].test_name, "type only");
+        assert_eq!(findings[0].kind, FindingKind::ZeroAssertions);
+    }
 }

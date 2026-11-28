@@ -39,6 +39,7 @@ const STARTER_CONFIG: &str = r#"# brakecheck configuration
 # all_tests = false
 # baseline_timeout_secs = 120
 # cmd = "npx vitest run"
+# cmds = ["npx vitest run", "npx playwright test"]
 # ignore = ["src/generated/", "**/*.stories.tsx"]
 "#;
 

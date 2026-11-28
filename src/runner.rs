@@ -12,9 +12,25 @@ use std::time::{Duration, Instant};
 const MAX_CAPTURE_BYTES: usize = 256 * 1024;
 
 static ACTIVE_PGIDS: OnceLock<Mutex<BTreeSet<i32>>> = OnceLock::new();
+static E2E_SERIAL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn active_pgids() -> &'static Mutex<BTreeSet<i32>> {
     ACTIVE_PGIDS.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+fn e2e_serial_lock() -> &'static Mutex<()> {
+    E2E_SERIAL_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn is_browser_e2e_step(program: &str, args: &[String]) -> bool {
+    let p_lower = program.to_ascii_lowercase();
+    if p_lower.contains("playwright") || p_lower.contains("cypress") {
+        return true;
+    }
+    args.iter().any(|a| {
+        let al = a.to_ascii_lowercase();
+        al.contains("playwright") || al.contains("cypress")
+    })
 }
 
 pub fn kill_active_children() {
@@ -78,6 +94,7 @@ impl ExecPlan {
 fn which_exists(bin: &str) -> bool {
     Command::new(bin)
         .arg("--version")
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -248,7 +265,14 @@ pub fn execute_plan(
     match plan {
         ExecPlan::Shell {
             program, args, cwd, ..
-        } => run_with_timeout(Path::new(program), args, cwd, mutant_id, timeout),
+        } => {
+            let _serial_guard = if is_browser_e2e_step(program, args) {
+                e2e_serial_lock().lock().ok()
+            } else {
+                None
+            };
+            run_with_timeout(Path::new(program), args, cwd, mutant_id, timeout)
+        }
         ExecPlan::ShellChain { steps, .. } => {
             let start = Instant::now();
             for (program, args, cwd) in steps {
@@ -260,6 +284,11 @@ pub fn execute_plan(
                         "timed out".to_string(),
                     );
                 }
+                let _serial_guard = if is_browser_e2e_step(program, args) {
+                    e2e_serial_lock().lock().ok()
+                } else {
+                    None
+                };
                 let (st, _ms, out) =
                     run_with_timeout(Path::new(program), args, cwd, mutant_id, remaining);
                 if st != MutantStatus::Survived {
@@ -298,19 +327,19 @@ pub fn execute_plan(
 }
 
 fn find_project_root(repo_dir: &Path, rel_file: &str, family: &str) -> PathBuf {
-    let marker = match family {
-        "js" => Some("package.json"),
-        "rust" => Some("Cargo.toml"),
-        "go" => Some("go.mod"),
-        _ => None,
+    let markers: &[&str] = match family {
+        "js" => &["package.json", "deno.json", "deno.jsonc"],
+        "rust" => &["Cargo.toml"],
+        "go" => &["go.mod"],
+        _ => &[],
     };
-    let Some(marker_file) = marker else {
+    if markers.is_empty() {
         return repo_dir.to_path_buf();
-    };
+    }
     let full = repo_dir.join(rel_file);
     let mut cur = full.parent();
     while let Some(dir) = cur {
-        if dir.join(marker_file).exists() {
+        if markers.iter().any(|m| dir.join(m).exists()) {
             return dir.to_path_buf();
         }
         if dir == repo_dir {
@@ -643,18 +672,6 @@ fn detect_js_plan(
         });
     }
 
-    if (project_root.join("deno.json").exists() || project_root.join("deno.jsonc").exists())
-        && which_exists("deno")
-    {
-        return Ok(ExecPlan::Shell {
-            label: "deno test".into(),
-            program: "deno".into(),
-            args: vec!["test".into(), "--allow-env".into(), "--fail-fast".into()],
-            cwd: project_root.to_path_buf(),
-            allow_zero_test_fast_path: false,
-        });
-    }
-
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&pkg_raw)
         && let Some(test_script) = val.pointer("/scripts/test").and_then(|v| v.as_str())
         && !test_script.contains("no test specified")
@@ -680,14 +697,46 @@ fn detect_js_plan(
         });
     }
 
+    let deno_cfg_path = ["deno.json", "deno.jsonc"]
+        .iter()
+        .map(|f| project_root.join(f))
+        .find(|p| p.exists());
+    if let Some(deno_cfg) = deno_cfg_path
+        && which_exists("deno")
+    {
+        let deno_raw = std::fs::read_to_string(&deno_cfg).unwrap_or_default();
+        if deno_raw.contains("\"tasks\"") && deno_raw.contains("\"test\"") {
+            return Ok(ExecPlan::Shell {
+                label: "deno task test".into(),
+                program: "deno".into(),
+                args: vec!["task".into(), "test".into()],
+                cwd: project_root.to_path_buf(),
+                allow_zero_test_fast_path: false,
+            });
+        }
+        return Ok(ExecPlan::Shell {
+            label: "deno test".into(),
+            program: "deno".into(),
+            args: vec!["test".into(), "--allow-env".into(), "--fail-fast".into()],
+            cwd: project_root.to_path_buf(),
+            allow_zero_test_fast_path: false,
+        });
+    }
+
     let has_playwright_cfg = [
         "playwright.config.ts",
         "playwright.config.js",
         "playwright.config.mjs",
+        "playwright.config.cjs",
+        "playwright.config.mts",
+        "playwright.config.cts",
     ]
     .iter()
     .any(|f| project_root.join(f).exists());
     if has_playwright_cfg {
+        eprintln!(
+            "brakecheck: note: using Playwright (serialized per mutant); bridge `process.env.__BC_M` to `window.__BC_M` via `page.addInitScript` so browser code sees active mutants"
+        );
         let local_pw = find_hoisted_node_bin(project_root, work_dir, "playwright");
         let prog = local_pw
             .as_ref()
