@@ -584,8 +584,25 @@ const DIRECT_ASSERT_FNS: &[&str] = &[
     "fail",
 ];
 
+fn is_imported_assertion_helper_name(fn_txt: &str) -> bool {
+    let tail = fn_txt.rsplit('.').next().unwrap_or(fn_txt);
+    if matches!(tail, "expectTypeOf" | "expectType" | "assertType") {
+        return false;
+    }
+    let starts_expect_helper = tail
+        .strip_prefix("expect")
+        .and_then(|r| r.chars().next())
+        .is_some_and(|c| c.is_ascii_uppercase());
+    let starts_assert_helper = tail
+        .strip_prefix("assert")
+        .and_then(|r| r.chars().next())
+        .is_some_and(|c| c.is_ascii_uppercase());
+    starts_expect_helper || starts_assert_helper
+}
+
 fn is_direct_assert_call(fn_txt: &str) -> bool {
     DIRECT_ASSERT_FNS.contains(&fn_txt)
+        || is_imported_assertion_helper_name(fn_txt)
         || fn_txt.starts_with("assert.")
         || fn_txt.starts_with("sinon.assert.")
         || fn_txt == "fc.assert"
@@ -629,7 +646,11 @@ fn find_test_body_arg(args: Node<'_>) -> Option<Node<'_>> {
     None
 }
 
-fn node_contains_any_assertion(node: Node<'_>, source: &str) -> bool {
+fn node_contains_any_assertion_or_helper(
+    node: Node<'_>,
+    source: &str,
+    helpers: &BTreeSet<String>,
+) -> bool {
     if node.kind() == "call_expression"
         && let Some(func) = node.child_by_field_name("function")
     {
@@ -638,29 +659,29 @@ fn node_contains_any_assertion(node: Node<'_>, source: &str) -> bool {
             fn_txt,
             "expect" | "expect.soft" | "expect.poll" | "expect.element"
         ) || is_direct_assert_call(fn_txt)
+            || helpers.contains(fn_txt)
         {
             return true;
         }
     }
     let mut cursor = node.walk();
     for ch in node.children(&mut cursor) {
-        if node_contains_any_assertion(ch, source) {
+        if node_contains_any_assertion_or_helper(ch, source, helpers) {
             return true;
         }
     }
     false
 }
 
-/// Collect names of same-file helper functions whose bodies contain assertions.
+/// Collect names of same-file helper functions whose bodies contain assertions (with multi-hop fixed-point propagation).
 fn collect_assertion_helpers(root: Node<'_>, source: &str) -> BTreeSet<String> {
-    let mut helpers = BTreeSet::new();
-    fn visit(node: Node<'_>, source: &str, helpers: &mut BTreeSet<String>) {
+    let mut defs: Vec<(String, Node<'_>)> = Vec::new();
+    fn visit<'a>(node: Node<'a>, source: &str, defs: &mut Vec<(String, Node<'a>)>) {
         if node.kind() == "function_declaration"
             && let Some(name) = node.child_by_field_name("name")
             && let Some(body) = node.child_by_field_name("body")
-            && node_contains_any_assertion(body, source)
         {
-            helpers.insert(node_text(name, source).to_string());
+            defs.push((node_text(name, source).to_string(), body));
         } else if node.kind() == "variable_declarator"
             && let Some(name) = node.child_by_field_name("name")
             && let Some(val) = node.child_by_field_name("value")
@@ -668,16 +689,31 @@ fn collect_assertion_helpers(root: Node<'_>, source: &str) -> BTreeSet<String> {
                 val.kind(),
                 "arrow_function" | "function_expression" | "function"
             )
-            && node_contains_any_assertion(val, source)
         {
-            helpers.insert(node_text(name, source).to_string());
+            defs.push((node_text(name, source).to_string(), val));
         }
         let mut cursor = node.walk();
         for ch in node.children(&mut cursor) {
-            visit(ch, source, helpers);
+            visit(ch, source, defs);
         }
     }
-    visit(root, source, &mut helpers);
+    visit(root, source, &mut defs);
+
+    let mut helpers = BTreeSet::new();
+    for _ in 0..4 {
+        let mut added = false;
+        for (name, body) in &defs {
+            if !helpers.contains(name)
+                && node_contains_any_assertion_or_helper(*body, source, &helpers)
+            {
+                helpers.insert(name.clone());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
     helpers
 }
 
@@ -779,18 +815,37 @@ fn is_ts_self_mock_specifier(rel_path: &str, subject_stem: &str, specifier: &str
             return true;
         }
     }
-    // 3. Top-level `tests/` or `test/` mirroring `src/` or `lib/`:
-    //    `tests/routes/user.test.ts` mocking `../../src/routes/user` -> `src/routes`
-    if let Some(first) = test_dir_norm.first().map(String::as_str)
-        && matches!(first, "tests" | "test")
+    // 3. `tests/` or `test/` directory (at root OR inside a monorepo package like `packages/a/tests/`)
+    //    mirroring `src/` or `lib/` (including optional bucket subdirs like `tests/unit/`):
+    //    - `tests/routes/user.test.ts` mocking `../../src/routes/user`
+    //    - `tests/unit/inv.test.ts` mocking `../../src/inv`
+    //    - `packages/a/tests/cart.test.ts` mocking `../src/cart`
+    if let Some(pos) = test_dir_norm
+        .iter()
+        .rposition(|seg| matches!(seg.as_str(), "tests" | "test"))
     {
-        let tail = &test_dir_norm[1..];
-        let mut mirror_src = vec!["src".to_string()];
-        mirror_src.extend_from_slice(tail);
-        let mut mirror_lib = vec!["lib".to_string()];
-        mirror_lib.extend_from_slice(tail);
-        if resolved == tail || resolved == mirror_src || resolved == mirror_lib {
-            return true;
+        let pkg_prefix = &test_dir_norm[..pos];
+        let tail = &test_dir_norm[pos + 1..];
+        let trimmed_tail = if tail
+            .first()
+            .is_some_and(|s| matches!(s.as_str(), "unit" | "integration" | "spec" | "specs"))
+        {
+            &tail[1..]
+        } else {
+            tail
+        };
+        for cand_tail in [tail, trimmed_tail] {
+            let mut direct = pkg_prefix.to_vec();
+            direct.extend_from_slice(cand_tail);
+            let mut mirror_src = pkg_prefix.to_vec();
+            mirror_src.push("src".to_string());
+            mirror_src.extend_from_slice(cand_tail);
+            let mut mirror_lib = pkg_prefix.to_vec();
+            mirror_lib.push("lib".to_string());
+            mirror_lib.extend_from_slice(cand_tail);
+            if resolved == direct || resolved == mirror_src || resolved == mirror_lib {
+                return true;
+            }
         }
     }
     false
@@ -856,20 +911,28 @@ pub fn audit_hollow_tests_detailed(
         mock_only_count: &mut usize,
         tautology_count: &mut usize,
         empty_catches: &mut usize,
+        commented_empty_catches: &mut usize,
     ) {
         if node.kind() == "catch_clause"
             && let Some(body) = node.child_by_field_name("body")
         {
             let mut has_stmt = false;
+            let mut has_comment = false;
             let mut c = body.walk();
             for ch in body.named_children(&mut c) {
-                if ch.kind() != "comment" {
+                if ch.kind() == "comment" {
+                    has_comment = true;
+                } else {
                     has_stmt = true;
                     break;
                 }
             }
             if !has_stmt {
-                *empty_catches += 1;
+                if has_comment {
+                    *commented_empty_catches += 1;
+                } else {
+                    *empty_catches += 1;
+                }
             }
         }
         if node.kind() == "call_expression"
@@ -947,6 +1010,7 @@ pub fn audit_hollow_tests_detailed(
                 mock_only_count,
                 tautology_count,
                 empty_catches,
+                commented_empty_catches,
             );
         }
     }
@@ -1000,7 +1064,15 @@ pub fn audit_hollow_tests_detailed(
 
             // Detect existing skipped/disabled/focused tests during whole-repo `brakecheck audit`.
             if audit_skips {
-                let is_todo_call = matches!(fname, "it.todo" | "test.todo" | "describe.todo");
+                let is_low_placeholder = matches!(
+                    fname,
+                    "it.todo"
+                        | "test.todo"
+                        | "describe.todo"
+                        | "it.fails"
+                        | "test.fails"
+                        | "test.fail"
+                );
                 let is_unconditional_skip_or_focus = matches!(
                     fname,
                     "it.skip"
@@ -1009,9 +1081,6 @@ pub fn audit_hollow_tests_detailed(
                         | "test.describe.fixme"
                         | "test.describe.skip"
                         | "test.describe.only"
-                        | "test.fail"
-                        | "test.fails"
-                        | "it.fails"
                         | "it.effect.skip"
                         | "it.effect.only"
                         | "it.live.skip"
@@ -1030,7 +1099,7 @@ pub fn audit_hollow_tests_detailed(
                         | "fit"
                         | "fdescribe"
                 );
-                if is_todo_call || is_unconditional_skip_or_focus {
+                if is_low_placeholder || is_unconditional_skip_or_focus {
                     let args_node = node.child_by_field_name("arguments");
                     let first_arg = args_node.and_then(|a| a.named_child(0));
                     // Playwright supports conditional runtime skips inside test bodies like
@@ -1051,11 +1120,21 @@ pub fn audit_hollow_tests_detailed(
                                     .to_string()
                             })
                             .unwrap_or_else(|| fname.to_string());
-                        let (severity, detail, hint) = if is_todo_call {
+                        let (severity, detail, hint) = if matches!(
+                            fname,
+                            "it.todo" | "test.todo" | "describe.todo"
+                        ) {
                             (
                                 FindingSeverity::Low,
                                 format!("Placeholder todo test `{fname}(...)`."),
                                 "Implement this pending test case when the feature is ready."
+                                    .to_string(),
+                            )
+                        } else if matches!(fname, "it.fails" | "test.fails" | "test.fail") {
+                            (
+                                FindingSeverity::Low,
+                                format!("Known-failing (strict xfail) test `{fname}(...)`."),
+                                "Track and convert back to a normal test once the underlying issue is fixed."
                                     .to_string(),
                             )
                         } else {
@@ -1114,6 +1193,7 @@ pub fn audit_hollow_tests_detailed(
                 let mut mock_only_count = 0;
                 let mut tautology_count = 0;
                 let mut empty_catches = 0;
+                let mut commented_empty_catches = 0;
                 inspect_body(
                     body_arg,
                     source,
@@ -1123,6 +1203,7 @@ pub fn audit_hollow_tests_detailed(
                     &mut mock_only_count,
                     &mut tautology_count,
                     &mut empty_catches,
+                    &mut commented_empty_catches,
                 );
 
                 if expect_count == 0 {
@@ -1181,7 +1262,12 @@ pub fn audit_hollow_tests_detailed(
                             .to_string(),
                     });
                 }
-                if empty_catches > 0 {
+                let flagged_catches = if strong_count > 0 {
+                    empty_catches
+                } else {
+                    empty_catches + commented_empty_catches
+                };
+                if flagged_catches > 0 {
                     findings.push(HollowFinding {
                         file: rel_path.to_string(),
                         line,
@@ -1189,7 +1275,7 @@ pub fn audit_hollow_tests_detailed(
                         severity: FindingSeverity::High,
                         kind: FindingKind::SwallowedError,
                         detail: format!(
-                            "Test contains {empty_catches} empty catch {{}} block(s) that swallow failures."
+                            "Test contains {flagged_catches} empty catch {{}} block(s) that swallow failures."
                         ),
                         hint: "Remove empty catch blocks or explicitly assert the expected error."
                             .to_string(),
@@ -1227,6 +1313,7 @@ pub fn audit_hollow_tests_detailed(
     Ok(FileAuditResult {
         findings,
         tests_scanned,
+        inline_test_lines: 0,
     })
 }
 

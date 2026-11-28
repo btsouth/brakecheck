@@ -3032,3 +3032,166 @@ fn accept_toml_inline_tables_and_key_swaps_are_caught_and_brace_globs_work() {
         .unwrap();
     assert_eq!(short_key.status.code(), Some(2));
 }
+
+#[test]
+fn real_world_audit_accuracy_helpers_go_subprocess_rust_ignore_reason_and_mixed_globs_v041() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("tests/unit")).unwrap();
+    std::fs::create_dir_all(root.join("packages/a/tests")).unwrap();
+    std::fs::create_dir_all(root.join("go")).unwrap();
+    std::fs::create_dir_all(root.join("rs/src")).unwrap();
+
+    // TS: imported `expectNoAccessibilityViolations`, commented fallback catch with strong assert,
+    // strict `it.fails` (Low), AND self-mocks in `tests/unit/` and `packages/a/tests/`.
+    std::fs::write(
+        root.join("tests/unit/inv.test.ts"),
+        "\
+import { expectNoAccessibilityViolations } from './a11y';
+vi.mock('../../src/inv');
+it('a11y check', async () => {
+  await expectNoAccessibilityViolations(document.body);
+});
+it('probes fallback path', () => {
+  try {
+    throw new Error('miss');
+  } catch {
+    /* try next candidate */
+  }
+  expect(1 + 1).toBe(2);
+});
+it.fails('known tracked bug', () => {
+  expect(1).toBe(2);
+});
+",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("packages/a/tests/cart.test.ts"),
+        "\
+vi.mock('../src/cart');
+it('ok', () => {
+  expect(1 + 1).toBe(2);
+});
+",
+    )
+    .unwrap();
+
+    // Go: subprocess helper (`os.Getenv` + `os.Exit`) AND loop-fallback `t.Skip` after early `return`
+    std::fs::write(
+        root.join("go/update_test.go"),
+        "\
+package main
+import (\"os\"; \"testing\")
+func TestHelperProcess(t *testing.T) {
+    if os.Getenv(\"GO_HELPER\") == \"\" {
+        return
+    }
+    os.Exit(0)
+}
+func TestLoopFallback(t *testing.T) {
+    for i := 0; i < 3; i++ {
+        if i == 1 {
+            if 1+1 != 2 {
+                t.Fatal(\"bad\")
+            }
+            return
+        }
+    }
+    t.Skip(\"no free slot\")
+}
+",
+    )
+    .unwrap();
+
+    // Rust: 2-hop helper chain (`test -> hop1 -> hop2 -> assert_eq!`) + documented `#[ignore = "perf"]` (Low)
+    std::fs::write(
+        root.join("rs/src/lib.rs"),
+        "\
+#[cfg(test)]
+mod tests {
+    fn hop2(x: i32) {
+        assert_eq!(x, 42);
+    }
+    fn hop1(x: i32) {
+        hop2(x);
+    }
+    #[test]
+    fn two_hop_helper_passes() {
+        hop1(42);
+    }
+    #[test]
+    #[ignore = \"manual perf benchmark\"]
+    fn perf_bench() {
+        assert_eq!(1 + 1, 2);
+    }
+}
+",
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args(["audit", "-C", root.to_str().unwrap(), "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rep: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let findings = rep["findings"].as_array().unwrap();
+
+    // ZERO zero-assertions or swallowed-error findings!
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f["kind"] == "zero-assertions" || f["kind"] == "swallowed-error"),
+        "unexpected zero-assertions / swallowed-error: {findings:?}"
+    );
+    // ZERO HIGH test-skipped findings (it.fails + #[ignore = "..."] are Low, Go fallback skip is clean)!
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f["kind"] == "test-skipped" && f["severity"] == "high"),
+        "unexpected HIGH test-skipped: {findings:?}"
+    );
+    // BOTH new self-mock layouts MUST be caught as HIGH!
+    assert_eq!(
+        findings.iter().filter(|f| f["kind"] == "self-mock").count(),
+        2,
+        "expected self-mock in both tests/unit/ and packages/a/tests/: {findings:?}"
+    );
+    // Inline Rust test lines must be counted (non-zero when auditing `rs/` alone!)
+    let rs_out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "audit",
+            "rs/",
+            "-C",
+            root.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(rs_out.status.success());
+    let rs_rep: serde_json::Value = serde_json::from_slice(&rs_out.stdout).unwrap();
+    assert!(
+        rs_rep["test_lines"].as_u64().unwrap() > 0,
+        "inline Rust #[test] lines must be counted! {rs_rep}"
+    );
+
+    // Mixed valid path + unmatched glob MUST fail with exit 2!
+    let mixed = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args(["audit", "go/", "zzz/*.ts", "-C", root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        mixed.status.code(),
+        Some(2),
+        "mixed audit with an unmatched glob must exit 2!"
+    );
+}

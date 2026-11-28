@@ -72,6 +72,7 @@ pub struct HollowFinding {
 pub struct FileAuditResult {
     pub findings: Vec<HollowFinding>,
     pub tests_scanned: usize,
+    pub inline_test_lines: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

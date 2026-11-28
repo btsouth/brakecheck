@@ -290,11 +290,11 @@ fn path_matches_audit_filter(rel: &str, filters: &[String]) -> bool {
     })
 }
 
-fn resolve_audit_filters(
+fn resolve_audit_filter_groups(
     start_dir: &Path,
     repo_root: &Path,
     raw_paths: &[String],
-) -> Result<Vec<String>> {
+) -> Result<Vec<(String, Vec<String>)>> {
     let repo_canon = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
     let start_canon = std::fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
     let start_rel = start_canon
@@ -315,13 +315,15 @@ fn resolve_audit_filters(
                 .replace('\\', "/")
                 .trim_start_matches("./")
                 .to_string();
+            let mut pats = Vec::new();
             if let Some(ref sub) = start_rel
                 && !norm.starts_with(&format!("{sub}/"))
                 && norm != *sub
             {
-                out.push(format!("{sub}/{norm}"));
+                pats.push(format!("{sub}/{norm}"));
             }
-            out.push(norm);
+            pats.push(norm);
+            out.push((trimmed.to_string(), pats));
             continue;
         }
         let p = Path::new(trimmed);
@@ -348,11 +350,12 @@ fn resolve_audit_filters(
             )
         })?;
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if rel_str.is_empty() {
-            out.push(".".to_string());
+        let pat = if rel_str.is_empty() {
+            ".".to_string()
         } else {
-            out.push(rel_str);
-        }
+            rel_str
+        };
+        out.push((trimmed.to_string(), vec![pat]));
     }
     Ok(out)
 }
@@ -366,11 +369,15 @@ pub fn run_whole_repo_audit(opts: &WholeRepoAuditOptions) -> Result<AuditReport>
     let fc = FileConfig::load(&repo_root).unwrap_or_default();
 
     let explicit_filters = !opts.paths.is_empty();
-    let mut effective_filters = if explicit_filters {
-        resolve_audit_filters(&start_dir, &repo_root, &opts.paths)?
+    let filter_groups = if explicit_filters {
+        resolve_audit_filter_groups(&start_dir, &repo_root, &opts.paths)?
     } else {
         Vec::new()
     };
+    let mut effective_filters: Vec<String> = filter_groups
+        .iter()
+        .flat_map(|(_, pats)| pats.iter().cloned())
+        .collect();
     // If invoked from a subdirectory with no explicit paths, scope to that subdirectory automatically.
     if !explicit_filters
         && let Ok(sub) = start_dir.strip_prefix(&repo_root)
@@ -380,10 +387,9 @@ pub fn run_whole_repo_audit(opts: &WholeRepoAuditOptions) -> Result<AuditReport>
     }
 
     let all_files = collect_repo_files_for_audit(&repo_root);
-    let candidate_files: Vec<(String, LanguageId, bool)> = all_files
+    let supported_test_pool: Vec<(String, LanguageId, bool)> = all_files
         .into_iter()
         .filter(|rel| !is_ignored(rel, &fc.ignore))
-        .filter(|rel| path_matches_audit_filter(rel, &effective_filters))
         .filter_map(|rel| {
             let lang_id = LanguageId::from_path(&rel)?;
             let is_test = is_test_file(&rel);
@@ -395,12 +401,23 @@ pub fn run_whole_repo_audit(opts: &WholeRepoAuditOptions) -> Result<AuditReport>
         })
         .collect();
 
-    if explicit_filters && candidate_files.is_empty() {
-        anyhow::bail!(
-            "audit path/pattern {:?} matched 0 supported test files",
-            opts.paths
-        );
+    // Verify every explicit path/glob matched at least 1 candidate file (no silent misses in mixed args).
+    for (raw, pats) in &filter_groups {
+        let hit = supported_test_pool
+            .iter()
+            .any(|(rel, _, _)| path_matches_audit_filter(rel, pats));
+        if !hit {
+            anyhow::bail!(
+                "audit path/pattern '{}' matched 0 supported test files",
+                raw
+            );
+        }
     }
+
+    let candidate_files: Vec<(String, LanguageId, bool)> = supported_test_pool
+        .into_iter()
+        .filter(|(rel, _, _)| path_matches_audit_filter(rel, &effective_filters))
+        .collect();
 
     let per_file: Vec<(usize, usize, usize, Vec<HollowFinding>)> = candidate_files
         .par_iter()
@@ -424,7 +441,11 @@ pub fn run_whole_repo_audit(opts: &WholeRepoAuditOptions) -> Result<AuditReport>
             if !has_tests_or_findings {
                 return None;
             }
-            let lines = if *is_test { src.lines().count() } else { 0 };
+            let lines = if *is_test {
+                src.lines().count()
+            } else {
+                res.inline_test_lines
+            };
             Some((1usize, res.tests_scanned, lines, res.findings))
         })
         .collect();

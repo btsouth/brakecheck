@@ -2,6 +2,15 @@
 
 All notable changes to `brakecheck` are documented here.
 
+## [0.4.1] - 2026-11-28
+
+### Real-World Audit Accuracy & Helper Resolution
+- **Multi-hop and imported assertion helpers:** Same-file assertion helper resolution now iterates to fixed point across Rust, TypeScript/JavaScript, and Python (resolving multi-hop test helper chains), and TS/JS recognizes imported `expect*` / `assert*` camelCase helpers (such as `expectNoAccessibilityViolations(...)`, while still excluding compile-time `expectTypeOf` / `assertType`).
+- **Go subprocess helpers & loop-fallback skips:** Recognizes standard Go `os.Getenv` + `os.Exit` subprocess test helpers (`GO_WANT_HELPER_PROCESS` pattern) so they are not flagged as assertion-free, and treats `t.Skip*` reached after an earlier `return` (e.g. loop fallback when no test resource is available) as conditional rather than an unconditional HIGH skip.
+- **Documented opt-in Rust `#[ignore = "reason"]` & Vitest `it.fails`:** Bare `#[ignore]` and `#[cfg(any())]` stay HIGH, while documented `#[ignore = "reason"]` benchmarks/manual tests and strict-xfail `it.fails`/`test.fails`/`test.fail` are reported at LOW severity so they stay visible without failing `--fail-on-hollow` or sinking whole-repo health scores. Inline `#[cfg(test)]` Rust test lines are now included in `test_lines`.
+- **Commented fallback `catch` blocks:** In TS/JS tests that already contain strong assertions, an intentionally commented empty `catch { /* ... */ }` probe is no longer flagged as a swallowed error (bare uncommented `catch {}` and assertion-free `catch` blocks remain HIGH).
+- **Additional `self-mock` layouts, mixed `audit` paths & diff skip parity:** Detects TS/JS self-mocks across `tests/unit/foo.test.ts -> ../../src/foo` and monorepo package `packages/a/tests/foo.test.ts -> ../src/foo`; validates every individual path/glob passed to `brakecheck audit` so mixed valid + unmatched globs fail cleanly; and aligns diff-mode skip detection with `audit` for conditional Python `@pytest.mark.skipif` / `@unittest.skipIf` / `@pytest.mark.xfail(strict=True)` and `it.todo`.
+
 ## [0.4.0] - 2026-11-28
 
 ### Whole-Repo Test Audit & Subsystem Sweeps

@@ -514,24 +514,62 @@ fn py_node_contains_assertion(node: Node<'_>, source: &str) -> bool {
     false
 }
 
+fn py_node_calls_helper(node: Node<'_>, source: &str, helpers: &BTreeSet<String>) -> bool {
+    if node.kind() == "call"
+        && let Some(f) = node.child_by_field_name("function")
+    {
+        let ft = node_text(f, source);
+        let method = ft.rsplit('.').next().unwrap_or(ft);
+        if helpers.contains(ft) || helpers.contains(method) {
+            return true;
+        }
+    }
+    let mut c = node.walk();
+    for ch in node.children(&mut c) {
+        if py_node_calls_helper(ch, source, helpers) {
+            return true;
+        }
+    }
+    false
+}
+
 fn collect_py_assertion_helpers(root: Node<'_>, source: &str) -> BTreeSet<String> {
-    let mut helpers = BTreeSet::new();
-    fn visit(node: Node<'_>, source: &str, helpers: &mut BTreeSet<String>) {
+    let mut funcs: Vec<(String, Node<'_>)> = Vec::new();
+    fn visit<'a>(node: Node<'a>, source: &str, out: &mut Vec<(String, Node<'a>)>) {
         if node.kind() == "function_definition"
             && let Some(name_n) = node.child_by_field_name("name")
             && let Some(body) = node.child_by_field_name("body")
         {
             let name = node_text(name_n, source);
-            if !name.starts_with("test_") && py_node_contains_assertion(body, source) {
-                helpers.insert(name.to_string());
+            if !name.starts_with("test_") {
+                out.push((name.to_string(), body));
             }
         }
         let mut c = node.walk();
         for ch in node.children(&mut c) {
-            visit(ch, source, helpers);
+            visit(ch, source, out);
         }
     }
-    visit(root, source, &mut helpers);
+    visit(root, source, &mut funcs);
+
+    let mut helpers = BTreeSet::new();
+    for (name, body) in &funcs {
+        if py_node_contains_assertion(*body, source) {
+            helpers.insert(name.clone());
+        }
+    }
+    for _ in 0..4 {
+        let mut added = false;
+        for (name, body) in &funcs {
+            if !helpers.contains(name) && py_node_calls_helper(*body, source, &helpers) {
+                helpers.insert(name.clone());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
     helpers
 }
 
@@ -945,6 +983,7 @@ pub fn audit_hollow_tests_detailed(
     Ok(FileAuditResult {
         findings,
         tests_scanned,
+        inline_test_lines: 0,
     })
 }
 

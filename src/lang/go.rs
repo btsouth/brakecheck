@@ -462,12 +462,24 @@ pub fn audit_hollow_tests_detailed(
         false
     }
 
+    /// Standard Go subprocess test helper pattern (`GO_WANT_HELPER_PROCESS` / `os.Getenv` + `os.Exit`),
+    /// invoked via `exec.Command(os.Args[0], "-test.run=^Test...Helper$")`.
+    fn is_go_subprocess_helper(body: Node<'_>, source: &str) -> bool {
+        let txt = node_text(body, source);
+        txt.contains("os.Exit(") && txt.contains("os.Getenv(")
+    }
+
     fn has_unconditional_go_skip(
         node: Node<'_>,
         source: &str,
         t_names: &BTreeSet<String>,
         inside_cond: bool,
+        saw_return: &mut bool,
     ) -> bool {
+        if node.kind() == "return_statement" {
+            *saw_return = true;
+            return false;
+        }
         let now_cond = inside_cond
             || matches!(
                 node.kind(),
@@ -477,6 +489,7 @@ pub fn audit_hollow_tests_detailed(
                     | "select_statement"
             );
         if !now_cond
+            && !*saw_return
             && node.kind() == "call_expression"
             && let Some(f) = node.child_by_field_name("function")
         {
@@ -489,7 +502,7 @@ pub fn audit_hollow_tests_detailed(
         }
         let mut c = node.walk();
         for ch in node.children(&mut c) {
-            if has_unconditional_go_skip(ch, source, t_names, now_cond) {
+            if has_unconditional_go_skip(ch, source, t_names, now_cond, saw_return) {
                 return true;
             }
         }
@@ -536,7 +549,10 @@ pub fn audit_hollow_tests_detailed(
                     None
                 };
 
-                if audit_skips && has_unconditional_go_skip(body, source, &t_names, false) {
+                let mut saw_return = false;
+                if audit_skips
+                    && has_unconditional_go_skip(body, source, &t_names, false, &mut saw_return)
+                {
                     findings.push(HollowFinding {
                         file: rel_path.to_string(),
                         line: node_line(node),
@@ -548,7 +564,9 @@ pub fn audit_hollow_tests_detailed(
                             .to_string(),
                     });
                 }
-                if !has_go_assertion(body, source, &t_names, suite_recv.as_deref()) {
+                if !is_go_subprocess_helper(body, source)
+                    && !has_go_assertion(body, source, &t_names, suite_recv.as_deref())
+                {
                     findings.push(HollowFinding {
                         file: rel_path.to_string(),
                         line: node_line(node),
@@ -589,6 +607,7 @@ pub fn audit_hollow_tests_detailed(
     Ok(FileAuditResult {
         findings,
         tests_scanned,
+        inline_test_lines: 0,
     })
 }
 

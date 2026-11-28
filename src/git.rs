@@ -752,8 +752,29 @@ fn looks_like_test_decl(line: &str) -> bool {
         || t.starts_with("#[async_std::test")
 }
 
+fn contains_exact_word_marker(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let after = abs + needle.len();
+        let before_ok =
+            abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
+        let after_ok =
+            after >= bytes.len() || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
 fn looks_like_skip_or_focus(line: &str) -> bool {
     let t = line.trim();
+    let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+    let is_strict_xfail =
+        contains_exact_word_marker(t, "@pytest.mark.xfail") && compact.contains("strict=True");
     contains_word_prefix(t, "it.skip(")
         || contains_word_prefix(t, "test.skip(")
         || contains_word_prefix(t, "test.fixme(")
@@ -771,9 +792,6 @@ fn looks_like_skip_or_focus(line: &str) -> bool {
         || contains_word_prefix(t, "test.concurrent.skip(")
         || contains_word_prefix(t, "it.concurrent.only(")
         || contains_word_prefix(t, "test.concurrent.only(")
-        || contains_word_prefix(t, "it.todo(")
-        || contains_word_prefix(t, "test.todo(")
-        || contains_word_prefix(t, "describe.todo(")
         || contains_word_prefix(t, "describe.skip(")
         || contains_word_prefix(t, "it.skip.each(")
         || contains_word_prefix(t, "test.skip.each(")
@@ -787,16 +805,17 @@ fn looks_like_skip_or_focus(line: &str) -> bool {
         || contains_word_prefix(t, "xdescribe(")
         || contains_word_prefix(t, "fit(")
         || contains_word_prefix(t, "fdescribe(")
-        || t.contains("@pytest.mark.skip")
-        || t.contains("@pytest.mark.xfail")
-        || (t.contains("pytestmark") && (t.contains("skip") || t.contains("xfail")))
+        || contains_exact_word_marker(t, "@pytest.mark.skip")
+        || (contains_exact_word_marker(t, "@pytest.mark.xfail") && !is_strict_xfail)
+        || (t.contains("pytestmark")
+            && (contains_exact_word_marker(t, "skip") || contains_exact_word_marker(t, "xfail")))
         || contains_word_prefix(t, "pytest.skip(")
         || contains_word_prefix(t, "pytest.xfail(")
-        || t.contains("@unittest.skip")
+        || contains_exact_word_marker(t, "@unittest.skip")
         || t.contains("unittest.SkipTest")
         || contains_word_prefix(t, "SkipTest(")
         || contains_word_prefix(t, "skipTest(")
-        || t.starts_with("#[ignore")
+        || compact == "#[ignore]"
         || t.contains("#[cfg(any())]")
         || contains_word_prefix(t, "t.Skip(")
         || contains_word_prefix(t, "t.Skipf(")

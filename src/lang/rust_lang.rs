@@ -603,22 +603,60 @@ fn rust_has_direct_assertion(node: Node<'_>, source: &str) -> bool {
     false
 }
 
+fn rust_body_calls_any_helper(node: Node<'_>, source: &str, helpers: &BTreeSet<String>) -> bool {
+    if node.kind() == "call_expression"
+        && let Some(f) = node.child_by_field_name("function")
+    {
+        let ft = node_text(f, source);
+        let tail = ft.rsplit("::").next().unwrap_or(ft);
+        if helpers.contains(tail) {
+            return true;
+        }
+    }
+    let mut c = node.walk();
+    for ch in node.children(&mut c) {
+        if rust_body_calls_any_helper(ch, source, helpers) {
+            return true;
+        }
+    }
+    false
+}
+
 fn collect_rust_assertion_helpers(root: Node<'_>, source: &str) -> BTreeSet<String> {
-    let mut helpers = BTreeSet::new();
-    fn visit(node: Node<'_>, source: &str, helpers: &mut BTreeSet<String>) {
+    let mut funcs: Vec<(String, Node<'_>)> = Vec::new();
+    fn collect_fns<'a>(node: Node<'a>, source: &str, out: &mut Vec<(String, Node<'a>)>) {
         if node.kind() == "function_item"
             && let Some(name_n) = node.child_by_field_name("name")
             && let Some(body) = node.child_by_field_name("body")
-            && rust_has_explicit_assertion_macro(body, source)
         {
-            helpers.insert(node_text(name_n, source).to_string());
+            out.push((node_text(name_n, source).to_string(), body));
         }
         let mut c = node.walk();
         for ch in node.children(&mut c) {
-            visit(ch, source, helpers);
+            collect_fns(ch, source, out);
         }
     }
-    visit(root, source, &mut helpers);
+    collect_fns(root, source, &mut funcs);
+
+    let mut helpers = BTreeSet::new();
+    for (name, body) in &funcs {
+        if rust_has_explicit_assertion_macro(*body, source) {
+            helpers.insert(name.clone());
+        }
+    }
+    // Fixed-point propagation for multi-hop assertion helpers (e.g. test -> helper_a -> helper_b -> assert!)
+    for _ in 0..6 {
+        let mut added = false;
+        for (name, body) in &funcs {
+            if !helpers.contains(name) && rust_body_calls_any_helper(*body, source, &helpers) {
+                helpers.insert(name.clone());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
     helpers
 }
 
@@ -643,6 +681,7 @@ pub fn audit_hollow_tests_detailed(
     let assertion_helpers = collect_rust_assertion_helpers(tree.root_node(), source);
     let mut findings = Vec::new();
     let mut tests_scanned = 0usize;
+    let mut inline_test_lines = 0usize;
 
     fn has_rust_assertion(node: Node<'_>, source: &str, helpers: &BTreeSet<String>) -> bool {
         if rust_has_direct_assertion(node, source) {
@@ -675,12 +714,13 @@ pub fn audit_hollow_tests_detailed(
         helpers: &BTreeSet<String>,
         audit_skips: bool,
         tests_scanned: &mut usize,
+        inline_test_lines: &mut usize,
         findings: &mut Vec<HollowFinding>,
     ) {
         if node.kind() == "function_item" && touches_changed_lines(node, changed_lines) {
             let mut is_test = false;
             let mut is_should_panic = false;
-            let mut is_ignored = false;
+            let mut ignore_sev: Option<FindingSeverity> = None;
             let mut prev = node.prev_sibling();
             while let Some(sib) = prev {
                 if sib.kind() == "attribute_item" {
@@ -692,8 +732,14 @@ pub fn audit_hollow_tests_detailed(
                         is_should_panic = true;
                     }
                     let compact: String = attr.chars().filter(|c| !c.is_whitespace()).collect();
-                    if compact.starts_with("#[ignore") || compact == "#[cfg(any())]" {
-                        is_ignored = true;
+                    if compact == "#[ignore]" || compact == "#[cfg(any())]" {
+                        ignore_sev = Some(FindingSeverity::High);
+                    } else if compact.starts_with("#[ignore=") {
+                        // Documented `#[ignore = "reason"]` (benchmarks, manual/live tests) is Low
+                        // rather than HIGH so opt-in tests don't break whole-repo `--fail-on-hollow`.
+                        if ignore_sev.is_none() {
+                            ignore_sev = Some(FindingSeverity::Low);
+                        }
                     }
                     prev = sib.prev_sibling();
                 } else if matches!(sib.kind(), "line_comment" | "block_comment") {
@@ -705,20 +751,35 @@ pub fn audit_hollow_tests_detailed(
 
             if is_test {
                 *tests_scanned += 1;
+                *inline_test_lines += node
+                    .end_position()
+                    .row
+                    .saturating_sub(node.start_position().row)
+                    + 1;
                 let name = node
                     .child_by_field_name("name")
                     .map(|n| node_text(n, source))
                     .unwrap_or("<test>");
-                if audit_skips && is_ignored {
+                if audit_skips && let Some(sev) = ignore_sev {
                     findings.push(HollowFinding {
                         file: rel_path.to_string(),
                         line: node_line(node),
                         test_name: name.to_string(),
-                        severity: FindingSeverity::High,
+                        severity: sev,
                         kind: FindingKind::TestSkipped,
-                        detail: "Rust test is disabled via `#[ignore]` or `#[cfg(any())]`."
-                            .to_string(),
-                        hint: "Re-enable the ignored test and verify it passes.".to_string(),
+                        detail: if sev == FindingSeverity::High {
+                            "Rust test is disabled via bare `#[ignore]` or `#[cfg(any())]`."
+                                .to_string()
+                        } else {
+                            "Rust test is marked opt-in via `#[ignore = \"...\"]`.".to_string()
+                        },
+                        hint: if sev == FindingSeverity::High {
+                            "Re-enable the ignored test or document why it is opt-in with `#[ignore = \"reason\"]`."
+                                .to_string()
+                        } else {
+                            "Confirm this opt-in test still runs on demand (`cargo test -- --ignored`)."
+                                .to_string()
+                        },
                     });
                 }
                 if !is_should_panic {
@@ -757,6 +818,7 @@ pub fn audit_hollow_tests_detailed(
                 helpers,
                 audit_skips,
                 tests_scanned,
+                inline_test_lines,
                 findings,
             );
         }
@@ -770,11 +832,13 @@ pub fn audit_hollow_tests_detailed(
         &assertion_helpers,
         audit_skips,
         &mut tests_scanned,
+        &mut inline_test_lines,
         &mut findings,
     );
     Ok(FileAuditResult {
         findings,
         tests_scanned,
+        inline_test_lines,
     })
 }
 
