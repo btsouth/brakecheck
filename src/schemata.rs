@@ -21,7 +21,24 @@ struct ActiveState {
 }
 
 static ACTIVE_STATE: OnceLock<Mutex<Option<ActiveState>>> = OnceLock::new();
+static SHADOW_DIRS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
 static HANDLER_INSTALLED: OnceLock<()> = OnceLock::new();
+
+pub fn register_shadow_dir(dir: PathBuf) {
+    ensure_signal_handler();
+    let list = SHADOW_DIRS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut guard) = list.lock() {
+        guard.push(dir);
+    }
+}
+
+pub fn unregister_shadow_dir(dir: &Path) {
+    if let Some(list) = SHADOW_DIRS.get()
+        && let Ok(mut guard) = list.lock()
+    {
+        guard.retain(|p| p != dir);
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct JournalEntry {
@@ -337,6 +354,7 @@ impl Drop for SchemataGuard {
 
 fn ensure_signal_handler() {
     let state_mutex = ACTIVE_STATE.get_or_init(|| Mutex::new(None));
+    let shadows_mutex = SHADOW_DIRS.get_or_init(|| Mutex::new(Vec::new()));
     HANDLER_INSTALLED.get_or_init(|| {
         let _ = ctrlc::set_handler(move || {
             crate::runner::kill_active_children();
@@ -349,6 +367,11 @@ fn ensure_signal_handler() {
                 let _ = std::fs::remove_file(state_dir.join(LOCK_FILE));
                 cleanup_state_dir_if_idle(&state_dir);
                 st.restored = true;
+            }
+            if let Ok(mut shadows) = shadows_mutex.lock() {
+                for dir in shadows.drain(..) {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
             }
             std::process::exit(130);
         });
@@ -783,8 +806,10 @@ pub fn instrument_source(
     match lang {
         LanguageId::TypeScript | LanguageId::Tsx | LanguageId::JavaScript | LanguageId::Jsx => {
             let (after_shebang, after_directive) = js_header_insert_offset(&out);
+            // Use hoisted `var` + lazy init inside the hoisted function so circular ESM imports
+            // calling a hoisted function at module load time never hit a TDZ ReferenceError!
             let helper_code = format!(
-                "const __bcSeen_{suffix}=new Set();function {helper_name}(i){{const g=globalThis;const m=g.{ENV_VAR}??g.process?.env?.{ENV_VAR}??g.Deno?.env?.get?.(\"{ENV_VAR}\");if(!m){{const p=g.process?.env?.{PROBE_ENV_VAR}??g.Deno?.env?.get?.(\"{PROBE_ENV_VAR}\");if(p&&!__bcSeen_{suffix}.has(i)){{__bcSeen_{suffix}.add(i);try{{if(g.process?.getBuiltinModule)g.process.getBuiltinModule(\"node:fs\").appendFileSync(p,i+\"\\n\");else if(typeof require===\"function\")require(\"fs\").appendFileSync(p,i+\"\\n\");else if(g.Deno?.writeTextFileSync)g.Deno.writeTextFileSync(p,i+\"\\n\",{{append:true,create:true}});}}catch{{}}}}}}return m===i;}}\n"
+                "var __bcSeen_{suffix};function {helper_name}(i){{const g=globalThis;const m=g.{ENV_VAR}??g.process?.env?.{ENV_VAR}??g.Deno?.env?.get?.(\"{ENV_VAR}\");if(!m){{const p=g.process?.env?.{PROBE_ENV_VAR}??g.Deno?.env?.get?.(\"{PROBE_ENV_VAR}\");if(p){{const s=(__bcSeen_{suffix}??=new Set());if(!s.has(i)){{s.add(i);try{{if(g.process?.getBuiltinModule)g.process.getBuiltinModule(\"node:fs\").appendFileSync(p,i+\"\\n\");else if(typeof require===\"function\")require(\"fs\").appendFileSync(p,i+\"\\n\");else if(g.Deno?.writeTextFileSync)g.Deno.writeTextFileSync(p,i+\"\\n\",{{append:true,create:true}});}}catch{{}}}}}}}}return m===i;}}\n"
             );
             out.insert_str(after_directive, &helper_code);
             if matches!(lang, LanguageId::TypeScript | LanguageId::Tsx) {

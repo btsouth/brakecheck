@@ -550,7 +550,9 @@ fn is_rust_test_attr(attr_text: &str) -> bool {
         || trimmed.starts_with("test_case::test_case")
 }
 
-fn rust_has_direct_assertion(node: Node<'_>, source: &str) -> bool {
+/// True if a node contains an explicit assertion macro (used to identify same-file assertion helpers
+/// without mistakenly treating any utility function that happens to call `.unwrap()` as an assertion helper).
+fn rust_has_explicit_assertion_macro(node: Node<'_>, source: &str) -> bool {
     if node.kind() == "macro_invocation"
         && let Some(m) = node.child_by_field_name("macro")
     {
@@ -565,6 +567,19 @@ fn rust_has_direct_assertion(node: Node<'_>, source: &str) -> bool {
         {
             return true;
         }
+    }
+    let mut cursor = node.walk();
+    for ch in node.children(&mut cursor) {
+        if rust_has_explicit_assertion_macro(ch, source) {
+            return true;
+        }
+    }
+    false
+}
+
+fn rust_has_direct_assertion(node: Node<'_>, source: &str) -> bool {
+    if rust_has_explicit_assertion_macro(node, source) {
+        return true;
     }
     if node.kind() == "call_expression" {
         let txt = node_text(node, source);
@@ -594,7 +609,7 @@ fn collect_rust_assertion_helpers(root: Node<'_>, source: &str) -> BTreeSet<Stri
         if node.kind() == "function_item"
             && let Some(name_n) = node.child_by_field_name("name")
             && let Some(body) = node.child_by_field_name("body")
-            && rust_has_direct_assertion(body, source)
+            && rust_has_explicit_assertion_macro(body, source)
         {
             helpers.insert(node_text(name_n, source).to_string());
         }

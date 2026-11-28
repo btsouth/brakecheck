@@ -139,18 +139,25 @@ pub struct Mutant {
 }
 
 impl Mutant {
-    /// Deterministic 8-hex-char stable identifier derived from file, byte span, kind, and replacement.
-    pub fn compute_key(&self) -> String {
+    /// Deterministic 8-hex-char stable identifier derived from file, kind, original, replacement,
+    /// and occurrence index within the file (stable across line edits above this mutant).
+    pub fn compute_key_with_occurrence(&self, occurrence_idx: usize) -> String {
         let mut h = Sha256::new();
         h.update(self.file.as_bytes());
         h.update(b"\0");
-        h.update(self.start_byte.to_le_bytes());
-        h.update(self.end_byte.to_le_bytes());
         h.update(self.kind.as_str().as_bytes());
         h.update(b"\0");
+        h.update(self.original.as_bytes());
+        h.update(b"\0");
         h.update(self.replacement.as_bytes());
+        h.update(b"\0");
+        h.update(occurrence_idx.to_le_bytes());
         let d = h.finalize();
         format!("{:02x}{:02x}{:02x}{:02x}", d[0], d[1], d[2], d[3])
+    }
+
+    pub fn compute_key(&self) -> String {
+        self.compute_key_with_occurrence(0)
     }
 }
 
@@ -260,15 +267,33 @@ pub fn select_mutants_filtered(
     let total_candidates = candidates.len();
 
     let mut by_file: BTreeMap<String, Vec<Mutant>> = BTreeMap::new();
-    for mut m in candidates {
-        if m.key.is_empty() {
-            m.key = m.compute_key();
-        }
+    for m in candidates {
         by_file.entry(m.file.clone()).or_default().push(m);
     }
 
     let mut compatible_by_file: Vec<Vec<Mutant>> = Vec::new();
     for (_file, mut list) in by_file {
+        // Assign stable content+occurrence keys in deterministic source order before filtering
+        list.sort_by_key(|m| {
+            (
+                m.start_byte,
+                m.end_byte,
+                m.kind.as_str(),
+                m.replacement.clone(),
+            )
+        });
+        let mut occ: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+        for m in &mut list {
+            if m.key.is_empty() {
+                let sig = (
+                    m.kind.as_str().to_string(),
+                    m.original.clone(),
+                    m.replacement.clone(),
+                );
+                let idx = *occ.entry(sig).and_modify(|c| *c += 1).or_insert(0);
+                m.key = m.compute_key_with_occurrence(idx);
+            }
+        }
         // Prefer narrower spans first when impact and start_byte tie
         list.sort_by_key(|m| (m.impact, m.start_byte, m.end_byte));
         let mut kept: Vec<Mutant> = Vec::new();
@@ -292,9 +317,14 @@ pub fn select_mutants_filtered(
         }
     }
 
-    // Round-robin across files by impact so one large file doesn't starve the rest of the diff
+    // Round-robin across files by impact so one large file doesn't starve the rest of the diff.
+    // If `--only` contains numeric IDs, preserve the exact `max_mutants` cap so numeric IDs match
+    // the normal run; only lift the cap when filtering purely by stable hex keys.
+    let only_has_numeric = only_filters
+        .iter()
+        .any(|s| s.trim().chars().all(|c| c.is_ascii_digit()) && !s.trim().is_empty());
     let mut chosen = Vec::new();
-    let limit = if max_mutants == 0 || !only_filters.is_empty() {
+    let limit = if max_mutants == 0 || (!only_filters.is_empty() && !only_has_numeric) {
         usize::MAX
     } else {
         max_mutants

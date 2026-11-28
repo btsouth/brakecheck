@@ -351,6 +351,14 @@ pub fn audit_hollow_tests(
         {
             return false;
         }
+        // Ignore setup/mock-controller constructors that take `t` without asserting anything
+        let tail = fn_txt.rsplit('.').next().unwrap_or(fn_txt);
+        if matches!(
+            tail,
+            "NewController" | "New" | "NewWithT" | "WithContext" | "Background" | "Cleanup"
+        ) {
+            return false;
+        }
         let Some(args) = call_node.child_by_field_name("arguments") else {
             return false;
         };
@@ -384,29 +392,39 @@ pub fn audit_hollow_tests(
                 ft.strip_prefix(sr)
                     .and_then(|rest| rest.strip_prefix('.'))
                     .is_some_and(|m| {
-                        matches!(
-                            m,
-                            "Equal"
-                                | "NotEqual"
-                                | "NoError"
-                                | "Error"
-                                | "ErrorIs"
-                                | "ErrorContains"
-                                | "True"
-                                | "False"
-                                | "Nil"
-                                | "NotNil"
-                                | "Empty"
-                                | "NotEmpty"
-                                | "Contains"
-                                | "Len"
-                                | "Panics"
-                                | "Require"
-                                | "Assert"
-                                | "Fail"
-                                | "FailNow"
-                        ) || m.starts_with("Require().")
-                            || m.starts_with("Assert().")
+                        // Accept `<recv>.T().Error* / Fatal* / Fail*`
+                        if let Some(tm) = m.strip_prefix("T().") {
+                            return matches!(
+                                tm,
+                                "Error" | "Errorf" | "Fatal" | "Fatalf" | "Fail" | "FailNow"
+                            );
+                        }
+                        if m.starts_with("Require().") || m.starts_with("Assert().") {
+                            return true;
+                        }
+                        // Testify suite exposes ~80 assertion methods directly on `s`; accept any exported
+                        // method on the suite receiver except lifecycle/logging/accessor methods.
+                        let head = m.split('.').next().unwrap_or(m);
+                        let is_exported =
+                            head.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+                        is_exported
+                            && !matches!(
+                                head,
+                                "T" | "Run"
+                                    | "Log"
+                                    | "Logf"
+                                    | "SetupSuite"
+                                    | "SetupTest"
+                                    | "SetupSubTest"
+                                    | "TearDownSuite"
+                                    | "TearDownTest"
+                                    | "TearDownSubTest"
+                                    | "BeforeTest"
+                                    | "AfterTest"
+                                    | "SetT"
+                                    | "SetS"
+                                    | "HandleStats"
+                            )
                     })
             });
             let is_gomega = matches!(ft, "Expect" | "Eventually" | "Consistently" | "Ω")

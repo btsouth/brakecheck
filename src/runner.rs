@@ -1376,9 +1376,99 @@ fn read_cargo_toml_info(project_root: &Path) -> (Option<String>, bool, BTreeSet<
     (pkg_name, is_workspace, non_harness)
 }
 
-/// Build `CARGO_ENCODED_RUSTFLAGS` appending `--cap-lints=warn` so instrumented crates with
-/// `#![deny(warnings)]` or `RUSTFLAGS=-D warnings` compile cleanly without quarantining valid mutants!
-fn cargo_encoded_rustflags_cap_lints() -> String {
+fn rustc_host_triple() -> Option<String> {
+    static HOST: OnceLock<Option<String>> = OnceLock::new();
+    HOST.get_or_init(|| {
+        let out = Command::new("rustc").arg("-vV").output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|l| l.strip_prefix("host:").map(|s| s.trim().to_string()))
+    })
+    .clone()
+}
+
+fn parse_toml_rustflags(val: &toml::Value) -> Option<Vec<String>> {
+    if let Some(arr) = val.as_array() {
+        let flags: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        if !flags.is_empty() {
+            return Some(flags);
+        }
+    } else if let Some(s) = val.as_str() {
+        let flags: Vec<String> = s.split_whitespace().map(String::from).collect();
+        if !flags.is_empty() {
+            return Some(flags);
+        }
+    }
+    None
+}
+
+/// Read effective rustflags from `.cargo/config.toml` / `.cargo/config` (walking from `project_root`
+/// up to `work_dir` and `$CARGO_HOME` / `~/.cargo`) so setting `CARGO_ENCODED_RUSTFLAGS` never
+/// discards project-configured `--cfg` or linker flags!
+fn read_cargo_config_rustflags(project_root: &Path, work_dir: &Path) -> Vec<String> {
+    let mut dirs = Vec::new();
+    let mut cur = Some(project_root);
+    while let Some(d) = cur {
+        dirs.push(d.to_path_buf());
+        if d == work_dir {
+            break;
+        }
+        cur = d.parent();
+    }
+    if let Some(ch) = std::env::var_os("CARGO_HOME") {
+        dirs.push(PathBuf::from(ch));
+    } else if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        dirs.push(PathBuf::from(home).join(".cargo"));
+    }
+
+    let host = rustc_host_triple();
+    for dir in dirs {
+        for rel in [
+            ".cargo/config.toml",
+            ".cargo/config",
+            "config.toml",
+            "config",
+        ] {
+            let p = dir.join(rel);
+            if !p.is_file() {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
+                continue;
+            };
+            // Target-specific rustflags take precedence over `[build] rustflags` in Cargo
+            if let Some(ref triple) = host
+                && let Some(tf) = val
+                    .get("target")
+                    .and_then(|t| t.get(triple))
+                    .and_then(|t| t.get("rustflags"))
+                && let Some(flags) = parse_toml_rustflags(tf)
+            {
+                return flags;
+            }
+            if let Some(bf) = val.get("build").and_then(|b| b.get("rustflags"))
+                && let Some(flags) = parse_toml_rustflags(bf)
+            {
+                return flags;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Build `CARGO_ENCODED_RUSTFLAGS` preserving existing env OR `.cargo/config.toml` rustflags
+/// and appending `--cap-lints=warn` so `#![deny(warnings)]` / `-D warnings` never quarantine valid mutants.
+fn cargo_encoded_rustflags_cap_lints(project_root: &Path, work_dir: &Path) -> String {
     let mut flags: Vec<String> = if let Ok(enc) = std::env::var("CARGO_ENCODED_RUSTFLAGS")
         && !enc.is_empty()
     {
@@ -1388,7 +1478,7 @@ fn cargo_encoded_rustflags_cap_lints() -> String {
     {
         rf.split_whitespace().map(String::from).collect()
     } else {
-        Vec::new()
+        read_cargo_config_rustflags(project_root, work_dir)
     };
     flags.push("--cap-lints=warn".to_string());
     flags.join("\x1f")
@@ -1400,8 +1490,12 @@ fn prepare_rust_compile_once(
     project_root: &Path,
     all_tests: bool,
 ) -> Result<ExecPlan> {
-    let (pkg_name, is_workspace, non_harness_targets) = read_cargo_toml_info(project_root);
-    let selected_pkg = if all_tests { None } else { pkg_name.clone() };
+    let (root_pkg_name, is_workspace, _root_non_harness) = read_cargo_toml_info(project_root);
+    let selected_pkg = if all_tests {
+        None
+    } else {
+        root_pkg_name.clone()
+    };
 
     let mut args = vec!["test", "--no-run", "--message-format=json"];
     if all_tests && is_workspace {
@@ -1412,11 +1506,12 @@ fn prepare_rust_compile_once(
         args.push(name);
     }
 
+    let cap_rustflags = cargo_encoded_rustflags_cap_lints(project_root, work_dir);
     let mut cargo_cmd = Command::new("cargo");
-    cargo_cmd.args(&args).current_dir(project_root).env(
-        "CARGO_ENCODED_RUSTFLAGS",
-        cargo_encoded_rustflags_cap_lints(),
-    );
+    cargo_cmd
+        .args(&args)
+        .current_dir(project_root)
+        .env("CARGO_ENCODED_RUSTFLAGS", &cap_rustflags);
 
     // In isolated shadow mode, reuse the repo's existing `target/` directory if present so
     // dependencies don't recompile from scratch (never creating a new `target/` if none existed!).
@@ -1464,6 +1559,8 @@ fn prepare_rust_compile_once(
         }
     }
 
+    // Cache per-manifest Cargo.toml metadata so workspace members get their own CARGO_PKG_NAME & harness settings!
+    let mut manifest_cache: BTreeMap<PathBuf, (Option<String>, BTreeSet<String>)> = BTreeMap::new();
     let mut binaries = Vec::new();
     for line in stdout_str.lines() {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(line)
@@ -1480,6 +1577,11 @@ fn prepare_rust_compile_once(
                     .and_then(|m| Path::new(m).parent())
                     .map(PathBuf::from)
                     .unwrap_or_else(|| project_root.to_path_buf());
+                let (member_pkg, member_non_harness) =
+                    manifest_cache.entry(pkg_dir.clone()).or_insert_with(|| {
+                        let (pn, _, nh) = read_cargo_toml_info(&pkg_dir);
+                        (pn, nh)
+                    });
                 let target_name = val
                     .pointer("/target/name")
                     .and_then(|n| n.as_str())
@@ -1488,12 +1590,14 @@ fn prepare_rust_compile_once(
                     "CARGO_MANIFEST_DIR".to_string(),
                     pkg_dir.to_string_lossy().to_string(),
                 )];
-                if let Some(ref pn) = pkg_name {
+                if let Some(ref pn) = *member_pkg {
+                    extra_env.push(("CARGO_PKG_NAME".to_string(), pn.clone()));
+                } else if let Some(ref pn) = root_pkg_name {
                     extra_env.push(("CARGO_PKG_NAME".to_string(), pn.clone()));
                 }
                 extra_env.extend(bin_exes.iter().cloned());
 
-                let bin_args = if non_harness_targets.contains(target_name) {
+                let bin_args = if member_non_harness.contains(target_name) {
                     Vec::new()
                 } else {
                     vec!["--quiet".into()]
@@ -1509,10 +1613,7 @@ fn prepare_rust_compile_once(
             program: "cargo".into(),
             args: vec!["test".into(), "--quiet".into()],
             cwd: project_root.to_path_buf(),
-            extra_env: vec![(
-                "CARGO_ENCODED_RUSTFLAGS".to_string(),
-                cargo_encoded_rustflags_cap_lints(),
-            )],
+            extra_env: vec![("CARGO_ENCODED_RUSTFLAGS".to_string(), cap_rustflags)],
             is_custom_cmd: false,
             allow_zero_test_fast_path: false,
         });
@@ -1672,12 +1773,22 @@ pub fn run_mutants(
 
     let reached_ids = probe_path.map(read_probe_reached_ids).unwrap_or_default();
     let has_browser_e2e = plan.has_browser_e2e();
-    let can_skip_unreached = !reached_ids.is_empty() && !has_browser_e2e;
+    // Skip an unreached mutant ONLY if at least one site in the SAME file was reached during
+    // baseline (proving that file executes in a probe-capable runtime, avoiding false skips in
+    // multi-runtime suites like Vitest + browser/workerd pools!).
+    let reached_files: BTreeSet<&str> = mutants
+        .iter()
+        .filter(|m| reached_ids.contains(&m.id))
+        .map(|m| m.file.as_str())
+        .collect();
 
     let mut outcomes = Vec::with_capacity(mutants.len());
     let mut to_execute: Vec<&Mutant> = Vec::new();
     for m in mutants {
-        if can_skip_unreached && !reached_ids.contains(&m.id) {
+        if !has_browser_e2e
+            && reached_files.contains(m.file.as_str())
+            && !reached_ids.contains(&m.id)
+        {
             outcomes.push(MutantOutcome {
                 id: m.id,
                 key: m.key.clone(),
@@ -1753,10 +1864,10 @@ pub fn run_mutants(
                         let _ = std::io::stderr().flush();
                     }
                 }
-                let covered = if reached_ids.is_empty() {
-                    None
-                } else {
+                let covered = if reached_files.contains(m.file.as_str()) {
                     Some(reached_ids.contains(&m.id))
+                } else {
+                    None
                 };
                 MutantOutcome {
                     id: m.id,

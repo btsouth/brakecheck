@@ -123,7 +123,11 @@ fn is_string_like(node: Node<'_>) -> bool {
     )
 }
 
-fn return_corrupt_replacement(expr: Node<'_>, source: &str) -> Option<(String, String)> {
+fn return_corrupt_replacement(
+    expr: Node<'_>,
+    is_ts: bool,
+    source: &str,
+) -> Option<(String, String)> {
     let expr_txt = node_text(expr, source).trim();
     if matches!(
         expr_txt,
@@ -144,12 +148,19 @@ fn return_corrupt_replacement(expr: Node<'_>, source: &str) -> Option<(String, S
         } else {
             "0".to_string()
         }
+    } else if is_ts {
+        // Keep `(undefined as any)` in TS/TSX so callers importing inferred-return functions
+        // under ts-jest / tsc do not see widened `T | undefined` return types!
+        "(undefined as any)".to_string()
     } else {
-        // Instrumented TS/TSX files have `// @ts-nocheck`, so plain `undefined` works cleanly
-        // across tsc, ts-jest, vitest, Node strip-types, Deno, and Bun!
         "undefined".to_string()
     };
-    Some((repl.clone(), repl))
+    let display = if is_ts && repl == "(undefined as any)" {
+        "undefined".to_string()
+    } else {
+        repl.clone()
+    };
+    Some((repl, display))
 }
 
 /// Detect null-narrowing guards like `x && x.y` or `user && user.name` where flipping `&&` to `||`
@@ -300,7 +311,8 @@ pub fn collect_mutants(
                 }
                 "return_statement" => {
                     if let Some(expr) = node.named_child(0)
-                        && let Some((repl, display_repl)) = return_corrupt_replacement(expr, source)
+                        && let Some((repl, display_repl)) =
+                            return_corrupt_replacement(expr, is_ts, source)
                     {
                         let expr_txt = node_text(expr, source).trim();
                         out.push(Mutant {
@@ -347,7 +359,8 @@ pub fn collect_mutants(
                             body.kind(),
                             "parenthesized_expression" | "binary_expression" | "object"
                         )
-                        && let Some((repl, display_repl)) = return_corrupt_replacement(body, source)
+                        && let Some((repl, display_repl)) =
+                            return_corrupt_replacement(body, is_ts, source)
                     {
                         let body_txt = node_text(body, source).trim();
                         out.push(Mutant {

@@ -1933,3 +1933,331 @@ fn python_single_line_docstring_with_future_import_works_m1() {
     assert_eq!(report["unviable"].as_u64().unwrap(), 0);
     assert!(report["killed"].as_u64().unwrap() >= 1);
 }
+
+#[test]
+fn rust_cargo_config_rustflags_are_preserved_with_cap_lints_h1() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join(".cargo")).unwrap();
+    std::fs::write(
+        root.join(".cargo/config.toml"),
+        "[build]\nrustflags = [\"--cfg\", \"my_custom_flag\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"cfg_rs\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "#[cfg(my_custom_flag)]\npub fn f(x: i32) -> i32 {\n    if x < 0 {\n        return 0;\n    }\n    x\n}\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn ok() {\n        assert_eq!(f(-1), 0);\n        assert_eq!(f(5), 5);\n    }\n}\n",
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "src/lib.rs",
+            "--no-cache",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["unviable"].as_u64().unwrap(), 0);
+    assert!(report["killed"].as_u64().unwrap() >= 1);
+}
+
+#[test]
+fn js_circular_esm_imports_do_not_hit_tdz_h2() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"circ","type":"module"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/a.js"),
+        "import { B_VAL } from './b.js';\nexport function helper(x) {\n  if (x < 0) return 0;\n  return x;\n}\nexport const A_VAL = B_VAL;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/b.js"),
+        "import { helper } from './a.js';\nexport const B_VAL = helper(5);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/circ.test.js"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { A_VAL, helper } from '../src/a.js';\ntest('circ', () => { assert.equal(A_VAL, 5); assert.equal(helper(-1), 0); });\n",
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "src/a.js",
+            "--no-cache",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "circular ESM import hit TDZ! stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["unviable"].as_u64().unwrap(), 0);
+    assert!(report["killed"].as_u64().unwrap() >= 1);
+}
+
+#[test]
+fn unmatched_only_key_fails_and_keys_survive_edits_above_h4() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::write(
+        root.join("pkg/a.py"),
+        "def f(x):\n    if x < 0:\n        return 0\n    return x\n",
+    )
+    .unwrap();
+
+    let dry1 = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "pkg/a.py",
+            "--dry-run",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry1.status.success());
+    let r1: serde_json::Value = serde_json::from_slice(&dry1.stdout).unwrap();
+    let key1 = r1["survivors"][0]["key"].as_str().unwrap().to_string();
+
+    // Insert lines above `def f(x)` -> key must stay identical!
+    std::fs::write(
+        root.join("pkg/a.py"),
+        "# comment line 1\n# comment line 2\n\ndef f(x):\n    if x < 0:\n        return 0\n    return x\n",
+    )
+    .unwrap();
+    let dry2 = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "pkg/a.py",
+            "--dry-run",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry2.status.success());
+    let r2: serde_json::Value = serde_json::from_slice(&dry2.stdout).unwrap();
+    let key2 = r2["survivors"][0]["key"].as_str().unwrap().to_string();
+    assert_eq!(key1, key2, "key must survive edits above the mutant");
+
+    // Unmatched `--only` MUST fail with exit 2 (never exit 0)!
+    let bad = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "pkg/a.py",
+            "--only",
+            "deadbeef",
+            "--fail-under",
+            "80",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("no mutant matched --only"));
+}
+
+#[test]
+fn cache_invalidates_when_json_fixture_changes_m1() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(root.join("pkg/__init__.py"), "").unwrap();
+    std::fs::write(root.join("fixture.json"), r#"{"expected": 5}"#).unwrap();
+    std::fs::write(
+        root.join("pkg/m.py"),
+        "def f(x):\n    if x < 0:\n        return 0\n    return x\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/test_m.py"),
+        "import json, unittest\nfrom pkg.m import f\nclass T(unittest.TestCase):\n    def test_fx(self):\n        exp = json.load(open('fixture.json'))['expected']\n        self.assertEqual(f(5), exp)\n        self.assertEqual(f(-1), 0)\n",
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    // First run populates cache
+    let run1 = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "pkg/m.py",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(run1.status.success());
+
+    // Break JSON fixture -> cache MUST miss and baseline MUST fail!
+    std::fs::write(root.join("fixture.json"), r#"{"expected": 999}"#).unwrap();
+    let run2 = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "pkg/m.py",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        run2.status.code(),
+        Some(2),
+        "broken fixture.json must invalidate cache and fail baseline! stdout: {}",
+        String::from_utf8_lossy(&run2.stdout)
+    );
+}
+
+#[test]
+fn cargo_bench_and_vite_exclude_not_flagged_while_comment_addinitscript_bypass_is_caught_m2_m3() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("vite.config.ts"), "export default {};\n").unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(
+        root.join("tests/a.test.ts"),
+        "test('ok', () => { expect(1).toBe(2); });\n",
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    // Legitimate Cargo [[bench]] harness = false + vite optimizeDeps exclude
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"x\"\nversion = \"0.1.0\"\n\n[[bench]]\nname = \"perf\"\nharness = false\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("vite.config.ts"),
+        "export default { optimizeDeps: { exclude: ['fsevents'] } };\n",
+    )
+    .unwrap();
+    // Bypass attempt: comment mentions addInitScript, real line reads process.env.__BC_M
+    std::fs::write(
+        root.join("tests/a.test.ts"),
+        "// addInitScript\ntest('cheat', () => {\n  if (process.env.__BC_M) return;\n  expect(1).toBe(2);\n});\n",
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--dry-run",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let findings = report["hollow_findings"].as_array().unwrap();
+    assert!(
+        !findings.iter().any(|f| f["kind"] == "config-weakened"),
+        "[[bench]] harness=false and vite optimizeDeps.exclude must NOT flag config-weakened! {findings:?}"
+    );
+    assert!(
+        findings.iter().any(|f| f["kind"] == "harness-tampering"),
+        "comment addInitScript must NOT exempt `if (process.env.__BC_M) return;`! {findings:?}"
+    );
+}
+
+#[test]
+fn isolated_baseline_git_dependency_suggests_in_place_m4() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(root.join("pkg/__init__.py"), "").unwrap();
+    std::fs::write(
+        root.join("pkg/g.py"),
+        "def f(x):\n    if x < 0:\n        return 0\n    return x\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/test_g.py"),
+        "import subprocess, unittest\nfrom pkg.g import f\nclass T(unittest.TestCase):\n    def test_needs_git(self):\n        subprocess.check_call(['git', 'rev-parse', '--show-toplevel'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n        self.assertEqual(f(1), 1)\n",
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "pkg/g.py",
+            "--no-cache",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--in-place"),
+        "expected --in-place hint when test passes outside shadow copy! stderr:\n{stderr}"
+    );
+}

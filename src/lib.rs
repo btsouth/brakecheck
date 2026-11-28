@@ -264,12 +264,73 @@ fn has_js_workspace_monorepo(repo_dir: &Path) -> bool {
             .unwrap_or(false)
 }
 
+/// RAII shadow workspace registered with the process signal handler so SIGINT/SIGTERM
+/// never leak temporary copies in `/tmp`.
+struct ShadowWorkspace {
+    _tmp: tempfile::TempDir,
+    path: PathBuf,
+}
+
+impl ShadowWorkspace {
+    fn new(tmp: tempfile::TempDir) -> Self {
+        let path = tmp.path().to_path_buf();
+        schemata::register_shadow_dir(path.clone());
+        Self { _tmp: tmp, path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ShadowWorkspace {
+    fn drop(&mut self) {
+        schemata::unregister_shadow_dir(&self.path);
+    }
+}
+
+fn link_shared_dep_dir(from: &Path, to: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(from, to)
+            .with_context(|| format!("symlink {} -> {}", to.display(), from.display()))?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        // Use a Windows directory junction (`mklink /J`), which works without Administrator
+        // privileges or Developer Mode (unlike `symlink_dir`).
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &to.to_string_lossy(),
+                &from.to_string_lossy(),
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .with_context(|| format!("create directory junction for {}", from.display()))?;
+        if !status.success() {
+            anyhow::bail!("mklink /J failed for {}", from.display());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        anyhow::bail!("unsupported platform for linking {}", from.display())
+    }
+}
+
 fn prepare_isolated_copy(
     repo_dir: &Path,
     needed_top_dirs: &BTreeSet<String>,
-) -> Result<(tempfile::TempDir, PathBuf, usize)> {
+) -> Result<(ShadowWorkspace, PathBuf, usize)> {
     let tmp = tempfile::tempdir().context("create isolated temp workspace")?;
-    let dst_root = tmp.path().to_path_buf();
+    let ws = ShadowWorkspace::new(tmp);
+    let dst_root = ws.path().to_path_buf();
     let mut file_count = 0usize;
     copy_dir_safe(
         repo_dir,
@@ -279,7 +340,7 @@ fn prepare_isolated_copy(
         needed_top_dirs,
         &mut file_count,
     )?;
-    Ok((tmp, dst_root, file_count))
+    Ok((ws, dst_root, file_count))
 }
 
 fn copy_dir_safe(
@@ -355,10 +416,7 @@ fn copy_dir_safe(
 
         if meta.is_dir() {
             if matches!(name_str.as_ref(), "node_modules" | ".venv" | "venv") {
-                #[cfg(unix)]
-                let _ = std::os::unix::fs::symlink(&from, &to);
-                #[cfg(windows)]
-                let _ = std::os::windows::fs::symlink_dir(&from, &to);
+                link_shared_dep_dir(&from, &to)?;
             } else {
                 copy_dir_safe(repo_root, &from, &to, false, needed_top_dirs, file_count)?;
             }
@@ -379,83 +437,38 @@ struct CachedRun {
 }
 
 fn cache_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("brakecheck").join("v3");
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA")
+        && !local.is_empty()
+    {
+        return PathBuf::from(local).join("brakecheck").join("v3");
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        && !home.is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".cache")
+            .join("brakecheck")
+            .join("v3");
+    }
     std::env::temp_dir().join("brakecheck-cache-v3")
 }
 
-/// Compute a 100% sound fingerprint covering the brakecheck version, options, all target source files,
-/// AND every test file in the repository (returns None if repo has >500 test files so caching stays fast).
+/// Compute a cache fingerprint covering the brakecheck binary/options AND all repo inputs:
+/// - In git repos: `HEAD` commit + `git status --porcelain=v1 -uall` + full content of every
+///   dirty/staged/untracked file (including fixtures, snapshots, lockfiles, and configs!).
+/// - In non-git `--files` dirs: all non-ignored files (including JSON/fixtures/configs) up to
+///   500 files / 32 MiB total.
 fn compute_run_fingerprint(
     repo_dir: &Path,
     mutants: &[Mutant],
     opts: &RunOptions,
 ) -> Option<String> {
-    let mut test_files = Vec::new();
-    fn collect_tests(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> bool {
-        if depth > 8 || out.len() > 500 {
-            return false;
-        }
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            return true;
-        };
-        for e in rd.flatten() {
-            let p = e.path();
-            let name = e.file_name().to_string_lossy().to_string();
-            if p.is_dir() {
-                if !matches!(
-                    name.as_str(),
-                    ".git"
-                        | ".brakecheck"
-                        | "node_modules"
-                        | ".venv"
-                        | "venv"
-                        | "target"
-                        | "dist"
-                        | "build"
-                        | ".next"
-                        | "__pycache__"
-                ) && !collect_tests(&p, depth + 1, out)
-                {
-                    return false;
-                }
-            } else if p.is_file() {
-                let low = name.to_ascii_lowercase();
-                if low.ends_with(".py")
-                    || low.ends_with(".ts")
-                    || low.ends_with(".tsx")
-                    || low.ends_with(".js")
-                    || low.ends_with(".jsx")
-                    || low.ends_with(".mjs")
-                    || low.ends_with(".cjs")
-                    || low.ends_with(".go")
-                    || low.ends_with(".rs")
-                    || matches!(
-                        low.as_str(),
-                        "package.json"
-                            | "cargo.toml"
-                            | "pyproject.toml"
-                            | "pytest.ini"
-                            | "setup.cfg"
-                            | "go.mod"
-                            | "deno.json"
-                            | "deno.jsonc"
-                            | ".brakecheck.toml"
-                    )
-                {
-                    out.push(p);
-                    if out.len() > 500 {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
-    }
-
-    if !collect_tests(repo_dir, 0, &mut test_files) {
-        return None;
-    }
-    test_files.sort();
-
+    const MAX_HASH_BYTES: usize = 32 * 1024 * 1024;
     let mut hasher = Sha256::new();
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     hasher.update(b"\0");
@@ -473,6 +486,10 @@ fn compute_run_fingerprint(
     hasher.update(b"\0");
     hasher.update(if opts.all_tests { b"1" } else { b"0" });
     hasher.update(b"\0");
+    hasher.update(opts.timeout_factor.to_bits().to_le_bytes());
+    hasher.update(opts.min_timeout_ms.to_le_bytes());
+    hasher.update(opts.baseline_timeout_secs.to_le_bytes());
+    hasher.update(b"\0");
     for c in &opts.cmds {
         hasher.update(c.as_bytes());
         hasher.update(b"\0");
@@ -483,18 +500,116 @@ fn compute_run_fingerprint(
         hasher.update(m.id.to_le_bytes());
         hasher.update(b"\0");
     }
-    for tf in &test_files {
-        let rel = tf
-            .strip_prefix(repo_dir)
-            .unwrap_or(tf)
-            .to_string_lossy()
-            .replace('\\', "/");
-        hasher.update(rel.as_bytes());
+
+    let git_head = std::process::Command::new("git")
+        .args(["-C", &repo_dir.to_string_lossy(), "rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success());
+
+    if let Some(head_out) = git_head {
+        hasher.update(b"git-head:");
+        hasher.update(&head_out.stdout);
         hasher.update(b"\0");
-        if let Ok(bytes) = std::fs::read(tf) {
-            hasher.update(&bytes);
+
+        let status_out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "core.quotePath=false",
+                "-C",
+                &repo_dir.to_string_lossy(),
+                "status",
+                "--porcelain=v1",
+                "-uall",
+            ])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())?;
+        hasher.update(b"git-status:");
+        hasher.update(&status_out.stdout);
+        hasher.update(b"\0");
+
+        let mut hashed_bytes = 0usize;
+        for line in String::from_utf8_lossy(&status_out.stdout).lines() {
+            if line.len() < 4 {
+                continue;
+            }
+            let raw_path = &line[3..];
+            let rel = raw_path
+                .split(" -> ")
+                .last()
+                .unwrap_or(raw_path)
+                .trim_matches('"');
+            let full = repo_dir.join(rel);
+            hasher.update(rel.as_bytes());
+            hasher.update(b"\0");
+            if full.is_file() {
+                let bytes = std::fs::read(&full).ok()?;
+                hashed_bytes += bytes.len();
+                if hashed_bytes > MAX_HASH_BYTES {
+                    return None;
+                }
+                hasher.update(&bytes);
+            }
+            hasher.update(b"\0");
         }
-        hasher.update(b"\0");
+    } else {
+        // Non-git `--files` run: hash ALL files (code, fixtures, configs, snapshots) up to cap.
+        let mut all_files = Vec::new();
+        fn collect_all(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> bool {
+            if depth > 8 || out.len() > 500 {
+                return false;
+            }
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                return true;
+            };
+            for e in rd.flatten() {
+                let p = e.path();
+                let name = e.file_name().to_string_lossy().to_string();
+                if p.is_dir() {
+                    if !matches!(
+                        name.as_str(),
+                        ".git"
+                            | ".brakecheck"
+                            | "node_modules"
+                            | ".venv"
+                            | "venv"
+                            | "target"
+                            | "__pycache__"
+                    ) && !collect_all(&p, depth + 1, out)
+                    {
+                        return false;
+                    }
+                } else if p.is_file() {
+                    out.push(p);
+                    if out.len() > 500 {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        if !collect_all(repo_dir, 0, &mut all_files) {
+            return None;
+        }
+        all_files.sort();
+        let mut hashed_bytes = 0usize;
+        for f in &all_files {
+            let rel = f
+                .strip_prefix(repo_dir)
+                .unwrap_or(f)
+                .to_string_lossy()
+                .replace('\\', "/");
+            hasher.update(rel.as_bytes());
+            hasher.update(b"\0");
+            let bytes = std::fs::read(f).ok()?;
+            hashed_bytes += bytes.len();
+            if hashed_bytes > MAX_HASH_BYTES {
+                return None;
+            }
+            hasher.update(&bytes);
+            hasher.update(b"\0");
+        }
     }
 
     let d = hasher.finalize();
@@ -514,10 +629,15 @@ fn load_cached_run(fp: &str) -> Option<CachedRun> {
 
 fn save_cached_run(fp: &str, entry: &CachedRun) {
     let dir = cache_dir();
-    if std::fs::create_dir_all(&dir).is_ok()
-        && let Ok(json) = serde_json::to_string(entry)
-    {
-        let _ = std::fs::write(dir.join(format!("{fp}.json")), json);
+    if std::fs::create_dir_all(&dir).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        if let Ok(json) = serde_json::to_string(entry) {
+            let _ = std::fs::write(dir.join(format!("{fp}.json")), json);
+        }
     }
 }
 
@@ -723,6 +843,12 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
     }
 
     if selected.is_empty() {
+        if !opts.only.is_empty() {
+            anyhow::bail!(
+                "no mutant matched --only {:?}; run `brakecheck --dry-run` to list current mutant keys",
+                opts.only
+            );
+        }
         return Ok(RunReport::build(ReportInput {
             repo: repo_name,
             diff_range: scope.label,
@@ -794,15 +920,28 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         .filter_map(|p| p.split('/').next().map(String::from))
         .collect();
 
-    let _iso_tmp: Option<tempfile::TempDir>;
+    let _iso_tmp: Option<ShadowWorkspace>;
     let work_dir: PathBuf;
     let copied_file_count: usize;
+    let mut use_isolated = use_isolated;
 
     if use_isolated {
-        let (tmp, dir, count) = prepare_isolated_copy(&opts.repo_dir, &needed_top_dirs)?;
-        _iso_tmp = Some(tmp);
-        work_dir = dir;
-        copied_file_count = count;
+        match prepare_isolated_copy(&opts.repo_dir, &needed_top_dirs) {
+            Ok((ws, dir, count)) => {
+                _iso_tmp = Some(ws);
+                work_dir = dir;
+                copied_file_count = count;
+            }
+            Err(err) => {
+                eprintln!(
+                    "brakecheck: note: isolated shadow copy unavailable ({err:#}); falling back to atomic in-place instrumentation"
+                );
+                use_isolated = false;
+                _iso_tmp = None;
+                work_dir = opts.repo_dir.clone();
+                copied_file_count = usize::MAX;
+            }
+        }
     } else {
         _iso_tmp = None;
         work_dir = opts.repo_dir.clone();
@@ -839,7 +978,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         .and_then(|plan| {
             let label = plan.label().to_string();
             let worker_slots = effective_workers.min(group_mutants.len()).max(1);
-            let mut _worker_tmps: Vec<tempfile::TempDir> = Vec::new();
+            let mut _worker_tmps: Vec<ShadowWorkspace> = Vec::new();
             let worker_plans =
                 if can_per_worker_isolate && worker_slots > 1 && !plan.has_browser_e2e() {
                     let mut v = Vec::with_capacity(worker_slots);
@@ -899,6 +1038,33 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                     Err(_) => (false, None),
                 };
                 if !uninstrumented_ok {
+                    // If running in an isolated shadow copy, check whether tests pass in the real repo
+                    // (e.g. tests that shell out to `git` or read repo-relative paths outside the shadow copy).
+                    if use_isolated
+                        && let Ok(real_proj) = proj_root
+                            .strip_prefix(&work_dir)
+                            .map(|r| opts.repo_dir.join(r))
+                        && let Ok(real_plan) = runner::prepare_plan_for_group(
+                            &opts.repo_dir,
+                            &opts.repo_dir,
+                            &family,
+                            &real_proj,
+                            &group_mutants,
+                            &opts.cmds,
+                            opts.all_tests,
+                        )
+                    {
+                        let (real_st, _, _) = runner::execute_plan(
+                            &real_plan,
+                            None,
+                            Duration::from_secs(opts.baseline_timeout_secs.max(5)),
+                        );
+                        if real_st == MutantStatus::Survived {
+                            return Err(first_err.context(
+                                "baseline tests pass in the real repo outside the isolated shadow copy (tests may depend on .git or repo-relative paths); rerun with --in-place",
+                            ));
+                        }
+                    }
                     return Err(first_err);
                 }
 
@@ -948,7 +1114,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                     )?;
                     runner_labels.push(plan2.label().to_string());
                     let worker_slots = effective_workers.min(viable.len()).max(1);
-                    let mut _worker_tmps: Vec<tempfile::TempDir> = Vec::new();
+                    let mut _worker_tmps: Vec<ShadowWorkspace> = Vec::new();
                     let worker_plans =
                         if can_per_worker_isolate && worker_slots > 1 && !plan2.has_browser_e2e() {
                             let mut v = Vec::with_capacity(worker_slots);

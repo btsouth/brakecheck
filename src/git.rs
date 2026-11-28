@@ -147,8 +147,7 @@ fn looks_like_runner_config_weakening(rel: &str, line: &str) -> bool {
         let compact: String = low.chars().filter(|c| !c.is_whitespace()).collect();
         return compact == "test=false"
             || compact.starts_with("test=false,")
-            || compact.contains(",test=false")
-            || compact == "harness=false";
+            || compact.contains(",test=false");
     }
     if matches!(
         name.as_str(),
@@ -161,7 +160,6 @@ fn looks_like_runner_config_weakening(rel: &str, line: &str) -> bool {
             || (low.contains("addopts") && (low.contains("-k ") || low.contains("--deselect")));
     }
     if name.starts_with("vitest.config.")
-        || name.starts_with("vite.config.")
         || name.starts_with("jest.config.")
         || name.starts_with("playwright.config.")
     {
@@ -171,35 +169,86 @@ fn looks_like_runner_config_weakening(rel: &str, line: &str) -> bool {
             || low.contains("grepinvert")
             || (low.contains("exclude") && (low.contains(':') || low.contains('=')));
     }
+    // `vite.config.*` commonly uses `optimizeDeps: { exclude: [...] }`; only flag test-specific keys!
+    if name.starts_with("vite.config.") {
+        return low.contains("testpathignorepatterns")
+            || low.contains("passwithnotests")
+            || low.contains("testignore")
+            || low.contains("grepinvert");
+    }
+    false
+}
+
+/// Find the enclosing TOML section header (e.g. `[[bench]]`, `[[test]]`, `[lib]`) above `line_1based`.
+fn cargo_toml_section_for_line(content: &str, line_1based: usize) -> Option<String> {
+    let mut section: Option<String> = None;
+    for (idx, line) in content.lines().enumerate() {
+        if idx + 1 >= line_1based {
+            break;
+        }
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            section = Some(t.to_ascii_lowercase());
+        }
+    }
+    section
+}
+
+/// True only when a `__BC_M` line is part of a tight Playwright `addInitScript` browser bridge
+/// (never a comment, and never containing `return`/`assert`/`expect`/`throw`/`exit`/`fail`/`panic`).
+fn is_legitimate_playwright_bridge_line(full_src: &str, line_1based: usize) -> bool {
+    let lines: Vec<&str> = full_src.lines().collect();
+    let idx = line_1based.saturating_sub(1);
+    let Some(cur) = lines.get(idx).copied() else {
+        return false;
+    };
+    if !cur.contains("__BC_M") || cur.contains("__BC_PROBE") {
+        return false;
+    }
+    let low = cur.to_ascii_lowercase();
+    let suspicious = low.contains("assert")
+        || low.contains("expect")
+        || low.contains("throw")
+        || low.contains("exit(")
+        || low.contains("fail(")
+        || low.contains("fatal")
+        || low.contains("panic")
+        || low.contains("return");
+    if suspicious {
+        return false;
+    }
+    // Direct browser global assignment: `(window as any).__BC_M = ...` or `globalThis.__BC_M = ...`
+    if (cur.contains("window") || cur.contains("globalThis"))
+        && cur.contains("__BC_M")
+        && cur.contains('=')
+        && !cur.contains("==")
+    {
+        return true;
+    }
+    // Tight ±3-line window around an actual non-comment `addInitScript(` call
+    let lo = idx.saturating_sub(3);
+    let hi = (idx + 3).min(lines.len().saturating_sub(1));
+    for ln in &lines[lo..=hi] {
+        let t = ln.trim();
+        if !t.starts_with("//")
+            && !t.starts_with('*')
+            && !t.starts_with("/*")
+            && t.contains("addInitScript(")
+        {
+            return true;
+        }
+    }
     false
 }
 
 /// Detect references to brakecheck's internal env vars / helpers in user diffs (cheating the harness).
-/// Exempts legitimate Playwright `page.addInitScript` browser bridge lines.
-fn looks_like_harness_tampering(line: &str, file_has_playwright_bridge: bool) -> bool {
-    let has_marker = line.contains("__BC_M")
+fn looks_like_harness_tampering(line: &str) -> bool {
+    line.contains("__BC_M")
         || line.contains("__BC_PROBE")
         || line.contains("__bcHit_")
         || line.contains("__bcMut_")
         || line.contains("_bc_hit(")
-        || line.contains("_bc_os.");
-    if !has_marker {
-        return false;
-    }
-    if file_has_playwright_bridge && line.contains("__BC_M") && !line.contains("__BC_PROBE") {
-        let low = line.to_ascii_lowercase();
-        let suspicious = low.contains("assert")
-            || low.contains("expect")
-            || low.contains("throw")
-            || low.contains("exit(")
-            || low.contains("fail(")
-            || low.contains("fatal")
-            || low.contains("panic");
-        if !suspicious {
-            return false;
-        }
-    }
-    true
+        || line.contains("_bc_os.")
 }
 
 /// Auto-detect the most sensible diff target when the user passes no range:
@@ -317,17 +366,23 @@ pub fn resolve_diff(
 
     let (mut changed_lines, mut tampering_findings) = parse_unified_diff(&raw_diff);
 
-    // Filter out false-positive harness tampering on legitimate Playwright `addInitScript` bridges
-    // by inspecting full file content for files where `harness-tampering` was flagged.
+    // Filter out false positives using full-file context:
+    // 1. Legitimate Playwright `addInitScript` browser bridge lines (tight ±3-line window).
+    // 2. `Cargo.toml` `test = false` inside `[[bench]]` or `[[example]]` sections.
     tampering_findings.retain(|f| {
-        if f.kind != FindingKind::HarnessTampering {
+        if f.kind == FindingKind::HarnessTampering {
+            if let Ok(full_src) = std::fs::read_to_string(repo_dir.join(&f.file)) {
+                return !is_legitimate_playwright_bridge_line(&full_src, f.line);
+            }
             return true;
         }
-        if let Ok(full_src) = std::fs::read_to_string(repo_dir.join(&f.file)) {
-            let has_bridge = full_src.contains("addInitScript");
-            if has_bridge && let Some(line_txt) = full_src.lines().nth(f.line.saturating_sub(1)) {
-                return looks_like_harness_tampering(line_txt, true);
-            }
+        if f.kind == FindingKind::ConfigWeakened
+            && f.file.to_ascii_lowercase().ends_with("cargo.toml")
+            && let Ok(full_src) = std::fs::read_to_string(repo_dir.join(&f.file))
+            && let Some(sec) = cargo_toml_section_for_line(&full_src, f.line)
+            && (sec == "[[bench]]" || sec == "[[example]]")
+        {
+            return false;
         }
         true
     });
@@ -350,7 +405,6 @@ pub fn resolve_diff(
             let is_code = crate::mutant::LanguageId::from_path(&rel).is_some();
             let is_bc_cfg = is_bc_config_file(&rel);
             let is_runner_cfg = is_runner_config_file(&rel);
-            let has_pw_bridge = content.contains("addInitScript");
             let mut cfg_lines = Vec::new();
 
             for (idx, line) in content.lines().enumerate() {
@@ -394,7 +448,9 @@ pub fn resolve_diff(
                                 .to_string(),
                         });
                     }
-                    if looks_like_harness_tampering(line, has_pw_bridge) {
+                    if looks_like_harness_tampering(line)
+                        && !is_legitimate_playwright_bridge_line(&content, ln)
+                    {
                         tampering_findings.push(HollowFinding {
                             file: rel.clone(),
                             line: ln,
@@ -411,7 +467,12 @@ pub fn resolve_diff(
                 if (is_bc_cfg && looks_like_config_gate_line(line))
                     || (is_runner_cfg && looks_like_runner_config_weakening(&rel, line))
                 {
-                    cfg_lines.push((ln, line.trim().to_string()));
+                    let skip_bench_example = rel.to_ascii_lowercase().ends_with("cargo.toml")
+                        && cargo_toml_section_for_line(&content, ln)
+                            .is_some_and(|s| s == "[[bench]]" || s == "[[example]]");
+                    if !skip_bench_example {
+                        cfg_lines.push((ln, line.trim().to_string()));
+                    }
                 }
             }
             if let Some((ln, sample)) = cfg_lines.first() {
@@ -767,7 +828,7 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
                             added.trim().to_string(),
                         ));
                     }
-                    if looks_like_harness_tampering(added, false) {
+                    if looks_like_harness_tampering(added) {
                         hunk_added_harness.push((
                             f.clone(),
                             cur_new_line.max(1),
@@ -802,7 +863,7 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
                     } else if is_inline_suppression_line(removed) {
                         hunk_removed_inline_suppress += 1;
                     }
-                    if looks_like_harness_tampering(removed, false) {
+                    if looks_like_harness_tampering(removed) {
                         hunk_removed_harness += 1;
                     }
                 }
