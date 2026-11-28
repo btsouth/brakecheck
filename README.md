@@ -2,7 +2,7 @@
 
 Brake-check your tests before you ship.
 
-![brakecheck demo output](assets/demo.svg)
+![brakecheck live terminal demo](assets/demo.gif)
 
 `brakecheck` is a fast, single-binary, zero-config diff mutation tester and test-integrity gate for **TypeScript / JavaScript**, **Python**, **Go**, and **Rust**.
 
