@@ -1,4 +1,4 @@
-use crate::hollow::{FindingKind, FindingSeverity, HollowFinding};
+use crate::hollow::{FileAuditResult, FindingKind, FindingSeverity, HollowFinding};
 use crate::lang::{
     has_ancestor_kind, node_col, node_line, node_text, starts_on_changed_line,
     touches_changed_lines,
@@ -535,27 +535,68 @@ fn collect_py_assertion_helpers(root: Node<'_>, source: &str) -> BTreeSet<String
     helpers
 }
 
+fn extract_patch_target_leaf(call_node: Node<'_>, source: &str) -> Option<String> {
+    let f = call_node.child_by_field_name("function")?;
+    let ft = node_text(f, source);
+    let is_patch = ft == "patch"
+        || ft.ends_with(".patch")
+        || ft == "mock.patch"
+        || ft == "mocker.patch"
+        || ft == "unittest.mock.patch";
+    if !is_patch {
+        return None;
+    }
+    let args = call_node.child_by_field_name("arguments")?;
+    let first = args.named_child(0)?;
+    if first.kind() != "string" {
+        return None;
+    }
+    let raw = node_text(first, source)
+        .trim()
+        .trim_matches(|c| c == '\'' || c == '"');
+    let leaf = raw.rsplit('.').next()?;
+    if leaf.len() >= 4 {
+        Some(leaf.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
 pub fn audit_hollow_tests(
     rel_path: &str,
     source: &str,
     changed_lines: &BTreeSet<usize>,
 ) -> Result<Vec<HollowFinding>> {
+    Ok(audit_hollow_tests_detailed(rel_path, source, changed_lines, false)?.findings)
+}
+
+pub fn audit_hollow_tests_detailed(
+    rel_path: &str,
+    source: &str,
+    changed_lines: &BTreeSet<usize>,
+    audit_skips: bool,
+) -> Result<FileAuditResult> {
     let mut parser = make_parser()?;
     let tree = parser
         .parse(source, None)
         .context("failed to parse Python test file")?;
     let assertion_helpers = collect_py_assertion_helpers(tree.root_node(), source);
     let mut findings = Vec::new();
+    let mut tests_scanned = 0usize;
 
     #[allow(clippy::too_many_arguments)]
     fn scan_fn(
         node: Node<'_>,
         source: &str,
         helpers: &BTreeSet<String>,
+        test_subject_lower: &str,
+        audit_skips: bool,
         asserts: &mut usize,
         strong: &mut usize,
         tautologies: &mut usize,
         swallowed: &mut usize,
+        self_mocks: &mut Vec<(usize, String)>,
+        skipped: &mut bool,
     ) {
         match node.kind() {
             "assert_statement" => {
@@ -571,6 +612,20 @@ pub fn audit_hollow_tests(
                 if let Some(f) = node.child_by_field_name("function") {
                     let ft = node_text(f, source);
                     let method = ft.rsplit('.').next().unwrap_or(ft);
+                    if audit_skips
+                        && matches!(
+                            ft,
+                            "pytest.skip" | "pytest.xfail" | "self.skipTest" | "unittest.SkipTest"
+                        )
+                    {
+                        *skipped = true;
+                    }
+                    if !test_subject_lower.is_empty()
+                        && let Some(leaf) = extract_patch_target_leaf(node, source)
+                        && leaf == test_subject_lower
+                    {
+                        self_mocks.push((node_line(node), leaf));
+                    }
                     let (is_assert_call, is_strong) = is_python_assert_call(ft);
                     if is_assert_call {
                         *asserts += 1;
@@ -590,16 +645,31 @@ pub fn audit_hollow_tests(
         }
         let mut cursor = node.walk();
         for ch in node.children(&mut cursor) {
-            scan_fn(ch, source, helpers, asserts, strong, tautologies, swallowed);
+            scan_fn(
+                ch,
+                source,
+                helpers,
+                test_subject_lower,
+                audit_skips,
+                asserts,
+                strong,
+                tautologies,
+                swallowed,
+                self_mocks,
+                skipped,
+            );
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         node: Node<'_>,
         rel_path: &str,
         source: &str,
         changed_lines: &BTreeSet<usize>,
         helpers: &BTreeSet<String>,
+        audit_skips: bool,
+        tests_scanned: &mut usize,
         findings: &mut Vec<HollowFinding>,
     ) {
         if node.kind() == "function_definition"
@@ -608,76 +678,148 @@ pub fn audit_hollow_tests(
         {
             let name = node_text(name_node, source);
             if name.starts_with("test_") {
+                *tests_scanned += 1;
+                let test_subject_lower = name.trim_start_matches("test_").to_ascii_lowercase();
                 let mut asserts = 0;
                 let mut strong = 0;
                 let mut tautologies = 0;
                 let mut swallowed = 0;
+                let mut self_mocks = Vec::new();
+                let mut skipped = false;
+
+                // Inspect enclosing `decorated_definition` decorators for skip/xfail & self-patch!
+                if let Some(parent) = node.parent()
+                    && parent.kind() == "decorated_definition"
+                {
+                    let mut dc = parent.walk();
+                    for ch in parent.named_children(&mut dc) {
+                        if ch.kind() == "decorator" {
+                            let dt = node_text(ch, source);
+                            if audit_skips
+                                && (dt.contains("pytest.mark.skip")
+                                    || dt.contains("pytest.mark.xfail")
+                                    || dt.contains("unittest.skip"))
+                            {
+                                skipped = true;
+                            }
+                            if let Some(call) = ch.named_child(0)
+                                && call.kind() == "call"
+                                && let Some(leaf) = extract_patch_target_leaf(call, source)
+                                && leaf == test_subject_lower
+                            {
+                                self_mocks.push((node_line(ch), leaf));
+                            }
+                        }
+                    }
+                }
+
                 if let Some(body) = node.child_by_field_name("body") {
                     scan_fn(
                         body,
                         source,
                         helpers,
+                        &test_subject_lower,
+                        audit_skips,
                         &mut asserts,
                         &mut strong,
                         &mut tautologies,
                         &mut swallowed,
+                        &mut self_mocks,
+                        &mut skipped,
                     );
                 }
                 let line = node_line(node);
-                if asserts == 0 {
+                if audit_skips && skipped {
                     findings.push(HollowFinding {
                         file: rel_path.to_string(),
                         line,
                         test_name: name.to_string(),
                         severity: FindingSeverity::High,
-                        kind: FindingKind::ZeroAssertions,
-                        detail: "Test executes code with 0 assertions.".to_string(),
-                        hint: "Add concrete `assert` statements verifying expected behavior."
+                        kind: FindingKind::TestSkipped,
+                        detail: "Python test is marked skipped/xfail.".to_string(),
+                        hint: "Re-enable the skipped test and fix the underlying issue."
                             .to_string(),
-                    });
-                } else if strong == 0 && tautologies > 0 && tautologies == asserts {
-                    findings.push(HollowFinding {
-                        file: rel_path.to_string(),
-                        line,
-                        test_name: name.to_string(),
-                        severity: FindingSeverity::High,
-                        kind: FindingKind::TautologicalAssertion,
-                        detail: format!(
-                            "All {tautologies} assertion(s) are tautologies (e.g. `assert True` or `assert x == x`)."
-                        ),
-                        hint: "Assert real outputs or state changes instead of tautologies."
-                            .to_string(),
-                    });
-                } else if strong == 0 {
-                    findings.push(HollowFinding {
-                        file: rel_path.to_string(),
-                        line,
-                        test_name: name.to_string(),
-                        severity: FindingSeverity::Medium,
-                        kind: FindingKind::WeakAssertionsOnly,
-                        detail: format!(
-                            "All {asserts} assertion(s) only perform weak existence/call checks."
-                        ),
-                        hint: "Assert exact output values or state changes.".to_string(),
                     });
                 }
-                if swallowed > 0 {
+                for (ml, leaf) in self_mocks {
                     findings.push(HollowFinding {
                         file: rel_path.to_string(),
-                        line,
+                        line: ml,
                         test_name: name.to_string(),
                         severity: FindingSeverity::High,
-                        kind: FindingKind::SwallowedError,
-                        detail: format!("Test contains {swallowed} `except: pass` block(s)."),
-                        hint: "Use `pytest.raises(...)` instead of swallowing exceptions."
+                        kind: FindingKind::SelfMock,
+                        detail: format!(
+                            "Test `{name}` patches `{leaf}`, which matches the function under test."
+                        ),
+                        hint: "Patch external I/O dependencies, not the target function itself."
                             .to_string(),
                     });
+                }
+                if !skipped {
+                    if asserts == 0 {
+                        findings.push(HollowFinding {
+                            file: rel_path.to_string(),
+                            line,
+                            test_name: name.to_string(),
+                            severity: FindingSeverity::High,
+                            kind: FindingKind::ZeroAssertions,
+                            detail: "Test executes code with 0 assertions.".to_string(),
+                            hint: "Add concrete `assert` statements verifying expected behavior."
+                                .to_string(),
+                        });
+                    } else if strong == 0 && tautologies > 0 && tautologies == asserts {
+                        findings.push(HollowFinding {
+                            file: rel_path.to_string(),
+                            line,
+                            test_name: name.to_string(),
+                            severity: FindingSeverity::High,
+                            kind: FindingKind::TautologicalAssertion,
+                            detail: format!(
+                                "All {tautologies} assertion(s) are tautologies (e.g. `assert True` or `assert x == x`)."
+                            ),
+                            hint: "Assert real outputs or state changes instead of tautologies."
+                                .to_string(),
+                        });
+                    } else if strong == 0 {
+                        findings.push(HollowFinding {
+                            file: rel_path.to_string(),
+                            line,
+                            test_name: name.to_string(),
+                            severity: FindingSeverity::Medium,
+                            kind: FindingKind::WeakAssertionsOnly,
+                            detail: format!(
+                                "All {asserts} assertion(s) only perform weak existence/call checks."
+                            ),
+                            hint: "Assert exact output values or state changes.".to_string(),
+                        });
+                    }
+                    if swallowed > 0 {
+                        findings.push(HollowFinding {
+                            file: rel_path.to_string(),
+                            line,
+                            test_name: name.to_string(),
+                            severity: FindingSeverity::High,
+                            kind: FindingKind::SwallowedError,
+                            detail: format!("Test contains {swallowed} `except: pass` block(s)."),
+                            hint: "Use `pytest.raises(...)` instead of swallowing exceptions."
+                                .to_string(),
+                        });
+                    }
                 }
             }
         }
         let mut cursor = node.walk();
         for ch in node.children(&mut cursor) {
-            walk(ch, rel_path, source, changed_lines, helpers, findings);
+            walk(
+                ch,
+                rel_path,
+                source,
+                changed_lines,
+                helpers,
+                audit_skips,
+                tests_scanned,
+                findings,
+            );
         }
     }
 
@@ -687,9 +829,14 @@ pub fn audit_hollow_tests(
         source,
         changed_lines,
         &assertion_helpers,
+        audit_skips,
+        &mut tests_scanned,
         &mut findings,
     );
-    Ok(findings)
+    Ok(FileAuditResult {
+        findings,
+        tests_scanned,
+    })
 }
 
 #[cfg(test)]

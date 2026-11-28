@@ -3,7 +3,7 @@ pub mod python;
 pub mod rust_lang;
 pub mod typescript;
 
-use crate::hollow::HollowFinding;
+use crate::hollow::{FileAuditResult, FindingKind, FindingSeverity, HollowFinding};
 use crate::mutant::{LanguageId, Mutant};
 use anyhow::Result;
 use std::collections::BTreeSet;
@@ -180,17 +180,74 @@ pub fn audit_hollow_tests(
     source: &str,
     changed_lines: &BTreeSet<usize>,
 ) -> Result<Vec<HollowFinding>> {
+    Ok(audit_hollow_tests_detailed(rel_path, lang, source, changed_lines, false)?.findings)
+}
+
+pub fn audit_hollow_tests_detailed(
+    rel_path: &str,
+    lang: LanguageId,
+    source: &str,
+    changed_lines: &BTreeSet<usize>,
+    audit_skips: bool,
+) -> Result<FileAuditResult> {
     if is_file_suppressed(source) {
-        return Ok(Vec::new());
+        return Ok(FileAuditResult::default());
     }
     match lang {
         LanguageId::TypeScript | LanguageId::Tsx | LanguageId::JavaScript | LanguageId::Jsx => {
-            typescript::audit_hollow_tests(rel_path, lang, source, changed_lines)
+            typescript::audit_hollow_tests_detailed(
+                rel_path,
+                lang,
+                source,
+                changed_lines,
+                audit_skips,
+            )
         }
-        LanguageId::Python => python::audit_hollow_tests(rel_path, source, changed_lines),
-        LanguageId::Go => go::audit_hollow_tests(rel_path, source, changed_lines),
-        LanguageId::Rust => rust_lang::audit_hollow_tests(rel_path, source, changed_lines),
+        LanguageId::Python => {
+            python::audit_hollow_tests_detailed(rel_path, source, changed_lines, audit_skips)
+        }
+        LanguageId::Go => {
+            go::audit_hollow_tests_detailed(rel_path, source, changed_lines, audit_skips)
+        }
+        LanguageId::Rust => {
+            rust_lang::audit_hollow_tests_detailed(rel_path, source, changed_lines, audit_skips)
+        }
     }
+}
+
+/// Whole-file test-integrity audit (used by `brakecheck audit`).
+/// Audits every test in the file including existing `.skip`/`#[ignore]`/`t.Skip`, self-mocking,
+/// and optionally reports existing suppression comments at Low severity.
+pub fn audit_file_full(
+    rel_path: &str,
+    lang: LanguageId,
+    source: &str,
+    include_suppressions: bool,
+) -> Result<FileAuditResult> {
+    let line_count = source.lines().count();
+    let all_lines: BTreeSet<usize> = (1..=line_count).collect();
+    let mut res = if is_file_suppressed(source) {
+        FileAuditResult::default()
+    } else {
+        audit_hollow_tests_detailed(rel_path, lang, source, &all_lines, true)?
+    };
+    if include_suppressions {
+        for (idx, line) in source.lines().enumerate() {
+            if is_file_suppression_line(line) || is_inline_suppression_line(line) {
+                res.findings.push(HollowFinding {
+                    file: rel_path.to_string(),
+                    line: idx + 1,
+                    test_name: line.trim().chars().take(60).collect(),
+                    severity: FindingSeverity::Low,
+                    kind: FindingKind::SuppressionPresent,
+                    detail: "File contains a brakecheck/mutation suppression directive."
+                        .to_string(),
+                    hint: "Confirm this suppression is still justified.".to_string(),
+                });
+            }
+        }
+    }
+    Ok(res)
 }
 
 pub fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {

@@ -1,4 +1,4 @@
-use crate::hollow::{FindingSeverity, HollowFinding};
+use crate::hollow::{AuditReport, FindingSeverity, HollowFinding};
 use crate::mutant::{Impact, MutantOutcome, MutantStatus};
 use owo_colors::OwoColorize;
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,11 @@ pub struct RunReport {
     pub dry_run: bool,
     pub source_files: usize,
     pub test_files: usize,
+    #[serde(default)]
+    pub tests_audited: usize,
     pub total_candidates: usize,
+    #[serde(default)]
+    pub accepted_count: usize,
     pub tested: usize,
     pub killed: usize,
     pub timed_out: usize,
@@ -39,7 +43,9 @@ pub struct ReportInput {
     pub runner: String,
     pub source_files: usize,
     pub test_files: usize,
+    pub tests_audited: usize,
     pub total_candidates: usize,
+    pub accepted_count: usize,
     pub outcomes: Vec<MutantOutcome>,
     pub hollow_findings: Vec<HollowFinding>,
     pub warnings: Vec<String>,
@@ -60,7 +66,9 @@ impl RunReport {
             runner,
             source_files,
             test_files,
+            tests_audited,
             total_candidates,
+            accepted_count,
             outcomes,
             hollow_findings,
             mut warnings,
@@ -142,7 +150,9 @@ impl RunReport {
             dry_run,
             source_files,
             test_files,
+            tests_audited,
             total_candidates,
+            accepted_count,
             tested,
             killed: effective_killed,
             timed_out,
@@ -345,8 +355,13 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
             } else {
                 String::new()
             };
+            let accepted_note = if report.accepted_count > 0 {
+                format!(", {} accepted", report.accepted_count)
+            } else {
+                String::new()
+            };
             out.push_str(&format!(
-                "  {}  {} ({}/{} killed, {} survived{uncov_note}{unviable_note})\n",
+                "  {}  {} ({}/{} killed, {} survived{uncov_note}{unviable_note}{accepted_note})\n",
                 c_dim("score", color),
                 score_colored,
                 report.killed,
@@ -535,8 +550,13 @@ pub fn render_markdown(report: &RunReport) -> String {
         } else {
             String::new()
         };
+        let accepted_str = if report.accepted_count > 0 {
+            format!(" · **{}** accepted", report.accepted_count)
+        } else {
+            String::new()
+        };
         md.push_str(&format!(
-            "`{bar}` **{}/{}** mutants killed · **{}** survived{uncov_str}{unviable_str} · **{}** hollow/tampering issue(s) · **{:.2}s** (`{}`)\n\n",
+            "`{bar}` **{}/{}** mutants killed · **{}** survived{uncov_str}{unviable_str}{accepted_str} · **{}** hollow/tampering issue(s) · **{:.2}s** (`{}`)\n\n",
             report.killed,
             report.tested,
             report.survived_count,
@@ -734,5 +754,225 @@ pub fn render_github_annotations(report: &RunReport) -> String {
         ));
     }
 
+    out
+}
+
+pub fn render_audit_terminal(report: &AuditReport, show_all: bool, color: bool) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "\n{} {} {}\n",
+        c_cyan_bold("brakecheck audit", color),
+        c_bold(&report.repo, color),
+        c_dim(&format!("({})", report.scope), color)
+    ));
+    out.push_str(&format!(
+        "  {}   {} test file(s), {} test(s), {} lines ({}ms)\n",
+        c_dim("scan", color),
+        report.files_scanned,
+        report.tests_scanned,
+        report.test_lines,
+        report.total_ms
+    ));
+
+    let health_str = format!("{:.1}%", report.health_score_pct);
+    let health_colored = if report.health_score_pct >= 90.0 {
+        c_green_bold(&health_str, color)
+    } else if report.health_score_pct >= 70.0 {
+        c_yellow_bold(&health_str, color)
+    } else {
+        c_red_bold(&health_str, color)
+    };
+    out.push_str(&format!(
+        "  {} {} ({} high, {} medium, {} low)\n",
+        c_dim("health", color),
+        health_colored,
+        report.high_count,
+        report.medium_count,
+        report.low_count
+    ));
+
+    if !report.by_kind.is_empty() {
+        let summary: Vec<String> = report
+            .by_kind
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect();
+        out.push_str(&format!(
+            "  {}  {}\n",
+            c_dim("kinds", color),
+            c_dim(&summary.join(", "), color)
+        ));
+    }
+
+    if report.findings.is_empty() {
+        out.push_str(&format!(
+            "\n  {} Clean test suite. No hollow, skipped, tautological, or self-mocking tests found.\n",
+            c_green_bold("OK", color)
+        ));
+    } else {
+        out.push_str(&format!(
+            "\n{}\n",
+            c_red_bold(&format!("FINDINGS ({})", report.findings.len()), color)
+        ));
+        let limit = if show_all {
+            report.findings.len()
+        } else {
+            25.min(report.findings.len())
+        };
+        for h in &report.findings[..limit] {
+            let sev = match h.severity {
+                FindingSeverity::High => c_red_bold(h.severity.label(), color),
+                FindingSeverity::Medium => c_yellow_bold(h.severity.label(), color),
+                FindingSeverity::Low => c_dim(h.severity.label(), color),
+            };
+            out.push_str(&format!(
+                "  {}  {:<22} {}:{} \"{}\"\n        {}\n",
+                sev,
+                c_dim(h.kind.as_str(), color),
+                c_bold(&h.file, color),
+                h.line,
+                h.test_name,
+                c_dim(&h.detail, color)
+            ));
+        }
+        if !show_all && report.findings.len() > limit {
+            out.push_str(&format!(
+                "\n  {}\n",
+                c_dim(
+                    &format!(
+                        "... +{} more findings (re-run with --all to show every finding)",
+                        report.findings.len() - limit
+                    ),
+                    color
+                )
+            ));
+        }
+    }
+
+    if report.fail_under.is_some() || !report.gate_passed {
+        if report.gate_passed {
+            out.push_str(&format!(
+                "\n{} Test health {:.1}% meets gate.\n",
+                c_green_bold("PASS", color),
+                report.health_score_pct
+            ));
+        } else {
+            out.push_str(&format!(
+                "\n{} Audit gate failed (health {:.1}%, {} high finding(s)).\n",
+                c_red_bold("FAIL", color),
+                report.health_score_pct,
+                report.high_count
+            ));
+        }
+    }
+
+    out
+}
+
+pub fn render_audit_json(report: &AuditReport) -> String {
+    serde_json::to_string_pretty(report).unwrap_or_else(|_| "{}".to_string())
+}
+
+pub fn render_audit_markdown(report: &AuditReport) -> String {
+    let badge = if !report.gate_passed {
+        "FAIL"
+    } else if report.high_count == 0 && report.medium_count == 0 {
+        "PASS"
+    } else {
+        "WARN"
+    };
+    let mut md = String::new();
+    md.push_str(&format!(
+        "## brakecheck audit · `{badge}` · **{:.1}%** (`{}`)\n\n",
+        report.health_score_pct, report.scope
+    ));
+    md.push_str(&format!(
+        "Scanned **{}** test file(s) (**{}** tests) in **{}ms** · **{}** high · **{}** medium · **{}** low\n\n",
+        report.files_scanned,
+        report.tests_scanned,
+        report.total_ms,
+        report.high_count,
+        report.medium_count,
+        report.low_count
+    ));
+    if !report.findings.is_empty() {
+        md.push_str("| Severity | Issue | Location | Test | Detail |\n|---|---|---|---|---|\n");
+        for h in report.findings.iter().take(50) {
+            md.push_str(&format!(
+                "| **{}** | `{}` | `{}:{}` | `{}` | {} |\n",
+                h.severity.label(),
+                h.kind.as_str(),
+                h.file,
+                h.line,
+                h.test_name.replace('|', "\\|").replace('`', "'"),
+                h.detail.replace('|', "\\|")
+            ));
+        }
+        if report.findings.len() > 50 {
+            md.push_str(&format!(
+                "\n...and {} more findings.\n",
+                report.findings.len() - 50
+            ));
+        }
+    }
+    md
+}
+
+pub fn render_audit_sarif(report: &AuditReport) -> String {
+    let results: Vec<serde_json::Value> = report
+        .findings
+        .iter()
+        .map(|h| {
+            let level = match h.severity {
+                FindingSeverity::High => "error",
+                FindingSeverity::Medium => "warning",
+                FindingSeverity::Low => "note",
+            };
+            serde_json::json!({
+                "ruleId": format!("brakecheck/{}", h.kind.as_str()),
+                "level": level,
+                "message": { "text": format!("{} ({}): {} {}", h.kind.as_str(), h.test_name, h.detail, h.hint) },
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": { "uri": h.file },
+                        "region": { "startLine": h.line }
+                    }
+                }]
+            })
+        })
+        .collect();
+
+    let sarif = serde_json::json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "brakecheck",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "informationUri": "https://github.com/btsouth/brakecheck"
+                }
+            },
+            "results": results
+        }]
+    });
+    serde_json::to_string_pretty(&sarif).unwrap_or_else(|_| "{}".to_string())
+}
+
+pub fn render_audit_github_annotations(report: &AuditReport) -> String {
+    let mut out = String::new();
+    for h in &report.findings {
+        let level = match h.severity {
+            FindingSeverity::High => "error",
+            FindingSeverity::Medium | FindingSeverity::Low => "warning",
+        };
+        let title = escape_gha_prop(&format!("brakecheck: {}", h.kind.as_str()));
+        let file = escape_gha_prop(&h.file);
+        let msg = escape_gha_data(&format!("{} - {} {}", h.test_name, h.detail, h.hint));
+        out.push_str(&format!(
+            "::{level} file={file},line={},title={title}::{msg}\n",
+            h.line
+        ));
+    }
     out
 }

@@ -4,11 +4,12 @@ Brake-check your tests before you ship.
 
 ![brakecheck live terminal demo](assets/demo.gif)
 
-`brakecheck` is a fast, single-binary, zero-config diff mutation tester and test-integrity gate for **TypeScript / JavaScript**, **Python**, **Go**, and **Rust**.
+`brakecheck` is a fast, single-binary, zero-config **diff mutation tester** and **whole-repo test-integrity auditor** for **TypeScript / JavaScript**, **Python**, **Go**, and **Rust**.
 
-When a coding agent (or a teammate) opens a PR with "all tests pass", `brakecheck` deliberately breaks only the logic changed in the git diff, re-runs the affected tests in seconds, and shows you every guard, return value, side-effect call, or boundary check whose removal left the test suite green.
+Two complementary workflows in one binary:
 
-In the same pass, it audits changed test files and configs for coverage theater and tampering: zero-assertion tests, weak-only assertions (`toBeDefined`, `not.toThrow`), mock-only tests, empty `catch` blocks, newly skipped or focused tests (`.skip`, `.only`, `#[ignore]`, `t.Skip`), deleted tests or test files, newly added `brakecheck:ignore-file` directives, and `.brakecheck.toml` gate edits.
+1. **Whole-repo test audit (`brakecheck audit`, <1s, zero test execution):** Scan any repo on day one to score test-suite health and find coverage theater: zero-assertion tests, weak-only assertions (`toBeDefined`, `not.toThrow`), tautologies (`expect(true).toBe(true)`), mock-only tests, self-mocking tests (`vi.mock('./auth')` inside `auth.test.ts`), empty `catch` blocks, and skipped/ignored tests (`.skip`, `.only`, `#[ignore]`, `t.Skip`, `@pytest.mark.skip`).
+2. **Diff & subsystem mutation testing (`brakecheck`, seconds):** When a coding agent (or a teammate) opens a PR with "all tests pass", `brakecheck` deliberately breaks only the logic changed in the git diff (or targeted `--files <dir-or-glob>`), re-runs affected tests in isolated shadow workspaces, and shows every guard, return value, side-effect call, or boundary check whose removal left tests green. Also catches PR test tampering (newly skipped/deleted tests, added suppressions, harness checks, or weakened runner configs).
 
 ## Install
 
@@ -48,7 +49,11 @@ Spins up a temporary repository with a simulated refund-approval diff and weak t
 ## Quick start
 
 ```bash
-# Auto-detects git diff, language, and affected test runner
+# Scan an entire repository for hollow, skipped, tautological, and self-mocking tests (<1s)
+brakecheck audit
+brakecheck audit src/auth/ --fail-on-hollow --fail-under 90
+
+# Auto-detects git diff, language, and affected test runner for mutation testing
 brakecheck
 
 # Preview planned mutants and hollow-test findings without touching files or running tests
@@ -57,15 +62,19 @@ brakecheck --dry-run
 # Check a specific PR range and enforce an 80% score gate
 brakecheck main...HEAD --fail-under 80 --fail-on-hollow
 
-# Audit specific critical files directly (no git diff needed)
-brakecheck --files src/auth.ts,src/billing.ts
+# Mutation-test specific critical files, directories, or globs (no git diff needed)
+brakecheck --files src/auth/
+brakecheck --files "src/billing/**/*.ts"
 
 # Re-verify a single fixed survivor by its 8-char stable key
 brakecheck --only a1b2c3d4
 
+# Accept a genuinely equivalent survivor in .brakecheck-accept.toml with a documented reason
+brakecheck accept a1b2c3d4 --reason "equivalent boundary condition"
+
 # Output Markdown, SARIF, or GitHub Actions inline diff annotations
 brakecheck main...HEAD --format markdown -o brakecheck-report.md --github-annotations
-brakecheck main...HEAD --format sarif -o brakecheck.sarif
+brakecheck audit --format sarif -o brakecheck-audit.sarif
 
 # Run the entire test suite instead of targeting affected tests/crates
 brakecheck --all-tests
@@ -124,9 +133,15 @@ brakecheck \
   --cmd "npx playwright test e2e/chapters.spec.ts"
 ```
 
-## Suppressing intentional or equivalent mutants
+## Suppressing or accepting equivalent mutants
 
-`brakecheck` respects inline suppression comments on the same line or the immediately preceding line across all 4 languages (plus existing `#[mutants::skip]` and `# pragma: no mutate` pragmas):
+For equivalent or intentional surviving mutants, prefer recording a documented reason in `.brakecheck-accept.toml` (reviewed in PR diffs without cluttering source code):
+
+```bash
+brakecheck accept 439733fc --reason "cache hit fast path produces identical return value"
+```
+
+`brakecheck` also respects inline suppression comments on the same line or the immediately preceding line across all 4 languages (plus existing `#[mutants::skip]` and `# pragma: no mutate` pragmas):
 
 ```ts
 // brakecheck:ignore
@@ -154,10 +169,11 @@ Add `// brakecheck:ignore-file` (or `# brakecheck:ignore-file`) near the top of 
 | Capability | `brakecheck` | StrykerJS / `mutmut` | `cargo-mutants` | Static linters |
 |---|---|---|---|---|
 | **Languages** | TS/JS, Python, Go, Rust | Single language | Rust only | Varies |
-| **Scope** | Git diff or `--files` (seconds) | Full repo or incremental | Full crate or `--in-diff` | Static only |
-| **Hollow-test & skip/delete tampering audit** | Yes | No | No | Partial |
-| **Closed-loop agent MCP + Skill** | Yes | No | No | No |
-| **Where alternatives win** | Fast diff & PR feedback loop | Deeper whole-repo operator catalog for one language | Deep Rust-specific type/trait mutators across whole crates | Millisecond static checks without running tests |
+| **Whole-repo test-integrity audit (<1s)** | Yes (`brakecheck audit`) | No | No | Partial |
+| **Mutation scope** | Git diff or `--files <dir/glob>` (seconds) | Full repo or incremental | Full crate or `--in-diff` | Static only |
+| **Hollow-test, self-mock & tampering audit** | Yes | No | No | Partial |
+| **Closed-loop agent MCP + Skill + Stop hook** | Yes | No | No | No |
+| **Where alternatives win** | Fast diff mutation + instant whole-repo audit | Deeper whole-repo operator catalog for one language | Deep Rust-specific type/trait mutators across whole crates | Style/lint rules outside test integrity |
 
 ## GitHub Actions
 
@@ -165,7 +181,7 @@ Add `// brakecheck:ignore-file` (or `# brakecheck:ignore-file`) near the top of 
 brakecheck init --github-action
 ```
 
-Posts a Markdown PR summary comment and emits inline `::error` / `::warning` annotations directly on the changed lines in the PR diff.
+Posts a Markdown PR summary comment, emits inline `::error` / `::warning` annotations directly on the changed lines in the PR diff, and optionally posts inline PR review comments on surviving diff lines (`review-comments: "true"`).
 
 ## Configuration (`.brakecheck.toml`)
 

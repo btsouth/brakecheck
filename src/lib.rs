@@ -10,12 +10,13 @@ pub mod report;
 pub mod runner;
 pub mod schemata;
 
-use crate::config::{FileConfig, RunOptions};
+use crate::config::{AcceptedSurvivorsFile, FileConfig, RunOptions};
 use crate::git::{DiffScope, is_test_file, resolve_diff};
-use crate::hollow::HollowFinding;
+use crate::hollow::{AuditReport, FindingSeverity, HollowFinding};
 use crate::mutant::{LanguageId, Mutant, MutantOutcome, MutantStatus, select_mutants_filtered};
 use crate::report::{ReportInput, RunReport};
 use anyhow::{Context, Result};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -122,6 +123,10 @@ fn is_ignored(rel_path: &str, ignore_globs: &[String]) -> bool {
     ignore_globs.iter().any(|pat| glob_matches(pat, rel_path))
 }
 
+pub fn is_default_ignored_path(rel_path: &str) -> bool {
+    is_default_ignored(rel_path)
+}
+
 fn is_default_ignored(rel_path: &str) -> bool {
     DEFAULT_IGNORE_GLOBS
         .iter()
@@ -166,6 +171,233 @@ fn scope_from_explicit_files(repo_dir: &Path, files: &[String]) -> Result<DiffSc
         label,
         changed_lines,
         tampering_findings: Vec::new(),
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct WholeRepoAuditOptions {
+    pub dir: PathBuf,
+    pub paths: Vec<String>,
+    pub fail_on_hollow: bool,
+    pub fail_under: Option<f64>,
+    pub include_suppressions: bool,
+}
+
+fn collect_repo_files_for_audit(repo_root: &Path) -> Vec<String> {
+    if let Ok(out) = std::process::Command::new("git")
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "-C",
+            &repo_root.to_string_lossy(),
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
+        .output()
+        && out.status.success()
+    {
+        let mut files: Vec<String> = out
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|slice| !slice.is_empty())
+            .map(|slice| String::from_utf8_lossy(slice).replace('\\', "/"))
+            .collect();
+        files.sort();
+        files.dedup();
+        return files;
+    }
+
+    let mut files = Vec::new();
+    fn walk(cur: &Path, root: &Path, out: &mut Vec<String>) {
+        let Ok(rd) = std::fs::read_dir(cur) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                if matches!(
+                    name.as_str(),
+                    ".git"
+                        | ".brakecheck"
+                        | "node_modules"
+                        | ".venv"
+                        | "venv"
+                        | "target"
+                        | "dist"
+                        | "build"
+                        | ".next"
+                        | ".nuxt"
+                        | "__pycache__"
+                        | "coverage"
+                        | "vendor"
+                ) {
+                    continue;
+                }
+                walk(&p, root, out);
+            } else if p.is_file()
+                && let Ok(rel) = p.strip_prefix(root)
+            {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    walk(repo_root, repo_root, &mut files);
+    files.sort();
+    files
+}
+
+fn path_matches_audit_filter(rel: &str, filters: &[String]) -> bool {
+    if filters.is_empty() {
+        return true;
+    }
+    filters.iter().any(|raw| {
+        let norm = raw
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_string();
+        if norm.is_empty() || norm == "." {
+            return true;
+        }
+        glob_matches(&norm, rel)
+    })
+}
+
+/// Whole-repo (or path-filtered) sub-second static test-integrity audit across JS/TS, Python, Go, and Rust.
+/// Runs with zero test execution and zero file modifications.
+pub fn run_whole_repo_audit(opts: &WholeRepoAuditOptions) -> Result<AuditReport> {
+    let t0 = Instant::now();
+    let start_dir = std::fs::canonicalize(&opts.dir).unwrap_or_else(|_| opts.dir.clone());
+    let repo_root = git::find_repo_root(&start_dir).unwrap_or_else(|_| start_dir.clone());
+    let fc = FileConfig::load(&repo_root).unwrap_or_default();
+
+    // If invoked from a subdirectory with no explicit paths, scope to that subdirectory automatically.
+    let mut effective_filters = opts.paths.clone();
+    if effective_filters.is_empty()
+        && let Ok(sub) = start_dir.strip_prefix(&repo_root)
+        && !sub.as_os_str().is_empty()
+    {
+        effective_filters.push(sub.to_string_lossy().replace('\\', "/"));
+    }
+
+    let all_files = collect_repo_files_for_audit(&repo_root);
+    let candidate_files: Vec<(String, LanguageId, bool)> = all_files
+        .into_iter()
+        .filter(|rel| !is_ignored(rel, &fc.ignore))
+        .filter(|rel| path_matches_audit_filter(rel, &effective_filters))
+        .filter_map(|rel| {
+            let lang_id = LanguageId::from_path(&rel)?;
+            let is_test = is_test_file(&rel);
+            if is_test || lang_id == LanguageId::Rust {
+                Some((rel, lang_id, is_test))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let per_file: Vec<(usize, usize, usize, Vec<HollowFinding>)> = candidate_files
+        .par_iter()
+        .filter_map(|(rel, lang_id, is_test)| {
+            let full = repo_root.join(rel);
+            let src = std::fs::read_to_string(&full).ok()?;
+            // Fast pre-filter for non-test `.rs` files without any inline tests or ignore directives.
+            if !*is_test
+                && *lang_id == LanguageId::Rust
+                && !src.contains("#[test")
+                && !src.contains("::test")
+                && !src.contains("#[cfg(test)]")
+                && !src.contains("#[ignore")
+                && (!opts.include_suppressions || !src.contains("brakecheck"))
+            {
+                return None;
+            }
+            let res = lang::audit_file_full(rel, *lang_id, &src, opts.include_suppressions).ok()?;
+            let has_tests_or_findings =
+                *is_test || res.tests_scanned > 0 || !res.findings.is_empty();
+            if !has_tests_or_findings {
+                return None;
+            }
+            let lines = if *is_test { src.lines().count() } else { 0 };
+            Some((1usize, res.tests_scanned, lines, res.findings))
+        })
+        .collect();
+
+    let mut files_scanned = 0usize;
+    let mut tests_scanned = 0usize;
+    let mut test_lines = 0usize;
+    let mut findings = Vec::new();
+    for (f_cnt, t_cnt, l_cnt, mut fs) in per_file {
+        files_scanned += f_cnt;
+        tests_scanned += t_cnt;
+        test_lines += l_cnt;
+        findings.append(&mut fs);
+    }
+
+    findings.sort_by(|a, b| {
+        a.severity
+            .cmp(&b.severity)
+            .then(a.file.cmp(&b.file))
+            .then(a.line.cmp(&b.line))
+    });
+
+    let mut high_count = 0usize;
+    let mut medium_count = 0usize;
+    let mut low_count = 0usize;
+    let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
+    for f in &findings {
+        match f.severity {
+            FindingSeverity::High => high_count += 1,
+            FindingSeverity::Medium => medium_count += 1,
+            FindingSeverity::Low => low_count += 1,
+        }
+        *by_kind.entry(f.kind.as_str().to_string()).or_default() += 1;
+    }
+
+    let penalty = (high_count as f64) + (medium_count as f64) * 0.5;
+    let health_score_pct = if tests_scanned == 0 && high_count == 0 && medium_count == 0 {
+        100.0
+    } else {
+        let denom = (tests_scanned as f64).max(penalty).max(1.0);
+        (((denom - penalty) / denom * 100.0).clamp(0.0, 100.0) * 10.0).round() / 10.0
+    };
+
+    let hollow_ok = !opts.fail_on_hollow || high_count == 0;
+    let score_ok = opts
+        .fail_under
+        .map(|min| health_score_pct >= min)
+        .unwrap_or(true);
+
+    let repo_name = repo_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("repo")
+        .to_string();
+    let scope = if effective_filters.is_empty() {
+        "entire repo".to_string()
+    } else {
+        effective_filters.join(", ")
+    };
+
+    Ok(AuditReport {
+        repo: repo_name,
+        scope,
+        files_scanned,
+        tests_scanned,
+        test_lines,
+        total_ms: t0.elapsed().as_millis() as u64,
+        high_count,
+        medium_count,
+        low_count,
+        health_score_pct,
+        gate_passed: hollow_ok && score_ok,
+        fail_under: opts.fail_under,
+        by_kind,
+        findings,
     })
 }
 
@@ -500,6 +732,11 @@ fn compute_run_fingerprint(
         hasher.update(m.id.to_le_bytes());
         hasher.update(b"\0");
     }
+    if let Ok(accept_bytes) = std::fs::read(repo_dir.join(AcceptedSurvivorsFile::FILENAME)) {
+        hasher.update(b"accept:");
+        hasher.update(&accept_bytes);
+        hasher.update(b"\0");
+    }
 
     let git_head = std::process::Command::new("git")
         .args(["-C", &repo_dir.to_string_lossy(), "rev-parse", "HEAD"])
@@ -742,6 +979,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
 
     let mut source_files = 0usize;
     let mut test_files = 0usize;
+    let mut tests_audited = 0usize;
     let mut candidates = Vec::new();
     let mut hollow_findings = if opts.no_hollow {
         Vec::new()
@@ -764,10 +1002,11 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         if is_test_file(rel_path) {
             test_files += 1;
             if !opts.no_hollow
-                && let Ok(mut file_findings) =
-                    lang::audit_hollow_tests(rel_path, lang_id, &src, lines)
+                && let Ok(mut audit_res) =
+                    lang::audit_hollow_tests_detailed(rel_path, lang_id, &src, lines, false)
             {
-                hollow_findings.append(&mut file_findings);
+                tests_audited += audit_res.tests_scanned;
+                hollow_findings.append(&mut audit_res.findings);
             }
         } else {
             // Skip default-excluded non-production files (config files, conftest.py, build.rs, benches,
@@ -778,10 +1017,11 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             source_files += 1;
             if lang_id == LanguageId::Rust
                 && !opts.no_hollow
-                && let Ok(mut inline_findings) =
-                    lang::audit_hollow_tests(rel_path, lang_id, &src, lines)
+                && let Ok(mut inline_res) =
+                    lang::audit_hollow_tests_detailed(rel_path, lang_id, &src, lines, false)
             {
-                hollow_findings.append(&mut inline_findings);
+                tests_audited += inline_res.tests_scanned;
+                hollow_findings.append(&mut inline_res.findings);
             }
             let mut file_mutants = lang::collect_mutants(rel_path, lang_id, &src, lines)?;
             candidates.append(&mut file_mutants);
@@ -794,6 +1034,19 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             .then(a.file.cmp(&b.file))
             .then(a.line.cmp(&b.line))
     });
+
+    // Assign stable keys before filtering `.brakecheck-accept.toml` so occurrence indices stay invariant.
+    mutant::assign_stable_keys(&mut candidates);
+
+    // Filter out explicitly accepted equivalent/intentional survivors from `.brakecheck-accept.toml`
+    // unless the user specifically targeted them with `--only`.
+    let accepted_file = AcceptedSurvivorsFile::load(&opts.repo_dir)?;
+    let mut accepted_count = 0usize;
+    if opts.only.is_empty() && !accepted_file.accept.is_empty() {
+        let before = candidates.len();
+        candidates.retain(|m| !accepted_file.is_accepted(&m.key, &m.file));
+        accepted_count = before.saturating_sub(candidates.len());
+    }
 
     let (selected, total_candidates) =
         select_mutants_filtered(candidates, opts.max_mutants, &opts.only);
@@ -828,7 +1081,9 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             runner: "dry-run".to_string(),
             source_files,
             test_files,
+            tests_audited,
             total_candidates,
+            accepted_count,
             outcomes: preview_outcomes,
             hollow_findings,
             warnings: Vec::new(),
@@ -855,7 +1110,9 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             runner: "none".to_string(),
             source_files,
             test_files,
+            tests_audited,
             total_candidates,
+            accepted_count,
             outcomes: Vec::new(),
             hollow_findings,
             warnings: Vec::new(),
@@ -884,7 +1141,9 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             runner: cached.runner,
             source_files,
             test_files,
+            tests_audited,
             total_candidates,
+            accepted_count,
             outcomes: cached.outcomes,
             hollow_findings,
             warnings: cached.warnings,
@@ -1189,7 +1448,9 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         runner: runner_label,
         source_files,
         test_files,
+        tests_audited,
         total_candidates,
+        accepted_count,
         outcomes: all_outcomes,
         hollow_findings,
         warnings: all_warnings,

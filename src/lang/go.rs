@@ -1,4 +1,4 @@
-use crate::hollow::{FindingKind, FindingSeverity, HollowFinding};
+use crate::hollow::{FileAuditResult, FindingKind, FindingSeverity, HollowFinding};
 use crate::lang::{
     has_ancestor_kind, node_col, node_line, node_text, starts_on_changed_line,
     touches_changed_lines,
@@ -310,11 +310,21 @@ pub fn audit_hollow_tests(
     source: &str,
     changed_lines: &BTreeSet<usize>,
 ) -> Result<Vec<HollowFinding>> {
+    Ok(audit_hollow_tests_detailed(rel_path, source, changed_lines, false)?.findings)
+}
+
+pub fn audit_hollow_tests_detailed(
+    rel_path: &str,
+    source: &str,
+    changed_lines: &BTreeSet<usize>,
+    audit_skips: bool,
+) -> Result<FileAuditResult> {
     let mut parser = make_parser()?;
     let tree = parser
         .parse(source, None)
         .context("failed to parse Go test file")?;
     let mut findings = Vec::new();
+    let mut tests_scanned = 0usize;
 
     fn collect_testing_param_names(node: Node<'_>, source: &str, names: &mut BTreeSet<String>) {
         if node.kind() == "parameter_declaration"
@@ -452,11 +462,33 @@ pub fn audit_hollow_tests(
         false
     }
 
+    fn has_go_skip(node: Node<'_>, source: &str, t_names: &BTreeSet<String>) -> bool {
+        if node.kind() == "call_expression"
+            && let Some(f) = node.child_by_field_name("function")
+        {
+            let ft = node_text(f, source);
+            if ft.split_once('.').is_some_and(|(recv, method)| {
+                t_names.contains(recv) && matches!(method, "Skip" | "Skipf" | "SkipNow")
+            }) {
+                return true;
+            }
+        }
+        let mut c = node.walk();
+        for ch in node.children(&mut c) {
+            if has_go_skip(ch, source, t_names) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn walk(
         node: Node<'_>,
         rel_path: &str,
         source: &str,
         changed_lines: &BTreeSet<usize>,
+        audit_skips: bool,
+        tests_scanned: &mut usize,
         findings: &mut Vec<HollowFinding>,
     ) {
         if matches!(node.kind(), "function_declaration" | "method_declaration")
@@ -468,6 +500,7 @@ pub fn audit_hollow_tests(
                 && name != "TestMain"
                 && let Some(body) = node.child_by_field_name("body")
             {
+                *tests_scanned += 1;
                 let mut t_names = BTreeSet::new();
                 collect_testing_param_names(node, source, &mut t_names);
                 let suite_recv: Option<String> = if node.kind() == "method_declaration" {
@@ -489,6 +522,17 @@ pub fn audit_hollow_tests(
                     None
                 };
 
+                if audit_skips && has_go_skip(body, source, &t_names) {
+                    findings.push(HollowFinding {
+                        file: rel_path.to_string(),
+                        line: node_line(node),
+                        test_name: name.to_string(),
+                        severity: FindingSeverity::High,
+                        kind: FindingKind::TestSkipped,
+                        detail: "Go test calls t.Skip*/t.SkipNow().".to_string(),
+                        hint: "Verify this skip is intentional or re-enable the test.".to_string(),
+                    });
+                }
                 if !has_go_assertion(body, source, &t_names, suite_recv.as_deref()) {
                     findings.push(HollowFinding {
                         file: rel_path.to_string(),
@@ -506,7 +550,15 @@ pub fn audit_hollow_tests(
         }
         let mut cursor = node.walk();
         for ch in node.children(&mut cursor) {
-            walk(ch, rel_path, source, changed_lines, findings);
+            walk(
+                ch,
+                rel_path,
+                source,
+                changed_lines,
+                audit_skips,
+                tests_scanned,
+                findings,
+            );
         }
     }
 
@@ -515,9 +567,14 @@ pub fn audit_hollow_tests(
         rel_path,
         source,
         changed_lines,
+        audit_skips,
+        &mut tests_scanned,
         &mut findings,
     );
-    Ok(findings)
+    Ok(FileAuditResult {
+        findings,
+        tests_scanned,
+    })
 }
 
 #[cfg(test)]

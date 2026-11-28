@@ -670,6 +670,163 @@ fn find_hoisted_node_bin(project_root: &Path, work_dir: &Path, tool: &str) -> Op
     None
 }
 
+#[derive(Debug, Default)]
+struct JsTestScriptHints {
+    env_vars: Vec<(String, String)>,
+    extra_flags: Vec<String>,
+    uses_custom_wrapper_or_chain: bool,
+}
+
+fn split_simple_shell_tokens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in s.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn parse_js_test_script(pkg_raw: &str, chosen_runner: &str) -> JsTestScriptHints {
+    let mut hints = JsTestScriptHints::default();
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(pkg_raw) else {
+        return hints;
+    };
+    let Some(script) = val
+        .pointer("/scripts/test")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains("no test specified"))
+    else {
+        return hints;
+    };
+
+    // Chained shell commands or subshells cannot be safely replaced by a direct runner call.
+    if script.contains("&&")
+        || script.contains("||")
+        || script.contains(';')
+        || script.contains('|')
+        || script.contains("$(")
+        || script.contains('`')
+    {
+        hints.uses_custom_wrapper_or_chain = true;
+        return hints;
+    }
+
+    let tokens = split_simple_shell_tokens(script);
+    if tokens.is_empty() {
+        return hints;
+    }
+
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+        if tok == "cross-env" || tok == "env" {
+            idx += 1;
+            continue;
+        }
+        if let Some((k, v)) = tok.split_once('=')
+            && !k.is_empty()
+            && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            hints.env_vars.push((k.to_string(), v.to_string()));
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+
+    let Some(cmd_tok) = tokens.get(idx) else {
+        return hints;
+    };
+    let cmd_base = Path::new(cmd_tok)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(cmd_tok);
+
+    // Strip optional `npx` / `pnpm exec` / `yarn` wrapper prefix when checking runner name.
+    let (runner_tok, flag_start) = if matches!(cmd_base, "npx" | "pnpx") {
+        let mut j = idx + 1;
+        while j < tokens.len() && tokens[j].starts_with('-') {
+            j += 1;
+        }
+        (tokens.get(j).map(String::as_str).unwrap_or(""), j + 1)
+    } else if matches!(cmd_base, "pnpm" | "yarn" | "bunx")
+        && tokens.get(idx + 1).is_some_and(|t| t == "exec")
+    {
+        (
+            tokens.get(idx + 2).map(String::as_str).unwrap_or(""),
+            idx + 3,
+        )
+    } else {
+        (cmd_base, idx + 1)
+    };
+
+    let runner_matches = match chosen_runner {
+        "vp" => runner_tok == "vp" || runner_tok == "vite-plus",
+        "vitest" => runner_tok == "vitest",
+        "jest" => runner_tok == "jest",
+        _ => false,
+    };
+
+    if !runner_matches {
+        // `scripts.test` invokes something else (e.g. custom script, mocha, node --test, playwright).
+        // Respect it via pnpm/npm test instead of bypassing it!
+        hints.uses_custom_wrapper_or_chain = true;
+        return hints;
+    }
+
+    // Preserve important configuration/project/environment flags from `scripts.test`.
+    let value_flags = [
+        "--config",
+        "-c",
+        "--project",
+        "--root",
+        "-r",
+        "--environment",
+        "--env",
+        "--setupFiles",
+        "--setupFilesAfterEnv",
+        "--testEnvironment",
+        "--dir",
+    ];
+    let bool_flags = ["--runInBand", "--globals", "--experimental-vm-modules"];
+    let mut i = flag_start;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        if value_flags.contains(&t.as_str()) {
+            hints.extra_flags.push(t.clone());
+            if let Some(next) = tokens.get(i + 1) {
+                hints.extra_flags.push(next.clone());
+                i += 2;
+                continue;
+            }
+        } else if value_flags
+            .iter()
+            .any(|vf| t.starts_with(&format!("{vf}=")))
+            || bool_flags.contains(&t.as_str())
+        {
+            hints.extra_flags.push(t.clone());
+        }
+        i += 1;
+    }
+
+    hints
+}
+
 fn detect_js_plan(
     work_dir: &Path,
     project_root: &Path,
@@ -701,7 +858,7 @@ fn detect_js_plan(
     let pkg_declares_vitest = own_vitest || pkg_raw.contains("\"vitest\"");
     let pkg_declares_jest = own_jest || pkg_raw.contains("\"jest\"");
 
-    let chosen_runner = if pkg_declares_vp {
+    let mut chosen_runner = if pkg_declares_vp {
         Some("vp")
     } else if pkg_declares_vitest {
         Some("vitest")
@@ -722,6 +879,13 @@ fn detect_js_plan(
     } else {
         None
     };
+
+    let script_hints = chosen_runner
+        .map(|r| parse_js_test_script(&pkg_raw, r))
+        .unwrap_or_default();
+    if script_hints.uses_custom_wrapper_or_chain {
+        chosen_runner = None;
+    }
 
     let rel_files = rel_to_project(work_dir, project_root, changed_files);
 
@@ -765,6 +929,7 @@ fn detect_js_plan(
                 )
             };
 
+        args.extend(script_hints.extra_flags.iter().cloned());
         if use_npx {
             args.insert(0, "vite-plus".into());
             args.insert(0, "--no-install".into());
@@ -774,7 +939,7 @@ fn detect_js_plan(
             program: prog,
             args,
             cwd: project_root.to_path_buf(),
-            extra_env: Vec::new(),
+            extra_env: script_hints.env_vars,
             is_custom_cmd: false,
             allow_zero_test_fast_path: zero_fast,
         });
@@ -819,6 +984,7 @@ fn detect_js_plan(
                 )
             };
 
+        args.extend(script_hints.extra_flags.iter().cloned());
         if use_npx {
             args.insert(0, "vitest".into());
             args.insert(0, "--no-install".into());
@@ -828,7 +994,7 @@ fn detect_js_plan(
             program: prog,
             args,
             cwd: project_root.to_path_buf(),
-            extra_env: Vec::new(),
+            extra_env: script_hints.env_vars,
             is_custom_cmd: false,
             allow_zero_test_fast_path: zero_fast,
         });
@@ -842,6 +1008,7 @@ fn detect_js_plan(
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| bin_name("npx"));
         let mut args = vec!["--bail".into(), "--silent".into(), "--maxWorkers=2".into()];
+        args.extend(script_hints.extra_flags.iter().cloned());
         let mut label = "jest".to_string();
         let mut zero_fast = false;
         if !all_tests && !rel_files.is_empty() && rel_files.len() <= 25 {
@@ -862,7 +1029,7 @@ fn detect_js_plan(
             program: prog,
             args,
             cwd: project_root.to_path_buf(),
-            extra_env: Vec::new(),
+            extra_env: script_hints.env_vars,
             is_custom_cmd: false,
             allow_zero_test_fast_path: zero_fast,
         });
@@ -1408,67 +1575,181 @@ fn parse_toml_rustflags(val: &toml::Value) -> Option<Vec<String>> {
     None
 }
 
-/// Read effective rustflags from `.cargo/config.toml` / `.cargo/config` (walking from `project_root`
-/// up to `work_dir` and `$CARGO_HOME` / `~/.cargo`) so setting `CARGO_ENCODED_RUSTFLAGS` never
-/// discards project-configured `--cfg` or linker flags!
-fn read_cargo_config_rustflags(project_root: &Path, work_dir: &Path) -> Vec<String> {
-    let mut dirs = Vec::new();
-    let mut cur = Some(project_root);
-    while let Some(d) = cur {
-        dirs.push(d.to_path_buf());
-        if d == work_dir {
-            break;
+fn rustc_host_cfg() -> BTreeSet<String> {
+    static CFGS: OnceLock<BTreeSet<String>> = OnceLock::new();
+    CFGS.get_or_init(|| {
+        let mut set = BTreeSet::new();
+        if let Ok(out) = Command::new("rustc").args(["--print", "cfg"]).output()
+            && out.status.success()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let norm: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+                if !norm.is_empty() {
+                    set.insert(norm);
+                }
+            }
         }
-        cur = d.parent();
+        set
+    })
+    .clone()
+}
+
+fn split_top_level_csv(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut start = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '"' => in_str = !in_str,
+            '(' if !in_str => depth += 1,
+            ')' if !in_str => depth = depth.saturating_sub(1),
+            ',' if !in_str && depth == 0 => {
+                parts.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
     }
-    if let Some(ch) = std::env::var_os("CARGO_HOME") {
-        dirs.push(PathBuf::from(ch));
-    } else if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn eval_cfg_expr(expr: &str, active_cfgs: &BTreeSet<String>) -> bool {
+    let t = expr.trim();
+    if let Some(inner) = t.strip_prefix("all(").and_then(|s| s.strip_suffix(')')) {
+        return split_top_level_csv(inner)
+            .into_iter()
+            .all(|sub| eval_cfg_expr(sub, active_cfgs));
+    }
+    if let Some(inner) = t.strip_prefix("any(").and_then(|s| s.strip_suffix(')')) {
+        return split_top_level_csv(inner)
+            .into_iter()
+            .any(|sub| eval_cfg_expr(sub, active_cfgs));
+    }
+    if let Some(inner) = t.strip_prefix("not(").and_then(|s| s.strip_suffix(')')) {
+        return !eval_cfg_expr(inner, active_cfgs);
+    }
+    let norm: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+    active_cfgs.contains(&norm)
+}
+
+fn target_key_matches_host(
+    key: &str,
+    host_triple: Option<&str>,
+    active_cfgs: &BTreeSet<String>,
+) -> bool {
+    if host_triple.is_some_and(|h| key == h) {
+        return true;
+    }
+    if let Some(inner) = key
+        .trim()
+        .strip_prefix("cfg(")
+        .and_then(|s| s.strip_suffix(')'))
     {
-        dirs.push(PathBuf::from(home).join(".cargo"));
+        return eval_cfg_expr(inner, active_cfgs);
+    }
+    false
+}
+
+/// Read effective rustflags from Cargo env vars and `.cargo/config.toml` / `.cargo/config`
+/// (walking ancestors from `project_root` and `orig_repo_dir` plus `$CARGO_HOME` / `~/.cargo`,
+/// supporting `[target.<triple>]`, `[target.'cfg(...)']`, and `[build] rustflags`) so setting
+/// `CARGO_ENCODED_RUSTFLAGS` never discards project-configured `--cfg` or linker flags!
+fn read_cargo_config_rustflags(project_root: &Path, orig_repo_dir: &Path) -> Vec<String> {
+    let host = rustc_host_triple();
+    let mut target_flags: Vec<String> = Vec::new();
+    let mut build_flags: Option<Vec<String>> = None;
+
+    // Highest-precedence config env vars before config files:
+    if let Some(ref triple) = host {
+        let env_triple: String = triple
+            .chars()
+            .map(|c| {
+                if c == '-' || c == '.' {
+                    '_'
+                } else {
+                    c.to_ascii_uppercase()
+                }
+            })
+            .collect();
+        let env_key = format!("CARGO_TARGET_{env_triple}_RUSTFLAGS");
+        if let Ok(v) = std::env::var(&env_key)
+            && !v.trim().is_empty()
+        {
+            target_flags.extend(v.split_whitespace().map(String::from));
+        }
+    }
+    if let Ok(v) = std::env::var("CARGO_BUILD_RUSTFLAGS")
+        && !v.trim().is_empty()
+    {
+        build_flags = Some(v.split_whitespace().map(String::from).collect());
     }
 
-    let host = rustc_host_triple();
-    for dir in dirs {
-        for rel in [
-            ".cargo/config.toml",
-            ".cargo/config",
-            "config.toml",
-            "config",
-        ] {
-            let p = dir.join(rel);
-            if !p.is_file() {
-                continue;
-            }
-            let Ok(raw) = std::fs::read_to_string(&p) else {
-                continue;
-            };
-            let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
-                continue;
-            };
-            // Target-specific rustflags take precedence over `[build] rustflags` in Cargo
-            if let Some(ref triple) = host
-                && let Some(tf) = val
-                    .get("target")
-                    .and_then(|t| t.get(triple))
-                    .and_then(|t| t.get("rustflags"))
-                && let Some(flags) = parse_toml_rustflags(tf)
-            {
-                return flags;
-            }
-            if let Some(bf) = val.get("build").and_then(|b| b.get("rustflags"))
-                && let Some(flags) = parse_toml_rustflags(bf)
-            {
-                return flags;
-            }
+    let mut config_files: Vec<PathBuf> = Vec::new();
+    for start in [project_root, orig_repo_dir] {
+        let mut cur = Some(start);
+        while let Some(d) = cur {
+            config_files.push(d.join(".cargo/config.toml"));
+            config_files.push(d.join(".cargo/config"));
+            cur = d.parent();
         }
     }
-    Vec::new()
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|h| PathBuf::from(h).join(".cargo"))
+        });
+    if let Some(ch) = cargo_home {
+        config_files.push(ch.join("config.toml"));
+        config_files.push(ch.join("config"));
+    }
+
+    let active_cfgs = rustc_host_cfg();
+    let mut seen_paths = BTreeSet::new();
+    for p in config_files {
+        if !p.is_file() || !seen_paths.insert(p.clone()) {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
+            continue;
+        };
+        if let Some(target_tbl) = val.get("target").and_then(|t| t.as_table()) {
+            for (k, entry) in target_tbl {
+                if target_key_matches_host(k, host.as_deref(), &active_cfgs)
+                    && let Some(rf) = entry.get("rustflags")
+                    && let Some(flags) = parse_toml_rustflags(rf)
+                {
+                    target_flags.extend(flags);
+                }
+            }
+        }
+        if build_flags.is_none()
+            && let Some(bf) = val.get("build").and_then(|b| b.get("rustflags"))
+            && let Some(flags) = parse_toml_rustflags(bf)
+        {
+            build_flags = Some(flags);
+        }
+    }
+
+    if !target_flags.is_empty() {
+        target_flags
+    } else {
+        build_flags.unwrap_or_default()
+    }
 }
 
 /// Build `CARGO_ENCODED_RUSTFLAGS` preserving existing env OR `.cargo/config.toml` rustflags
 /// and appending `--cap-lints=warn` so `#![deny(warnings)]` / `-D warnings` never quarantine valid mutants.
-fn cargo_encoded_rustflags_cap_lints(project_root: &Path, work_dir: &Path) -> String {
+fn cargo_encoded_rustflags_cap_lints(project_root: &Path, orig_repo_dir: &Path) -> String {
     let mut flags: Vec<String> = if let Ok(enc) = std::env::var("CARGO_ENCODED_RUSTFLAGS")
         && !enc.is_empty()
     {
@@ -1478,7 +1759,7 @@ fn cargo_encoded_rustflags_cap_lints(project_root: &Path, work_dir: &Path) -> St
     {
         rf.split_whitespace().map(String::from).collect()
     } else {
-        read_cargo_config_rustflags(project_root, work_dir)
+        read_cargo_config_rustflags(project_root, orig_repo_dir)
     };
     flags.push("--cap-lints=warn".to_string());
     flags.join("\x1f")
@@ -1506,7 +1787,7 @@ fn prepare_rust_compile_once(
         args.push(name);
     }
 
-    let cap_rustflags = cargo_encoded_rustflags_cap_lints(project_root, work_dir);
+    let cap_rustflags = cargo_encoded_rustflags_cap_lints(project_root, orig_repo_dir);
     let mut cargo_cmd = Command::new("cargo");
     cargo_cmd
         .args(&args)
@@ -1687,6 +1968,30 @@ impl Drop for PlanLease<'_> {
     }
 }
 
+struct RegisteredTempFile {
+    _tmp: tempfile::NamedTempFile,
+    path: PathBuf,
+}
+
+impl RegisteredTempFile {
+    fn new() -> Option<Self> {
+        let tmp = tempfile::NamedTempFile::new().ok()?;
+        let path = tmp.path().to_path_buf();
+        crate::schemata::register_temp_file(path.clone());
+        Some(Self { _tmp: tmp, path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for RegisteredTempFile {
+    fn drop(&mut self) {
+        crate::schemata::unregister_temp_file(&self.path);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_mutants(
     plan: &ExecPlan,
@@ -1697,7 +2002,7 @@ pub fn run_mutants(
     min_timeout_ms: u64,
     baseline_timeout_secs: u64,
 ) -> Result<(u64, Vec<MutantOutcome>, Vec<String>)> {
-    let probe_tmp = tempfile::NamedTempFile::new().ok();
+    let probe_tmp = RegisteredTempFile::new();
     let probe_path = probe_tmp.as_ref().map(|f| f.path());
 
     let (base_status, base_code, base_ms, base_out) = execute_plan_with_probe(
@@ -2016,5 +2321,44 @@ mod tests {
             "sh",
             &["-c".into(), "npm run e2e".into()]
         ));
+    }
+
+    #[test]
+    fn js_test_script_preserves_env_and_config_flags_and_defers_chained_scripts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+        std::fs::write(root.join("node_modules/.bin").join(bin_name("vitest")), "").unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"test":"NODE_ENV=test TZ=UTC vitest run --config vitest.unit.ts --project unit"},"devDependencies":{"vitest":"^3.0.0"}}"#,
+        )
+        .unwrap();
+
+        let plan = detect_js_plan(root, root, &["src/a.ts".to_string()], false).unwrap();
+        if let ExecPlan::Shell {
+            args, extra_env, ..
+        } = plan
+        {
+            assert!(args.windows(2).any(|w| w == ["--config", "vitest.unit.ts"]));
+            assert!(args.windows(2).any(|w| w == ["--project", "unit"]));
+            assert!(extra_env.contains(&("NODE_ENV".to_string(), "test".to_string())));
+            assert!(extra_env.contains(&("TZ".to_string(), "UTC".to_string())));
+        } else {
+            panic!("expected Shell plan");
+        }
+
+        // Chained script must fall back to npm/pnpm test instead of bypassing the build step.
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"test":"npm run build && vitest run"},"devDependencies":{"vitest":"^3.0.0"}}"#,
+        )
+        .unwrap();
+        let chained = detect_js_plan(root, root, &["src/a.ts".to_string()], false).unwrap();
+        assert!(
+            chained.label() == "npm test" || chained.label() == "pnpm test",
+            "expected npm/pnpm test for chained script, got {}",
+            chained.label()
+        );
     }
 }

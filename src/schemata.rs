@@ -22,6 +22,7 @@ struct ActiveState {
 
 static ACTIVE_STATE: OnceLock<Mutex<Option<ActiveState>>> = OnceLock::new();
 static SHADOW_DIRS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+static TEMP_FILES: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
 static HANDLER_INSTALLED: OnceLock<()> = OnceLock::new();
 
 pub fn register_shadow_dir(dir: PathBuf) {
@@ -37,6 +38,22 @@ pub fn unregister_shadow_dir(dir: &Path) {
         && let Ok(mut guard) = list.lock()
     {
         guard.retain(|p| p != dir);
+    }
+}
+
+pub fn register_temp_file(path: PathBuf) {
+    ensure_signal_handler();
+    let list = TEMP_FILES.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut guard) = list.lock() {
+        guard.push(path);
+    }
+}
+
+pub fn unregister_temp_file(path: &Path) {
+    if let Some(list) = TEMP_FILES.get()
+        && let Ok(mut guard) = list.lock()
+    {
+        guard.retain(|p| p != path);
     }
 }
 
@@ -355,6 +372,7 @@ impl Drop for SchemataGuard {
 fn ensure_signal_handler() {
     let state_mutex = ACTIVE_STATE.get_or_init(|| Mutex::new(None));
     let shadows_mutex = SHADOW_DIRS.get_or_init(|| Mutex::new(Vec::new()));
+    let temps_mutex = TEMP_FILES.get_or_init(|| Mutex::new(Vec::new()));
     HANDLER_INSTALLED.get_or_init(|| {
         let _ = ctrlc::set_handler(move || {
             crate::runner::kill_active_children();
@@ -371,6 +389,11 @@ fn ensure_signal_handler() {
             if let Ok(mut shadows) = shadows_mutex.lock() {
                 for dir in shadows.drain(..) {
                     let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+            if let Ok(mut files) = temps_mutex.lock() {
+                for f in files.drain(..) {
+                    let _ = std::fs::remove_file(&f);
                 }
             }
             std::process::exit(130);

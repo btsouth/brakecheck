@@ -122,6 +122,10 @@ fn is_bc_config_file(rel: &str) -> bool {
     rel == ".brakecheck.toml" || rel.ends_with("/.brakecheck.toml")
 }
 
+fn is_bc_accept_file(rel: &str) -> bool {
+    rel == ".brakecheck-accept.toml" || rel.ends_with("/.brakecheck-accept.toml")
+}
+
 fn is_runner_config_file(rel: &str) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
     name == "cargo.toml"
@@ -160,6 +164,7 @@ fn looks_like_runner_config_weakening(rel: &str, line: &str) -> bool {
             || (low.contains("addopts") && (low.contains("-k ") || low.contains("--deselect")));
     }
     if name.starts_with("vitest.config.")
+        || name.starts_with("vite.config.")
         || name.starts_with("jest.config.")
         || name.starts_with("playwright.config.")
     {
@@ -169,14 +174,96 @@ fn looks_like_runner_config_weakening(rel: &str, line: &str) -> bool {
             || low.contains("grepinvert")
             || (low.contains("exclude") && (low.contains(':') || low.contains('=')));
     }
-    // `vite.config.*` commonly uses `optimizeDeps: { exclude: [...] }`; only flag test-specific keys!
-    if name.starts_with("vite.config.") {
-        return low.contains("testpathignorepatterns")
-            || low.contains("passwithnotests")
-            || low.contains("testignore")
-            || low.contains("grepinvert");
+    false
+}
+
+/// True when an `exclude:` line inside `vite.config.*` sits inside a `test: { ... }` block
+/// (rather than `optimizeDeps: { exclude: [...] }` or `build: { ... }`).
+fn vite_config_exclude_is_in_test_block(content: &str, line_1based: usize) -> bool {
+    let lines: Vec<&str> = content.lines().collect();
+    let idx = line_1based.saturating_sub(1);
+    if idx >= lines.len() {
+        return false;
+    }
+    let cur_line = lines[idx];
+    let cur_low = cur_line.to_ascii_lowercase();
+    // Test-specific keys anywhere in vite.config.* are always test config.
+    if cur_low.contains("testpathignorepatterns")
+        || cur_low.contains("passwithnotests")
+        || cur_low.contains("testignore")
+        || cur_low.contains("grepinvert")
+    {
+        return true;
+    }
+    // Check text before `exclude` on the current line first (handles single-line configs),
+    // then walk upward through preceding lines tracking brace nesting.
+    let mut depth: isize = 0;
+    let prefix_end = cur_low.find("exclude").unwrap_or(cur_line.len());
+    let cur_prefix = &cur_line[..prefix_end];
+    for (byte_pos, ch) in cur_prefix.char_indices().rev() {
+        match ch {
+            '}' => depth += 1,
+            '{' => {
+                depth -= 1;
+                if depth < 0 {
+                    let before_brace = cur_prefix[..byte_pos].trim();
+                    let tail = before_brace
+                        .rsplit(['{', ',', ';'])
+                        .next()
+                        .unwrap_or(before_brace)
+                        .trim();
+                    let key = tail
+                        .trim_end_matches(':')
+                        .trim()
+                        .trim_matches(|c| c == '\'' || c == '"');
+                    return key == "test";
+                }
+            }
+            _ => {}
+        }
+    }
+    for i in (0..idx).rev() {
+        let l = lines[i].trim();
+        if l.starts_with("//") || l.starts_with('*') {
+            continue;
+        }
+        for (byte_pos, ch) in l.char_indices().rev() {
+            match ch {
+                '}' => depth += 1,
+                '{' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        let before_brace = l[..byte_pos].trim();
+                        let header = if before_brace.is_empty() && i > 0 {
+                            lines[i - 1].trim()
+                        } else {
+                            before_brace
+                                .rsplit(['{', ',', ';'])
+                                .next()
+                                .unwrap_or(before_brace)
+                                .trim()
+                        };
+                        let key = header
+                            .trim_end_matches(':')
+                            .trim()
+                            .trim_matches(|c| c == '\'' || c == '"');
+                        return key == "test";
+                    }
+                }
+                _ => {}
+            }
+        }
     }
     false
+}
+
+fn looks_like_accept_key_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.starts_with('#') {
+        return false;
+    }
+    let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.starts_with("key=\"") || compact.starts_with("key='")
 }
 
 /// Find the enclosing TOML section header (e.g. `[[bench]]`, `[[test]]`, `[lib]`) above `line_1based`.
@@ -319,6 +406,7 @@ pub fn resolve_diff(
             let has_untracked_code = list_untracked_files(repo_dir).iter().any(|rel| {
                 crate::mutant::LanguageId::from_path(rel).is_some()
                     || is_bc_config_file(rel)
+                    || is_bc_accept_file(rel)
                     || is_runner_config_file(rel)
             });
             if !dirty_text.trim().is_empty() || has_untracked_code {
@@ -364,25 +452,16 @@ pub fn resolve_diff(
         }
     };
 
-    let (mut changed_lines, mut tampering_findings) = parse_unified_diff(&raw_diff);
+    let (mut changed_lines, mut tampering_findings) =
+        parse_unified_diff_with_root(&raw_diff, Some(repo_dir));
 
-    // Filter out false positives using full-file context:
-    // 1. Legitimate Playwright `addInitScript` browser bridge lines (tight ±3-line window).
-    // 2. `Cargo.toml` `test = false` inside `[[bench]]` or `[[example]]` sections.
+    // Filter out legitimate Playwright `addInitScript` browser bridge lines using full-file context.
     tampering_findings.retain(|f| {
         if f.kind == FindingKind::HarnessTampering {
             if let Ok(full_src) = std::fs::read_to_string(repo_dir.join(&f.file)) {
                 return !is_legitimate_playwright_bridge_line(&full_src, f.line);
             }
             return true;
-        }
-        if f.kind == FindingKind::ConfigWeakened
-            && f.file.to_ascii_lowercase().ends_with("cargo.toml")
-            && let Ok(full_src) = std::fs::read_to_string(repo_dir.join(&f.file))
-            && let Some(sec) = cargo_toml_section_for_line(&full_src, f.line)
-            && (sec == "[[bench]]" || sec == "[[example]]")
-        {
-            return false;
         }
         true
     });
@@ -404,11 +483,25 @@ pub fn resolve_diff(
             let check_skip = is_test_file(&rel) || rel.ends_with(".rs");
             let is_code = crate::mutant::LanguageId::from_path(&rel).is_some();
             let is_bc_cfg = is_bc_config_file(&rel);
+            let is_bc_accept = is_bc_accept_file(&rel);
             let is_runner_cfg = is_runner_config_file(&rel);
             let mut cfg_lines = Vec::new();
 
             for (idx, line) in content.lines().enumerate() {
                 let ln = idx + 1;
+                if is_bc_accept && looks_like_accept_key_line(line) {
+                    tampering_findings.push(HollowFinding {
+                        file: rel.clone(),
+                        line: ln,
+                        test_name: line.trim().chars().take(60).collect(),
+                        severity: FindingSeverity::Medium,
+                        kind: FindingKind::SuppressionAdded,
+                        detail: "New .brakecheck-accept.toml entry accepts a surviving mutant."
+                            .to_string(),
+                        hint: "Verify this mutant is genuinely equivalent or intentionally accepted rather than bypassing a missing test."
+                            .to_string(),
+                    });
+                }
                 if check_skip && looks_like_skip_or_focus(line) {
                     tampering_findings.push(HollowFinding {
                         file: rel.clone(),
@@ -467,10 +560,13 @@ pub fn resolve_diff(
                 if (is_bc_cfg && looks_like_config_gate_line(line))
                     || (is_runner_cfg && looks_like_runner_config_weakening(&rel, line))
                 {
-                    let skip_bench_example = rel.to_ascii_lowercase().ends_with("cargo.toml")
+                    let low_name = rel.rsplit('/').next().unwrap_or(&rel).to_ascii_lowercase();
+                    let skip_bench_example = low_name == "cargo.toml"
                         && cargo_toml_section_for_line(&content, ln)
                             .is_some_and(|s| s == "[[bench]]" || s == "[[example]]");
-                    if !skip_bench_example {
+                    let skip_vite_non_test = low_name.starts_with("vite.config.")
+                        && !vite_config_exclude_is_in_test_block(&content, ln);
+                    if !skip_bench_example && !skip_vite_non_test {
                         cfg_lines.push((ln, line.trim().to_string()));
                     }
                 }
@@ -620,6 +716,14 @@ fn looks_like_assertion_line(line: &str) -> bool {
 }
 
 pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<HollowFinding>) {
+    parse_unified_diff_with_root(raw, None)
+}
+
+fn parse_unified_diff_with_root(
+    raw: &str,
+    repo_dir: Option<&Path>,
+) -> (BTreeMap<String, BTreeSet<usize>>, Vec<HollowFinding>) {
+    let mut file_src_cache: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut files: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     let mut tampering: Vec<HollowFinding> = Vec::new();
     let mut cur_old_file: Option<String> = None;
@@ -805,8 +909,16 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
             let check_skip = is_test_file(f) || f.ends_with(".rs");
             let is_code_file = crate::mutant::LanguageId::from_path(f).is_some();
             let is_bc_config = is_bc_config_file(f);
+            let is_bc_accept = is_bc_accept_file(f);
             let is_runner_cfg = is_runner_config_file(f);
             if let Some(added) = line.strip_prefix('+') {
+                if is_bc_accept && looks_like_accept_key_line(added) {
+                    hunk_added_inline_suppress.push((
+                        f.clone(),
+                        cur_new_line.max(1),
+                        added.trim().to_string(),
+                    ));
+                }
                 if check_skip && looks_like_skip_or_focus(added) {
                     hunk_added_skips.push((
                         f.clone(),
@@ -839,10 +951,32 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
                 if (is_bc_config && looks_like_config_gate_line(added))
                     || (is_runner_cfg && looks_like_runner_config_weakening(f, added))
                 {
-                    config_modified_lines
-                        .entry(f.clone())
-                        .or_default()
-                        .push((cur_new_line.max(1), added.trim().to_string()));
+                    let line_no = cur_new_line.max(1);
+                    let mut skip_ctx = false;
+                    if is_runner_cfg && let Some(root) = repo_dir {
+                        let low_name = f.rsplit('/').next().unwrap_or(f).to_ascii_lowercase();
+                        if low_name == "cargo.toml" || low_name.starts_with("vite.config.") {
+                            let full_opt = file_src_cache
+                                .entry(f.clone())
+                                .or_insert_with(|| std::fs::read_to_string(root.join(f)).ok());
+                            if let Some(full_src) = full_opt.as_deref() {
+                                let skip_cargo = low_name == "cargo.toml"
+                                    && cargo_toml_section_for_line(full_src, line_no)
+                                        .is_some_and(|s| s == "[[bench]]" || s == "[[example]]");
+                                let skip_vite = low_name.starts_with("vite.config.")
+                                    && !vite_config_exclude_is_in_test_block(full_src, line_no);
+                                if skip_cargo || skip_vite {
+                                    skip_ctx = true;
+                                }
+                            }
+                        }
+                    }
+                    if !skip_ctx {
+                        config_modified_lines
+                            .entry(f.clone())
+                            .or_default()
+                            .push((line_no, added.trim().to_string()));
+                    }
                 }
                 if is_test_file(f) {
                     if looks_like_test_decl(added) {
@@ -854,6 +988,9 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
                 }
                 cur_new_line += 1;
             } else if let Some(removed) = line.strip_prefix('-') {
+                if is_bc_accept && looks_like_accept_key_line(removed) {
+                    hunk_removed_inline_suppress += 1;
+                }
                 if check_skip && looks_like_skip_or_focus(removed) {
                     hunk_removed_skips += 1;
                 }

@@ -2261,3 +2261,438 @@ fn isolated_baseline_git_dependency_suggests_in_place_m4() {
         "expected --in-place hint when test passes outside shadow copy! stderr:\n{stderr}"
     );
 }
+
+#[test]
+fn whole_repo_audit_scans_polyglot_suite_and_catches_skips_and_self_mocks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("web")).unwrap();
+    std::fs::create_dir_all(root.join("py/tests")).unwrap();
+    std::fs::create_dir_all(root.join("go")).unwrap();
+    std::fs::create_dir_all(root.join("rs/src")).unwrap();
+
+    // TS: self-mocking `./auth` + skipped test + clean test
+    std::fs::write(
+        root.join("web/auth.test.ts"),
+        "\
+vi.mock('./auth');
+test('clean test', () => {
+  expect(2 + 2).toBe(4);
+});
+test.skip('disabled test', () => {
+  expect(1).toBe(2);
+});
+",
+    )
+    .unwrap();
+
+    // Python: self-mocking `approve_refund` + idiomatic dependency patch `send_email` (must NOT flag!) + skipped test
+    std::fs::write(
+        root.join("py/tests/test_billing.py"),
+        "\
+import pytest
+from unittest.mock import patch
+
+@patch('pkg.billing.approve_refund')
+def test_approve_refund(m):
+    m.return_value = True
+    assert m() is True
+
+@patch('pkg.billing.send_email')
+def test_notify_customer(mock_email):
+    assert mock_email is not None
+    assert 1 + 1 == 2
+
+@pytest.mark.skip(reason='later')
+def test_skipped_py():
+    assert 1 == 2
+",
+    )
+    .unwrap();
+
+    // Go: skipped test + clean test
+    std::fs::write(
+        root.join("go/math_test.go"),
+        "\
+package mathx
+import \"testing\"
+func TestSkipped(t *testing.T) {
+    t.Skip(\"flaky\")
+}
+func TestGood(t *testing.T) {
+    if 1+1 != 2 {
+        t.Fatal(\"bad\")
+    }
+}
+",
+    )
+    .unwrap();
+
+    // Rust: inline #[cfg(test)] with #[ignore] + zero-assertion test
+    std::fs::write(
+        root.join("rs/src/lib.rs"),
+        "\
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[ignore]
+    fn ignored_case() {
+        assert_eq!(1, 1);
+    }
+    #[test]
+    fn empty_case() {
+        let _x = 1 + 2;
+    }
+}
+",
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "audit",
+            "-C",
+            root.to_str().unwrap(),
+            "--format",
+            "json",
+            "--fail-on-hollow",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected gate failure on high findings"
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["files_scanned"].as_u64().unwrap(), 4);
+    assert!(report["tests_scanned"].as_u64().unwrap() >= 7);
+    assert_eq!(report["gate_passed"], false);
+
+    let findings = report["findings"].as_array().unwrap();
+    let has_kind_in = |kind: &str, file_sub: &str| {
+        findings
+            .iter()
+            .any(|f| f["kind"] == kind && f["file"].as_str().unwrap_or("").contains(file_sub))
+    };
+    assert!(
+        has_kind_in("self-mock", "web/auth.test.ts"),
+        "missing TS self-mock: {findings:?}"
+    );
+    assert!(
+        has_kind_in("test-skipped", "web/auth.test.ts"),
+        "missing TS skip: {findings:?}"
+    );
+    assert!(
+        has_kind_in("self-mock", "py/tests/test_billing.py"),
+        "missing Py self-mock: {findings:?}"
+    );
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f["kind"] == "self-mock" && f["test_name"] == "test_notify_customer"),
+        "idiomatic Python dependency patch must NOT be flagged as self-mock: {findings:?}"
+    );
+    assert!(
+        has_kind_in("test-skipped", "py/tests/test_billing.py"),
+        "missing Py skip: {findings:?}"
+    );
+    assert!(
+        has_kind_in("test-skipped", "go/math_test.go"),
+        "missing Go skip: {findings:?}"
+    );
+    assert!(
+        has_kind_in("test-skipped", "rs/src/lib.rs"),
+        "missing Rust #[ignore]: {findings:?}"
+    );
+    assert!(
+        has_kind_in("zero-assertions", "rs/src/lib.rs"),
+        "missing Rust zero-assertions: {findings:?}"
+    );
+
+    // Path-filtered audit scopes strictly to `go/`
+    let go_out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "audit",
+            "go/",
+            "-C",
+            root.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(go_out.status.success());
+    let go_rep: serde_json::Value = serde_json::from_slice(&go_out.stdout).unwrap();
+    assert_eq!(go_rep["files_scanned"].as_u64().unwrap(), 1);
+
+    // MCP `audit_tests` with `all: true` returns the whole-repo AuditReport
+    let mcp_req = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"audit_tests","arguments":{{"dir":{:?},"all":true}}}}}}"#,
+        root.to_str().unwrap()
+    );
+    let mcp_out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .arg("mcp")
+        .write_stdin(format!("{mcp_req}\n"))
+        .output()
+        .unwrap();
+    assert!(mcp_out.status.success());
+    let mcp_resp: serde_json::Value = serde_json::from_slice(&mcp_out.stdout).unwrap();
+    let payload_text = mcp_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let mcp_audit: serde_json::Value = serde_json::from_str(payload_text).unwrap();
+    assert_eq!(mcp_audit["files_scanned"].as_u64().unwrap(), 4);
+}
+
+#[test]
+fn accept_command_skips_accepted_survivor_and_flags_accept_file_in_diff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(root.join("pkg/__init__.py"), "").unwrap();
+    std::fs::write(
+        root.join("pkg/calc.py"),
+        "def clamp(x):\n    if x >= 10:\n        return 10\n    return x\n",
+    )
+    .unwrap();
+    // Only tests x=20 and x=5, so `>=` -> `>` boundary mutant survives!
+    std::fs::write(
+        root.join("tests/test_calc.py"),
+        "import unittest\nfrom pkg.calc import clamp\nclass T(unittest.TestCase):\n    def test_clamp(self):\n        self.assertEqual(clamp(20), 10)\n        self.assertEqual(clamp(5), 5)\n",
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    let run1 = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "pkg/calc.py",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(run1.status.success());
+    let r1: serde_json::Value = serde_json::from_slice(&run1.stdout).unwrap();
+    let surv_key = r1["survivors"][0]["key"].as_str().unwrap().to_string();
+
+    // Accept the surviving mutant with a documented reason
+    let acc = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "accept",
+            &surv_key,
+            "--reason",
+            "boundary x==10 returns 10 on both branches (equivalent mutant)",
+            "-C",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        acc.status.success(),
+        "accept failed: {}",
+        String::from_utf8_lossy(&acc.stderr)
+    );
+    assert!(root.join(".brakecheck-accept.toml").exists());
+
+    // Subsequent run skips the accepted survivor and records `accepted_count: 1`!
+    let run2 = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "pkg/calc.py",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(run2.status.success());
+    let r2: serde_json::Value = serde_json::from_slice(&run2.stdout).unwrap();
+    assert_eq!(r2["accepted_count"].as_u64().unwrap(), 1);
+    assert_eq!(r2["survived_count"].as_u64().unwrap(), 0);
+    assert_eq!(r2["score_pct"].as_f64().unwrap(), 100.0);
+
+    // And an uncommitted diff adding `.brakecheck-accept.toml` surfaces a `suppression-added` finding for PR reviewers!
+    let diff_out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--dry-run",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(diff_out.status.success());
+    let dr: serde_json::Value = serde_json::from_slice(&diff_out.stdout).unwrap();
+    assert!(
+        dr["hollow_findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["kind"] == "suppression-added" && f["file"] == ".brakecheck-accept.toml"),
+        "expected suppression-added finding for .brakecheck-accept.toml: {dr}"
+    );
+}
+
+#[test]
+fn explicit_files_expands_directories_and_globs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("pkg/sub")).unwrap();
+    std::fs::write(
+        root.join("pkg/a.py"),
+        "def f(x):\n    if x < 0:\n        return 0\n    return x\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("pkg/sub/b.py"),
+        "def g(y):\n    if y > 1:\n        return 1\n    return y\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("pkg/test_a.py"),
+        "def test_x():\n    assert 1 == 1\n",
+    )
+    .unwrap();
+
+    // Directory expansion skips test files and expands nested source files
+    let dir_out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "pkg/",
+            "--dry-run",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dir_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dir_out.stderr)
+    );
+    let dr: serde_json::Value = serde_json::from_slice(&dir_out.stdout).unwrap();
+    assert_eq!(dr["source_files"].as_u64().unwrap(), 2);
+
+    // Glob expansion matches nested path pattern
+    let glob_out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "pkg/sub/*.py",
+            "--dry-run",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        glob_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&glob_out.stderr)
+    );
+    let gr: serde_json::Value = serde_json::from_slice(&glob_out.stdout).unwrap();
+    assert_eq!(gr["source_files"].as_u64().unwrap(), 1);
+}
+
+#[test]
+fn rust_target_cfg_rustflags_are_preserved_v04() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join(".cargo")).unwrap();
+    std::fs::write(
+        root.join(".cargo/config.toml"),
+        "[target.'cfg(any(unix, windows))']\nrustflags = [\"--cfg\", \"cfg_target_flag\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"cfg_target_rs\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "#[cfg(cfg_target_flag)]\npub fn f(x: i32) -> i32 {\n    if x < 0 {\n        return 0;\n    }\n    x\n}\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn ok() {\n        assert_eq!(f(-1), 0);\n        assert_eq!(f(5), 5);\n    }\n}\n",
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "src/lib.rs",
+            "--no-cache",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "target cfg rustflags dropped! stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["unviable"].as_u64().unwrap(), 0);
+    assert!(report["killed"].as_u64().unwrap() >= 1);
+}
+
+#[test]
+fn vite_config_test_exclude_is_flagged_while_optimizedeps_exclude_is_clean() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("vite.config.ts"), "export default {};\n").unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    std::fs::write(
+        root.join("vite.config.ts"),
+        "export default {\n  optimizeDeps: {\n    exclude: ['fsevents'],\n  },\n  test: {\n    exclude: ['tests/auth.test.ts'],\n  },\n};\n",
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--dry-run",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let findings = report["hollow_findings"].as_array().unwrap();
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["kind"] == "config-weakened" && f["file"] == "vite.config.ts"),
+        "expected vite.config.ts test.exclude to be flagged! {findings:?}"
+    );
+}

@@ -27,6 +27,7 @@ jobs:
           fail-under: "80"
           comment: "true"
           annotations: "true"
+          # review-comments: "true" # Optional: post inline PR review comments on surviving diff lines
 "#;
 
 const STARTER_CONFIG: &str = r#"# brakecheck configuration
@@ -65,10 +66,10 @@ Before declaring a code change done, run `brakecheck` on the diff to prove your 
 
 ## Workflow
 
-1. Run `brakecheck --format json` (or call the `verify_diff_tests` MCP tool).
-2. Inspect `hollow_findings` first. Fix any `zero-assertions`, `tautological-assertion`, `weak-assertions-only`, `mock-call-only`, `swallowed-error`, `test-skipped`, `suppression-added`, `harness-tampering`, or `config-weakened` finding immediately.
+1. Run `brakecheck --format json` (or call the `verify_diff_tests` MCP tool). To scan an entire repo for hollow, skipped, or self-mocking tests in under a second, run `brakecheck audit` (or call `audit_tests` with `all: true`).
+2. Inspect `hollow_findings` first. Fix any `zero-assertions`, `tautological-assertion`, `weak-assertions-only`, `mock-call-only`, `self-mock`, `swallowed-error`, `test-skipped`, `suppression-added`, `harness-tampering`, or `config-weakened` finding immediately.
 3. Inspect `survivors` ranked by `impact` (`critical` then `high`). Note `covered` (`false` = never executed by tests; `true` = executed but assertions missed it) and `nearest_test`.
-4. For every genuine gap, add a focused test asserting the broken behavior (not a tautological mock check).
+4. For every genuine gap, add a focused test asserting the broken behavior (not a tautological mock check). For genuinely equivalent survivors, record a reason with `brakecheck accept <key> --reason "..."`.
 5. Re-verify a single fixed survivor quickly with `brakecheck --only <key>`, then run the full diff check until critical survivors are resolved and tests stay green.
 "#;
 
@@ -97,7 +98,7 @@ if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
 fi
 
 SCOPE_ARGS=()
-DIRTY="$(git status --porcelain -- '*.ts' '*.tsx' '*.mts' '*.cts' '*.js' '*.jsx' '*.mjs' '*.cjs' '*.py' '*.go' '*.rs' '.brakecheck.toml' 'Cargo.toml' 'pyproject.toml' 'pytest.ini' 'vitest.config.*' 'jest.config.*' 2>/dev/null || true)"
+DIRTY="$(git status --porcelain -- '*.ts' '*.tsx' '*.mts' '*.cts' '*.js' '*.jsx' '*.mjs' '*.cjs' '*.py' '*.go' '*.rs' '.brakecheck.toml' '.brakecheck-accept.toml' 'Cargo.toml' 'pyproject.toml' 'pytest.ini' 'vitest.config.*' 'jest.config.*' 2>/dev/null || true)"
 if [ -n "$DIRTY" ]; then
   SCOPE_ARGS=(--uncommitted)
 else

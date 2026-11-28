@@ -259,6 +259,45 @@ pub fn select_mutants(candidates: Vec<Mutant>, max_mutants: usize) -> (Vec<Mutan
     select_mutants_filtered(candidates, max_mutants, &[])
 }
 
+/// Assign deterministic content+occurrence 8-char stable keys per file in source order.
+pub fn assign_stable_keys(candidates: &mut [Mutant]) {
+    let mut by_file: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, m) in candidates.iter().enumerate() {
+        by_file.entry(m.file.clone()).or_default().push(idx);
+    }
+    for indices in by_file.values_mut() {
+        indices.sort_by(|&a, &b| {
+            let ma = &candidates[a];
+            let mb = &candidates[b];
+            (
+                ma.start_byte,
+                ma.end_byte,
+                ma.kind.as_str(),
+                &ma.replacement,
+            )
+                .cmp(&(
+                    mb.start_byte,
+                    mb.end_byte,
+                    mb.kind.as_str(),
+                    &mb.replacement,
+                ))
+        });
+        let mut occ: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+        for &idx in indices.iter() {
+            let m = &mut candidates[idx];
+            if m.key.is_empty() {
+                let sig = (
+                    m.kind.as_str().to_string(),
+                    m.original.clone(),
+                    m.replacement.clone(),
+                );
+                let occ_idx = *occ.entry(sig).and_modify(|c| *c += 1).or_insert(0);
+                m.key = m.compute_key_with_occurrence(occ_idx);
+            }
+        }
+    }
+}
+
 pub fn select_mutants_filtered(
     candidates: Vec<Mutant>,
     max_mutants: usize,

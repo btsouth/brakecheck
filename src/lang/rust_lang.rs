@@ -1,4 +1,4 @@
-use crate::hollow::{FindingKind, FindingSeverity, HollowFinding};
+use crate::hollow::{FileAuditResult, FindingKind, FindingSeverity, HollowFinding};
 use crate::lang::{
     has_ancestor_kind, node_col, node_line, node_text, starts_on_changed_line,
     touches_changed_lines,
@@ -627,12 +627,22 @@ pub fn audit_hollow_tests(
     source: &str,
     changed_lines: &BTreeSet<usize>,
 ) -> Result<Vec<HollowFinding>> {
+    Ok(audit_hollow_tests_detailed(rel_path, source, changed_lines, false)?.findings)
+}
+
+pub fn audit_hollow_tests_detailed(
+    rel_path: &str,
+    source: &str,
+    changed_lines: &BTreeSet<usize>,
+    audit_skips: bool,
+) -> Result<FileAuditResult> {
     let mut parser = make_parser()?;
     let tree = parser
         .parse(source, None)
         .context("failed to parse Rust file for test audit")?;
     let assertion_helpers = collect_rust_assertion_helpers(tree.root_node(), source);
     let mut findings = Vec::new();
+    let mut tests_scanned = 0usize;
 
     fn has_rust_assertion(node: Node<'_>, source: &str, helpers: &BTreeSet<String>) -> bool {
         if rust_has_direct_assertion(node, source) {
@@ -656,17 +666,21 @@ pub fn audit_hollow_tests(
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         node: Node<'_>,
         rel_path: &str,
         source: &str,
         changed_lines: &BTreeSet<usize>,
         helpers: &BTreeSet<String>,
+        audit_skips: bool,
+        tests_scanned: &mut usize,
         findings: &mut Vec<HollowFinding>,
     ) {
         if node.kind() == "function_item" && touches_changed_lines(node, changed_lines) {
             let mut is_test = false;
             let mut is_should_panic = false;
+            let mut is_ignored = false;
             let mut prev = node.prev_sibling();
             while let Some(sib) = prev {
                 if sib.kind() == "attribute_item" {
@@ -677,6 +691,10 @@ pub fn audit_hollow_tests(
                     if attr.contains("should_panic") {
                         is_should_panic = true;
                     }
+                    let compact: String = attr.chars().filter(|c| !c.is_whitespace()).collect();
+                    if compact.starts_with("#[ignore") || compact == "#[cfg(any())]" {
+                        is_ignored = true;
+                    }
                     prev = sib.prev_sibling();
                 } else if matches!(sib.kind(), "line_comment" | "block_comment") {
                     prev = sib.prev_sibling();
@@ -685,37 +703,62 @@ pub fn audit_hollow_tests(
                 }
             }
 
-            if is_test && !is_should_panic {
+            if is_test {
+                *tests_scanned += 1;
                 let name = node
                     .child_by_field_name("name")
                     .map(|n| node_text(n, source))
                     .unwrap_or("<test>");
-                let has_result_ret = node
-                    .child_by_field_name("return_type")
-                    .map(|r| node_text(r, source).contains("Result"))
-                    .unwrap_or(false);
-                if !has_result_ret
-                    && let Some(body) = node.child_by_field_name("body")
-                    && !has_rust_assertion(body, source, helpers)
-                {
+                if audit_skips && is_ignored {
                     findings.push(HollowFinding {
                         file: rel_path.to_string(),
                         line: node_line(node),
                         test_name: name.to_string(),
                         severity: FindingSeverity::High,
-                        kind: FindingKind::ZeroAssertions,
-                        detail:
-                            "Rust #[test] function has 0 assert!() or unwrap()/expect() checks."
-                                .to_string(),
-                        hint: "Add `assert_eq!` / `assert!` checks verifying the tested behavior."
+                        kind: FindingKind::TestSkipped,
+                        detail: "Rust test is disabled via `#[ignore]` or `#[cfg(any())]`."
                             .to_string(),
+                        hint: "Re-enable the ignored test and verify it passes.".to_string(),
                     });
+                }
+                if !is_should_panic {
+                    let has_result_ret = node
+                        .child_by_field_name("return_type")
+                        .map(|r| node_text(r, source).contains("Result"))
+                        .unwrap_or(false);
+                    if !has_result_ret
+                        && let Some(body) = node.child_by_field_name("body")
+                        && !has_rust_assertion(body, source, helpers)
+                    {
+                        findings.push(HollowFinding {
+                            file: rel_path.to_string(),
+                            line: node_line(node),
+                            test_name: name.to_string(),
+                            severity: FindingSeverity::High,
+                            kind: FindingKind::ZeroAssertions,
+                            detail:
+                                "Rust #[test] function has 0 assert!() or unwrap()/expect() checks."
+                                    .to_string(),
+                            hint:
+                                "Add `assert_eq!` / `assert!` checks verifying the tested behavior."
+                                    .to_string(),
+                        });
+                    }
                 }
             }
         }
         let mut cursor = node.walk();
         for ch in node.children(&mut cursor) {
-            walk(ch, rel_path, source, changed_lines, helpers, findings);
+            walk(
+                ch,
+                rel_path,
+                source,
+                changed_lines,
+                helpers,
+                audit_skips,
+                tests_scanned,
+                findings,
+            );
         }
     }
 
@@ -725,9 +768,14 @@ pub fn audit_hollow_tests(
         source,
         changed_lines,
         &assertion_helpers,
+        audit_skips,
+        &mut tests_scanned,
         &mut findings,
     );
-    Ok(findings)
+    Ok(FileAuditResult {
+        findings,
+        tests_scanned,
+    })
 }
 
 #[cfg(test)]

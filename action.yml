@@ -33,6 +33,10 @@ inputs:
     description: "Emit inline GitHub Actions annotations on surviving mutants and test-integrity findings"
     required: false
     default: "true"
+  review-comments:
+    description: "Post deduplicated inline PR review comments on surviving diff lines (max 10 per PR)"
+    required: false
+    default: "false"
   version:
     description: "Release tag to download (defaults to action ref when tagged, else builds from source)"
     required: false
@@ -121,29 +125,34 @@ runs:
         BC_CMD: ${{ inputs.cmd }}
         BC_ALL_TESTS: ${{ inputs.all-tests }}
         BC_ANNOTATIONS: ${{ inputs.annotations }}
+        BC_REVIEW_COMMENTS: ${{ inputs.review-comments }}
       run: |
-        ARGS=(--format markdown -o brakecheck-report.md --max-mutants "$BC_MAX_MUTANTS")
+        COMMON_ARGS=(--max-mutants "$BC_MAX_MUTANTS")
         if [ -n "$BC_RANGE" ]; then
-          ARGS=("$BC_RANGE" "${ARGS[@]}")
+          COMMON_ARGS=("$BC_RANGE" "${COMMON_ARGS[@]}")
         fi
         if [ -n "$BC_FAIL_UNDER" ]; then
-          ARGS+=(--fail-under "$BC_FAIL_UNDER")
+          COMMON_ARGS+=(--fail-under "$BC_FAIL_UNDER")
         fi
         if [ "$BC_FAIL_ON_HOLLOW" = "true" ]; then
-          ARGS+=(--fail-on-hollow)
+          COMMON_ARGS+=(--fail-on-hollow)
         fi
         if [ "$BC_ALL_TESTS" = "true" ]; then
-          ARGS+=(--all-tests)
-        fi
-        if [ "$BC_ANNOTATIONS" = "true" ]; then
-          ARGS+=(--github-annotations)
+          COMMON_ARGS+=(--all-tests)
         fi
         if [ -n "$BC_CMD" ]; then
-          ARGS+=(--cmd "$BC_CMD")
+          COMMON_ARGS+=(--cmd "$BC_CMD")
+        fi
+        MD_ARGS=("${COMMON_ARGS[@]}" --format markdown -o brakecheck-report.md)
+        if [ "$BC_ANNOTATIONS" = "true" ]; then
+          MD_ARGS+=(--github-annotations)
         fi
         set +e
-        brakecheck "${ARGS[@]}"
+        brakecheck "${MD_ARGS[@]}"
         EXIT_CODE=$?
+        if [ "$BC_REVIEW_COMMENTS" = "true" ]; then
+          brakecheck "${COMMON_ARGS[@]}" --format json -o brakecheck-report.json >/dev/null 2>&1 || true
+        fi
         set -e
         if [ -s brakecheck-report.md ]; then
           cat brakecheck-report.md >> "$GITHUB_STEP_SUMMARY"
@@ -173,6 +182,59 @@ runs:
             await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
           } else {
             await github.rest.issues.createComment({ owner, repo, issue_number, body });
+          }
+
+    - name: Post inline PR review comments
+      if: inputs.review-comments == 'true' && github.event_name == 'pull_request'
+      continue-on-error: true
+      uses: actions/github-script@v7
+      with:
+        script: |
+          const fs = require('fs');
+          if (!fs.existsSync('brakecheck-report.json')) return;
+          const data = JSON.parse(fs.readFileSync('brakecheck-report.json', 'utf8'));
+          const survivors = Array.isArray(data.survivors) ? data.survivors : [];
+          if (survivors.length === 0) return;
+          const { owner, repo } = context.repo;
+          const pull_number = context.issue.number;
+          const commit_id = context.payload.pull_request && context.payload.pull_request.head && context.payload.pull_request.head.sha;
+          if (!commit_id) return;
+          const existing = await github.paginate(github.rest.pulls.listReviewComments, {
+            owner, repo, pull_number, per_page: 100
+          });
+          let posted = 0;
+          for (const s of survivors) {
+            if (posted >= 10) break;
+            const key = s.key || `${s.file}:${s.line}:${s.kind}`;
+            const marker = `<!-- brakecheck-inline:${key} -->`;
+            if (existing.some(c => c.body && c.body.includes(marker))) continue;
+            const cov = s.covered === false ? ' (not covered)' : s.covered === true ? ' (covered, unasserted)' : '';
+            const body = [
+              marker,
+              `**brakecheck** \`${s.impact}\` \`${s.kind}\`${cov}: tests stayed green after mutating this line.`,
+              '',
+              '```diff',
+              `- ${s.original}`,
+              `+ ${s.replacement}`,
+              '```',
+              s.hint ? s.hint : '',
+              s.key ? `To accept as equivalent: \`brakecheck accept ${s.key} --reason "..."\`` : ''
+            ].filter(Boolean).join('\n');
+            try {
+              await github.rest.pulls.createReviewComment({
+                owner,
+                repo,
+                pull_number,
+                commit_id,
+                path: s.file,
+                line: s.line,
+                side: 'RIGHT',
+                body
+              });
+              posted += 1;
+            } catch (_) {
+              // Line may not be part of a diff hunk (e.g. context line); skip cleanly.
+            }
           }
 
     - name: Enforce gate

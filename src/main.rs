@@ -1,7 +1,10 @@
 use anyhow::Result;
-use brakecheck::config::{Cli, Commands, OutputFormat, RunOptions};
+use brakecheck::WholeRepoAuditOptions;
+use brakecheck::config::{AcceptedSurvivorsFile, Cli, Commands, OutputFormat, RunOptions};
 use brakecheck::report::{
-    render_github_annotations, render_json, render_markdown, render_sarif, render_terminal,
+    render_audit_github_annotations, render_audit_json, render_audit_markdown, render_audit_sarif,
+    render_audit_terminal, render_github_annotations, render_json, render_markdown, render_sarif,
+    render_terminal,
 };
 use clap::Parser;
 use std::process::ExitCode;
@@ -30,6 +33,90 @@ fn run() -> Result<ExitCode> {
 
     if let Some(cmd) = &cli.command {
         match cmd {
+            Commands::Audit {
+                paths,
+                dir,
+                format,
+                output,
+                fail_on_hollow,
+                fail_under,
+                github_annotations,
+                no_color,
+                all,
+                include_suppressions,
+            } => {
+                let audit_dir =
+                    if dir == std::path::Path::new(".") && cli.dir != std::path::Path::new(".") {
+                        cli.dir.clone()
+                    } else {
+                        dir.clone()
+                    };
+                let report = brakecheck::run_whole_repo_audit(&WholeRepoAuditOptions {
+                    dir: audit_dir,
+                    paths: paths.clone(),
+                    fail_on_hollow: *fail_on_hollow,
+                    fail_under: *fail_under,
+                    include_suppressions: *include_suppressions,
+                })?;
+                let use_color = !*no_color
+                    && !cli.no_color
+                    && !brakecheck::config::no_color_env_set()
+                    && std::io::IsTerminal::is_terminal(&std::io::stdout())
+                    && output.is_none();
+                let rendered = match format {
+                    OutputFormat::Terminal => render_audit_terminal(&report, *all, use_color),
+                    OutputFormat::Json => render_audit_json(&report),
+                    OutputFormat::Markdown => render_audit_markdown(&report),
+                    OutputFormat::Sarif => render_audit_sarif(&report),
+                    OutputFormat::Github => render_audit_github_annotations(&report),
+                };
+                if let Some(out_path) = output {
+                    if let Some(parent) = out_path.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(out_path, &rendered)?;
+                } else {
+                    print!("{rendered}");
+                }
+                if *github_annotations && *format != OutputFormat::Github {
+                    let annotations = render_audit_github_annotations(&report);
+                    if output.is_some() {
+                        print!("{annotations}");
+                    } else {
+                        eprint!("{annotations}");
+                    }
+                }
+                return Ok(if report.gate_passed {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                });
+            }
+            Commands::Accept {
+                key,
+                reason,
+                file,
+                dir,
+            } => {
+                let accept_dir =
+                    if dir == std::path::Path::new(".") && cli.dir != std::path::Path::new(".") {
+                        cli.dir.clone()
+                    } else {
+                        dir.clone()
+                    };
+                let start = std::fs::canonicalize(&accept_dir).unwrap_or(accept_dir);
+                let root = brakecheck::git::find_repo_root(&start).unwrap_or(start);
+                let path = AcceptedSurvivorsFile::add_entry(&root, key, file.clone(), reason)?;
+                println!(
+                    "Accepted mutant [{}] in {} (reason: {})",
+                    key.trim().to_ascii_lowercase(),
+                    path.display(),
+                    reason.trim()
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             Commands::Mcp => {
                 brakecheck::mcp::serve_stdio()?;
                 return Ok(ExitCode::SUCCESS);

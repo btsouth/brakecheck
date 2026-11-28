@@ -83,12 +83,15 @@ pub fn serve_stdio() -> Result<()> {
                         },
                         {
                             "name": "audit_tests",
-                            "description": "Fast (<50ms) static audit of changed test files for coverage theater (zero-assertion tests, tautologies, mock-only assertions, swallowed errors, skipped/deleted tests, and tampering).",
+                            "description": "Fast (<1s) static test-integrity audit for coverage theater (zero-assertion tests, tautologies, mock-only assertions, self-mocking tests, swallowed errors, skipped/deleted tests, and tampering). Set `all: true` or pass `paths` to audit the entire repository without executing tests.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
                                     "dir": { "type": "string", "description": "Path to repository root or subdirectory" },
-                                    "range": { "type": "string", "description": "Optional git diff range" }
+                                    "range": { "type": "string", "description": "Optional git diff range (diff mode)" },
+                                    "all": { "type": "boolean", "description": "Audit the entire repository instead of only the git diff" },
+                                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Optional paths/directories/globs to audit across the repository" },
+                                    "include_suppressions": { "type": "boolean", "description": "Include existing suppression directives in whole-repo audit" }
                                 }
                             }
                         }
@@ -194,11 +197,36 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String> {
         }
         "audit_tests" => {
             let repo_dir = std::fs::canonicalize(&dir).unwrap_or(dir);
-            let findings = crate::run_static_audit_only(&repo_dir, range.as_deref())?;
-            Ok(serde_json::to_string_pretty(&json!({
-                "findings_count": findings.len(),
-                "findings": findings
-            }))?)
+            let audit_all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+            let paths: Vec<String> = args
+                .get("paths")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let include_suppressions = args
+                .get("include_suppressions")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if audit_all || !paths.is_empty() {
+                let report = crate::run_whole_repo_audit(&crate::WholeRepoAuditOptions {
+                    dir: repo_dir,
+                    paths,
+                    fail_on_hollow: false,
+                    fail_under: None,
+                    include_suppressions,
+                })?;
+                Ok(crate::report::render_audit_json(&report))
+            } else {
+                let findings = crate::run_static_audit_only(&repo_dir, range.as_deref())?;
+                Ok(serde_json::to_string_pretty(&json!({
+                    "findings_count": findings.len(),
+                    "findings": findings
+                }))?)
+            }
         }
         other => anyhow::bail!("unknown tool: {other}"),
     }

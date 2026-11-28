@@ -1,13 +1,14 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "brakecheck",
     version,
-    about = "Brake-check your tests before you ship. Fast polyglot diff-only mutation testing & hollow-test audit.",
+    about = "Brake-check your tests before you ship. Fast polyglot diff mutation testing & whole-repo test-integrity audit.",
     long_about = None
 )]
 pub struct Cli {
@@ -22,7 +23,7 @@ pub struct Cli {
     #[arg(short = 'C', long, default_value = ".")]
     pub dir: PathBuf,
 
-    /// Audit specific file(s) directly instead of using a git diff (repeatable or comma-separated)
+    /// Audit specific file(s), directories, or globs instead of a git diff (repeatable or comma-separated)
     #[arg(long, value_delimiter = ',')]
     pub files: Vec<String>,
 
@@ -125,9 +126,56 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum Commands {
+    /// Scan the entire repository (or given paths/globs) for hollow, skipped, tautological, and self-mocking tests (<1s, no test execution)
+    Audit {
+        /// Optional paths, directories, or globs to restrict the audit (defaults to entire repository)
+        #[arg(value_name = "PATHS")]
+        paths: Vec<String>,
+        /// Repository root directory
+        #[arg(short = 'C', long, default_value = ".")]
+        dir: PathBuf,
+        /// Output format
+        #[arg(short = 'f', long, value_enum, default_value_t = OutputFormat::Terminal)]
+        format: OutputFormat,
+        /// Write formatted report to a file instead of stdout
+        #[arg(short = 'o', long, value_name = "PATH")]
+        output: Option<PathBuf>,
+        /// Fail (exit 1) if any high-severity test-integrity finding is detected
+        #[arg(long)]
+        fail_on_hollow: bool,
+        /// Minimum test health score percentage required to pass (exit 1 if below)
+        #[arg(long)]
+        fail_under: Option<f64>,
+        /// Emit GitHub Actions inline annotations
+        #[arg(long)]
+        github_annotations: bool,
+        /// Disable ANSI color output
+        #[arg(long)]
+        no_color: bool,
+        /// Show every finding instead of capping terminal output
+        #[arg(long)]
+        all: bool,
+        /// Include existing inline/file suppression directives as low-severity findings
+        #[arg(long)]
+        include_suppressions: bool,
+    },
+    /// Accept an equivalent or intentional surviving mutant in .brakecheck-accept.toml with a documented reason
+    Accept {
+        /// 8-character stable mutant key shown in brakecheck output (e.g. 439733fc)
+        key: String,
+        /// Required reason explaining why this surviving mutant is equivalent or intentionally accepted
+        #[arg(short = 'r', long)]
+        reason: String,
+        /// Optional relative file path for clarity in .brakecheck-accept.toml
+        #[arg(long)]
+        file: Option<String>,
+        /// Repository root directory
+        #[arg(short = 'C', long, default_value = ".")]
+        dir: PathBuf,
+    },
     /// Start stdio JSON-RPC 2.0 MCP server for coding agents (Claude Code, Codex, Cursor, T3 Code)
     Mcp,
-    /// Generate starter configuration (GitHub Action, .brakecheck.toml, agent SKILL.md, or MCP snippet)
+    /// Generate starter configuration (GitHub Action, .brakecheck.toml, agent SKILL.md, hooks, or MCP snippet)
     Init {
         /// Generate .github/workflows/brakecheck.yml
         #[arg(long)]
@@ -208,6 +256,92 @@ impl FileConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcceptedMutant {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AcceptedSurvivorsFile {
+    #[serde(default)]
+    pub accept: Vec<AcceptedMutant>,
+}
+
+impl AcceptedSurvivorsFile {
+    pub const FILENAME: &'static str = ".brakecheck-accept.toml";
+
+    pub fn load(repo_dir: &Path) -> Result<Self> {
+        let path = repo_dir.join(Self::FILENAME);
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw =
+            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        toml::from_str(&raw).with_context(|| format!("parse {}", path.display()))
+    }
+
+    pub fn is_accepted(&self, key: &str, rel_file: &str) -> bool {
+        let k_low = key.to_ascii_lowercase();
+        self.accept.iter().any(|entry| {
+            let ek = entry.key.trim().to_ascii_lowercase();
+            let key_ok =
+                !ek.is_empty() && (ek == k_low || (ek.len() >= 4 && k_low.starts_with(&ek)));
+            let file_ok = entry
+                .file
+                .as_deref()
+                .map(|f| f.trim().is_empty() || f.trim().replace('\\', "/") == rel_file)
+                .unwrap_or(true);
+            let reason_ok = !entry.reason.trim().is_empty();
+            key_ok && file_ok && reason_ok
+        })
+    }
+
+    pub fn add_entry(
+        repo_dir: &Path,
+        key: &str,
+        file: Option<String>,
+        reason: &str,
+    ) -> Result<PathBuf> {
+        let k = key.trim().to_ascii_lowercase();
+        if k.len() < 4 || !k.chars().all(|c| c.is_ascii_hexdigit()) {
+            anyhow::bail!(
+                "invalid mutant key '{key}': expected an 8-character hex key shown in brakecheck output"
+            );
+        }
+        let r = reason.trim();
+        if r.is_empty() {
+            anyhow::bail!("--reason cannot be empty when accepting a surviving mutant");
+        }
+        let path = repo_dir.join(Self::FILENAME);
+        let mut cur = Self::load(repo_dir)?;
+        if let Some(existing) = cur
+            .accept
+            .iter_mut()
+            .find(|e| e.key.trim().eq_ignore_ascii_case(&k))
+        {
+            existing.reason = r.to_string();
+            if file.is_some() {
+                existing.file = file;
+            }
+        } else {
+            cur.accept.push(AcceptedMutant {
+                key: k,
+                file,
+                reason: r.to_string(),
+            });
+        }
+        let mut out = String::from(
+            "# Accepted equivalent or intentional surviving mutants.\n# Managed by `brakecheck accept <key> --reason \"...\"`.\n\n",
+        );
+        out.push_str(&toml::to_string_pretty(&cur)?);
+        std::fs::write(&path, out).with_context(|| format!("write {}", path.display()))?;
+        Ok(path)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     pub repo_dir: PathBuf,
@@ -244,18 +378,119 @@ pub fn no_color_env_set() -> bool {
     std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
 }
 
+fn collect_source_files_under_dir(
+    dir: &Path,
+    repo_canon: &Path,
+    ignore_globs: &[String],
+    no_default_ignore: bool,
+    out: &mut BTreeSet<String>,
+) -> Result<()> {
+    fn walk(
+        cur: &Path,
+        repo_canon: &Path,
+        ignore_globs: &[String],
+        no_default_ignore: bool,
+        out: &mut BTreeSet<String>,
+    ) {
+        let Ok(rd) = std::fs::read_dir(cur) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                if matches!(
+                    name.as_str(),
+                    ".git"
+                        | ".brakecheck"
+                        | "node_modules"
+                        | ".venv"
+                        | "venv"
+                        | "target"
+                        | "dist"
+                        | "build"
+                        | ".next"
+                        | ".nuxt"
+                        | "__pycache__"
+                ) {
+                    continue;
+                }
+                walk(&p, repo_canon, ignore_globs, no_default_ignore, out);
+            } else if p.is_file()
+                && let Ok(canon) = std::fs::canonicalize(&p)
+                && let Ok(rel_p) = canon.strip_prefix(repo_canon)
+            {
+                let rel = rel_p.to_string_lossy().replace('\\', "/");
+                if crate::mutant::LanguageId::from_path(&rel).is_none()
+                    || crate::git::is_test_file(&rel)
+                {
+                    continue;
+                }
+                if ignore_globs.iter().any(|g| crate::glob_matches(g, &rel)) {
+                    continue;
+                }
+                if !no_default_ignore && crate::is_default_ignored_path(&rel) {
+                    continue;
+                }
+                out.insert(rel);
+            }
+        }
+    }
+    walk(dir, repo_canon, ignore_globs, no_default_ignore, out);
+    Ok(())
+}
+
+/// Resolve explicit `--files` entries supporting regular files, directories (recursively expanded),
+/// and glob patterns (e.g. `src/auth/**/*.ts`).
 fn resolve_explicit_files(
     start_dir: &Path,
     repo_root: &Path,
     raw_files: &[String],
+    ignore_globs: &[String],
+    no_default_ignore: bool,
 ) -> Result<Vec<String>> {
     let repo_canon = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
-    let mut resolved = Vec::new();
+    let mut resolved = BTreeSet::new();
+    let mut all_repo_source_files: Option<BTreeSet<String>> = None;
+
     for raw in raw_files {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
         }
+        if trimmed.contains('*') || trimmed.contains('?') {
+            let norm_pat = trimmed.replace('\\', "/");
+            let pool = match &all_repo_source_files {
+                Some(p) => p,
+                None => {
+                    let mut s = BTreeSet::new();
+                    collect_source_files_under_dir(
+                        &repo_canon,
+                        &repo_canon,
+                        ignore_globs,
+                        no_default_ignore,
+                        &mut s,
+                    )?;
+                    all_repo_source_files = Some(s);
+                    all_repo_source_files.as_ref().unwrap()
+                }
+            };
+            let mut matched_any = false;
+            for rel in pool {
+                if crate::glob_matches(&norm_pat, rel) {
+                    resolved.insert(rel.clone());
+                    matched_any = true;
+                }
+            }
+            if !matched_any {
+                anyhow::bail!(
+                    "glob pattern '{}' matched 0 supported source files",
+                    trimmed
+                );
+            }
+            continue;
+        }
+
         let p = Path::new(trimmed);
         let candidate = if p.is_absolute() {
             p.to_path_buf()
@@ -268,20 +503,34 @@ fn resolve_explicit_files(
             }
         };
         if !candidate.exists() {
-            anyhow::bail!("file not found: {}", candidate.display());
+            anyhow::bail!("file or directory not found: {}", candidate.display());
         }
         let canon = std::fs::canonicalize(&candidate)
             .with_context(|| format!("resolve {}", candidate.display()))?;
         let rel = canon.strip_prefix(&repo_canon).map_err(|_| {
             anyhow::anyhow!(
-                "file '{}' is outside repository root '{}'",
+                "path '{}' is outside repository root '{}'",
                 trimmed,
                 repo_canon.display()
             )
         })?;
-        resolved.push(rel.to_string_lossy().replace('\\', "/"));
+        if canon.is_dir() {
+            let before = resolved.len();
+            collect_source_files_under_dir(
+                &canon,
+                &repo_canon,
+                ignore_globs,
+                no_default_ignore,
+                &mut resolved,
+            )?;
+            if resolved.len() == before {
+                anyhow::bail!("directory '{}' contains 0 supported source files", trimmed);
+            }
+        } else {
+            resolved.insert(rel.to_string_lossy().replace('\\', "/"));
+        }
     }
-    Ok(resolved)
+    Ok(resolved.into_iter().collect())
 }
 
 impl RunOptions {
@@ -290,7 +539,14 @@ impl RunOptions {
         let repo_root =
             crate::git::find_repo_root(&start_dir).unwrap_or_else(|_| start_dir.clone());
         let fc = FileConfig::load(&repo_root)?;
-        let files = resolve_explicit_files(&start_dir, &repo_root, &cli.files)?;
+        let no_default_ignore = cli.no_default_ignore || fc.no_default_ignore.unwrap_or(false);
+        let files = resolve_explicit_files(
+            &start_dir,
+            &repo_root,
+            &cli.files,
+            &fc.ignore,
+            no_default_ignore,
+        )?;
 
         let default_workers = std::thread::available_parallelism()
             .map(|n| n.get().saturating_sub(1).clamp(1, 6))
@@ -328,7 +584,6 @@ impl RunOptions {
             fc.cmd.into_iter().collect()
         };
 
-        // Isolation is ON by default; `--in-place` (or `in_place = true` / `isolated = false` in config) opts into in-place.
         let isolated = if cli.in_place {
             false
         } else if cli.isolated {
@@ -366,7 +621,7 @@ impl RunOptions {
             use_color,
             show_all: cli.all,
             isolated,
-            no_default_ignore: cli.no_default_ignore || fc.no_default_ignore.unwrap_or(false),
+            no_default_ignore,
             no_cache: cli.no_cache || fc.no_cache.unwrap_or(false),
             no_hollow: cli.no_hollow,
             ignore_globs: fc.ignore,
@@ -386,7 +641,14 @@ impl RunOptions {
         let repo_root =
             crate::git::find_repo_root(&start_dir).unwrap_or_else(|_| start_dir.clone());
         let fc = FileConfig::load(&repo_root)?;
-        let files = resolve_explicit_files(&start_dir, &repo_root, &files)?;
+        let no_default_ignore = fc.no_default_ignore.unwrap_or(false);
+        let files = resolve_explicit_files(
+            &start_dir,
+            &repo_root,
+            &files,
+            &fc.ignore,
+            no_default_ignore,
+        )?;
 
         let default_workers = std::thread::available_parallelism()
             .map(|n| n.get().saturating_sub(1).clamp(1, 6))
@@ -399,7 +661,6 @@ impl RunOptions {
             }
         });
 
-        // MCP intentionally does NOT accept arbitrary shell `cmd` arguments; only repo `.brakecheck.toml` or auto-detection.
         let cmds = if !fc.cmds.is_empty() {
             fc.cmds
         } else {
@@ -436,7 +697,7 @@ impl RunOptions {
             use_color: false,
             show_all: true,
             isolated,
-            no_default_ignore: fc.no_default_ignore.unwrap_or(false),
+            no_default_ignore,
             no_cache: fc.no_cache.unwrap_or(false),
             no_hollow: false,
             ignore_globs: fc.ignore,

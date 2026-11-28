@@ -2,6 +2,24 @@
 
 All notable changes to `brakecheck` are documented here.
 
+## [0.4.0] - 2026-11-28
+
+### Whole-Repo Test Audit & Subsystem Sweeps
+- **Sub-second whole-repo static audit (`brakecheck audit`):** Scan an entire repository (or specific paths/globs like `brakecheck audit src/auth/`) in parallel with zero test execution and zero dependency installation. Computes a test health score, counts files/tests/lines across TS/JS, Python, Go, and Rust (including inline `#[cfg(test)]` modules), and catches assertion-free tests, weak-only assertions, tautologies, mock-only assertions, self-mocking tests, swallowed errors, skipped/ignored/focused tests, and optional suppression inventories (`--include-suppressions`). Supports terminal, JSON, Markdown, SARIF, and GitHub Actions annotation outputs plus `--fail-under` and `--fail-on-hollow` gates.
+- **Directory and glob support for `--files`:** Run targeted mutation testing on whole subsystems without a git diff (e.g. `brakecheck --files src/auth/` or `brakecheck --files "src/billing/**/*.ts"`), automatically respecting `.brakecheck.toml` ignore rules and default exclusions.
+- **MCP `audit_tests` whole-repo support:** Coding agents can now pass `all: true` or `paths: [...]` to `audit_tests` to audit an entire codebase or subsystem before refactoring.
+
+### Self-Mock Detection, Accepted Survivors & PR Review Comments
+- **Self-mocking test detection (`self-mock`):** Flags JS/TS tests that mock their own module under test (`vi.mock('./auth')` / `jest.mock('./auth')` / `mock.module('./auth')` in `auth.test.ts` without `importOriginal` or `requireActual`) and Python tests that patch the exact function named in `test_<fn>` (while leaving idiomatic dependency patching like `@patch('pkg.mod.send_email')` unflagged).
+- **Documented survivor acceptance (`brakecheck accept`):** Accept genuinely equivalent or intentional surviving mutants in `.brakecheck-accept.toml` with a required `--reason`, skipping them from future runs without scattering ignore comments across source files. Additions to `.brakecheck-accept.toml` are surfaced in PR diff audits so reviewers can verify every exception.
+- **Optional inline PR review comments in GitHub Action:** Enable `review-comments: "true"` in `btsouth/brakecheck@v1` to post deduplicated inline diff review comments on surviving lines (capped at 10 per PR) alongside the summary comment and annotations.
+
+### Runner & Accuracy Improvements
+- **JS/TS `package.json` `scripts.test` awareness:** Preserves leading `KEY=VAL` environment variables (including `cross-env`) and `--config`/`-c`/`--project`/`--root`/`--environment` flags when invoking `vp`, `vitest`, or `jest` directly, and defers to `pnpm test` / `npm test` when `scripts.test` uses shell chaining (`&&`, `;`, `|`) or a custom wrapper script.
+- **Full Cargo rustflags resolution:** Expands `.cargo/config.toml` support to `[target.'cfg(...)']` expressions (evaluated against `rustc --print cfg`), `CARGO_BUILD_RUSTFLAGS`, `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`, and ancestor configs above the repo root.
+- **Context-aware `vite.config.*` test exclusion checks:** Flags `exclude:` inside `test: { ... }` blocks while keeping `optimizeDeps: { exclude: [...] }` and non-test blocks clean.
+- **Signal-safe baseline probe temp files:** Registers the baseline `__BC_PROBE` temp file with the `SIGINT`/`SIGTERM` cleanup handler so interrupted runs leave zero files behind.
+
 ## [0.3.0] - 2026-11-28
 
 ### Trustworthy Scores & Isolation

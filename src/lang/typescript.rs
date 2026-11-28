@@ -1,4 +1,4 @@
-use crate::hollow::{FindingKind, FindingSeverity, HollowFinding};
+use crate::hollow::{FileAuditResult, FindingKind, FindingSeverity, HollowFinding};
 use crate::lang::{
     has_ancestor_kind, node_col, node_line, node_text, starts_on_changed_line,
     touches_changed_lines,
@@ -681,18 +681,84 @@ fn collect_assertion_helpers(root: Node<'_>, source: &str) -> BTreeSet<String> {
     helpers
 }
 
+fn test_subject_stem(rel_path: &str) -> Option<String> {
+    let fname = rel_path.rsplit('/').next()?.to_ascii_lowercase();
+    let stem = fname
+        .split(".test.")
+        .next()
+        .and_then(|s| s.split(".spec.").next())
+        .unwrap_or(&fname);
+    let stem = stem
+        .strip_suffix(".ts")
+        .or_else(|| stem.strip_suffix(".tsx"))
+        .or_else(|| stem.strip_suffix(".js"))
+        .or_else(|| stem.strip_suffix(".jsx"))
+        .or_else(|| stem.strip_suffix(".mjs"))
+        .or_else(|| stem.strip_suffix(".cjs"))
+        .unwrap_or(stem);
+    if stem.len() < 3
+        || matches!(
+            stem,
+            "index"
+                | "utils"
+                | "util"
+                | "helpers"
+                | "helper"
+                | "types"
+                | "setup"
+                | "mock"
+                | "mocks"
+                | "common"
+        )
+    {
+        return None;
+    }
+    Some(stem.to_string())
+}
+
+fn mocked_relative_stem(specifier: &str) -> Option<String> {
+    let s = specifier
+        .trim()
+        .trim_matches(|c| c == '\'' || c == '"' || c == '`');
+    if !s.starts_with("./") && !s.starts_with("../") {
+        return None;
+    }
+    let last = s.rsplit('/').next()?.to_ascii_lowercase();
+    let stem = last
+        .strip_suffix(".ts")
+        .or_else(|| last.strip_suffix(".tsx"))
+        .or_else(|| last.strip_suffix(".js"))
+        .or_else(|| last.strip_suffix(".jsx"))
+        .or_else(|| last.strip_suffix(".mjs"))
+        .or_else(|| last.strip_suffix(".cjs"))
+        .unwrap_or(&last);
+    Some(stem.to_string())
+}
+
 pub fn audit_hollow_tests(
     rel_path: &str,
     lang: LanguageId,
     source: &str,
     changed_lines: &BTreeSet<usize>,
 ) -> Result<Vec<HollowFinding>> {
+    Ok(audit_hollow_tests_detailed(rel_path, lang, source, changed_lines, false)?.findings)
+}
+
+pub fn audit_hollow_tests_detailed(
+    rel_path: &str,
+    lang: LanguageId,
+    source: &str,
+    changed_lines: &BTreeSet<usize>,
+    audit_skips: bool,
+) -> Result<FileAuditResult> {
     let mut parser = make_parser(lang)?;
     let tree = parser
         .parse(source, None)
         .context("failed to parse TS/JS test file")?;
     let assertion_helpers = collect_assertion_helpers(tree.root_node(), source);
+    let subject_stem = test_subject_stem(rel_path);
     let mut findings = Vec::new();
+    let mut tests_scanned = 0usize;
 
     #[allow(clippy::too_many_arguments)]
     fn inspect_body(
@@ -799,12 +865,16 @@ pub fn audit_hollow_tests(
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn walk_tests(
         node: Node<'_>,
         rel_path: &str,
         source: &str,
         changed_lines: &BTreeSet<usize>,
         assertion_helpers: &BTreeSet<String>,
+        subject_stem: Option<&str>,
+        audit_skips: bool,
+        tests_scanned: &mut usize,
         findings: &mut Vec<HollowFinding>,
     ) {
         if node.kind() == "call_expression"
@@ -812,6 +882,94 @@ pub fn audit_hollow_tests(
             && let Some(func) = node.child_by_field_name("function")
         {
             let fname = node_text(func, source);
+
+            // Detect self-mocking: `vi.mock('../auth')` / `jest.mock('./auth')` inside `auth.test.ts`
+            // (exempting partial mocks that call `importOriginal` or `requireActual`).
+            if matches!(
+                fname,
+                "vi.mock" | "jest.mock" | "mock.module" | "vi.doMock" | "jest.doMock"
+            ) && let Some(subj) = subject_stem
+                && let Some(args) = node.child_by_field_name("arguments")
+                && let Some(mod_arg) = args.named_child(0)
+            {
+                let mod_txt = node_text(mod_arg, source);
+                let full_call = node_text(node, source);
+                let is_partial =
+                    full_call.contains("importOriginal") || full_call.contains("requireActual");
+                if !is_partial && mocked_relative_stem(mod_txt).as_deref() == Some(subj) {
+                    findings.push(HollowFinding {
+                        file: rel_path.to_string(),
+                        line: node_line(node),
+                        test_name: format!("{fname}({mod_txt})"),
+                        severity: FindingSeverity::High,
+                        kind: FindingKind::SelfMock,
+                        detail: format!(
+                            "Test file mocks `{mod_txt}`, which matches the module under test (`{subj}`)."
+                        ),
+                        hint: "Mock external boundaries (DB/HTTP/clock), not the module under test — or use importOriginal for partial spies."
+                            .to_string(),
+                    });
+                }
+            }
+
+            // Detect existing skipped/disabled/focused tests during whole-repo `brakecheck audit`.
+            if audit_skips {
+                let is_skipped_call = matches!(
+                    fname,
+                    "it.skip"
+                        | "test.skip"
+                        | "test.fixme"
+                        | "test.describe.fixme"
+                        | "test.describe.skip"
+                        | "test.describe.only"
+                        | "test.fail"
+                        | "test.fails"
+                        | "it.fails"
+                        | "it.effect.skip"
+                        | "it.effect.only"
+                        | "it.live.skip"
+                        | "it.scoped.skip"
+                        | "it.concurrent.skip"
+                        | "test.concurrent.skip"
+                        | "it.concurrent.only"
+                        | "test.concurrent.only"
+                        | "describe.skip"
+                        | "it.only"
+                        | "test.only"
+                        | "describe.only"
+                        | "xit"
+                        | "xtest"
+                        | "xdescribe"
+                        | "fit"
+                        | "fdescribe"
+                        | "it.todo"
+                        | "test.todo"
+                        | "describe.todo"
+                );
+                if is_skipped_call {
+                    *tests_scanned += 1;
+                    let tname = node
+                        .child_by_field_name("arguments")
+                        .and_then(|a| a.named_child(0))
+                        .map(|n| {
+                            node_text(n, source)
+                                .trim_matches(|c| c == '\'' || c == '"' || c == '`')
+                                .to_string()
+                        })
+                        .unwrap_or_else(|| fname.to_string());
+                    findings.push(HollowFinding {
+                        file: rel_path.to_string(),
+                        line: node_line(node),
+                        test_name: tname,
+                        severity: FindingSeverity::High,
+                        kind: FindingKind::TestSkipped,
+                        detail: format!("Test/suite is disabled or focused via `{fname}(...)`."),
+                        hint: "Re-enable the skipped test or remove `.only` and verify it passes."
+                            .to_string(),
+                    });
+                }
+            }
+
             let is_test_call = matches!(
                 fname,
                 "it" | "test"
@@ -835,6 +993,9 @@ pub fn audit_hollow_tests(
                 && let Some(name_arg) = args.named_child(0)
                 && let Some(body_arg) = find_test_body_arg(args)
             {
+                if !(audit_skips && matches!(fname, "it.only" | "test.only")) {
+                    *tests_scanned += 1;
+                }
                 let test_name = node_text(name_arg, source)
                     .trim_matches(|c| c == '\'' || c == '"' || c == '`')
                     .to_string();
@@ -935,6 +1096,9 @@ pub fn audit_hollow_tests(
                 source,
                 changed_lines,
                 assertion_helpers,
+                subject_stem,
+                audit_skips,
+                tests_scanned,
                 findings,
             );
         }
@@ -946,9 +1110,15 @@ pub fn audit_hollow_tests(
         source,
         changed_lines,
         &assertion_helpers,
+        subject_stem.as_deref(),
+        audit_skips,
+        &mut tests_scanned,
         &mut findings,
     );
-    Ok(findings)
+    Ok(FileAuditResult {
+        findings,
+        tests_scanned,
+    })
 }
 
 #[cfg(test)]
