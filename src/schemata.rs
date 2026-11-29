@@ -1523,4 +1523,22 @@ mod tests {
             .expect("must be an error");
         assert!(format!("{err:#}").contains("disk on fire"));
     }
+
+    #[test]
+    fn idle_cleanup_keeps_a_state_dir_that_holds_either_lock() {
+        for name in [LOCK_FILE, PID_LOCK_FILE] {
+            let tmp = tempfile::tempdir().unwrap();
+            let state = tmp.path().join(STATE_DIR);
+            std::fs::create_dir_all(&state).unwrap();
+            std::fs::write(state.join(name), "1\n").unwrap();
+            cleanup_state_dir_if_idle(&state);
+            assert!(state.join(name).exists(), "{name} kept");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join(STATE_DIR);
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join(".gitignore"), "*\n").unwrap();
+        cleanup_state_dir_if_idle(&state);
+        assert!(!state.exists(), "an idle state dir is removed");
+    }
 }
