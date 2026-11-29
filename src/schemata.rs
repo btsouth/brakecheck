@@ -233,6 +233,30 @@ pub fn recover_if_needed(repo_dir: &Path) -> Result<usize> {
     Ok(rep.restored)
 }
 
+/// Restore files left instrumented by a killed in-place run before a new run reads any source,
+/// so the diff and mutant offsets are computed from the real files. Takes the lock, so a live
+/// in-place run in the same repo makes this fail instead of being clobbered.
+pub fn recover_before_run(repo_dir: &Path) -> Result<usize> {
+    let state_dir = repo_dir.join(STATE_DIR);
+    let backups_dir = state_dir.join("backups");
+    if !state_dir.join(JOURNAL_FILE).exists() && !backups_dir.exists() {
+        return Ok(0);
+    }
+    let _lock = LockFile::acquire(&state_dir)?;
+    let recovery = recover_with_mode(repo_dir, false)?;
+    if !recovery.skipped.is_empty() {
+        anyhow::bail!(
+            "previous brakecheck run left externally modified file(s) ({}) with backups preserved in .brakecheck/backups; resolve them or run `brakecheck recover --force` before starting a new run",
+            recovery.skipped.join(", ")
+        );
+    }
+    // Backups are written before the journal, so backups without a journal never touched a source file.
+    if !state_dir.join(JOURNAL_FILE).exists() {
+        let _ = std::fs::remove_dir_all(&backups_dir);
+    }
+    Ok(recovery.restored)
+}
+
 pub fn recover_explicit(repo_dir: &Path, force: bool) -> Result<RecoverReport> {
     let state_dir = repo_dir.join(STATE_DIR);
     let lock_path = state_dir.join(LOCK_FILE);
@@ -1162,5 +1186,79 @@ mod tests {
             "pristine file must not block future runs: {rep:?}"
         );
         assert!(!root.join(".brakecheck/journal.json").exists());
+    }
+
+    #[test]
+    fn recover_before_run_removes_orphan_backups_without_journal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("app.py"), "ORIGINAL = 1\n").unwrap();
+        std::fs::create_dir_all(root.join(".brakecheck/backups")).unwrap();
+        std::fs::write(root.join(".brakecheck/backups/app.bak"), "ORIGINAL = 1\n").unwrap();
+
+        assert_eq!(recover_before_run(root).unwrap(), 0);
+        assert!(!root.join(".brakecheck").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("app.py")).unwrap(),
+            "ORIGINAL = 1\n"
+        );
+    }
+
+    #[test]
+    fn recover_before_run_restores_and_clears_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("app.py"), "INSTRUMENTED\n").unwrap();
+        std::fs::create_dir_all(root.join(".brakecheck/backups")).unwrap();
+        std::fs::write(root.join(".brakecheck/backups/app.bak"), "ORIGINAL = 1\n").unwrap();
+        std::fs::write(
+            root.join(".brakecheck/journal.json"),
+            format!(
+                r#"{{"entries":[{{"rel_path":"app.py","backup_file":"app.bak","instrumented_sha256":"{}"}}]}}"#,
+                sha256_hex(b"INSTRUMENTED\n")
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(recover_before_run(root).unwrap(), 1);
+        assert_eq!(
+            std::fs::read_to_string(root.join("app.py")).unwrap(),
+            "ORIGINAL = 1\n"
+        );
+        assert!(!root.join(".brakecheck").exists());
+    }
+
+    #[test]
+    fn recover_before_run_refuses_externally_modified_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("app.py"), "USER_EDIT\n").unwrap();
+        std::fs::create_dir_all(root.join(".brakecheck/backups")).unwrap();
+        std::fs::write(root.join(".brakecheck/backups/app.bak"), "ORIGINAL = 1\n").unwrap();
+        std::fs::write(
+            root.join(".brakecheck/journal.json"),
+            format!(
+                r#"{{"entries":[{{"rel_path":"app.py","backup_file":"app.bak","instrumented_sha256":"{}"}}]}}"#,
+                sha256_hex(b"INSTRUMENTED\n")
+            ),
+        )
+        .unwrap();
+
+        let err = recover_before_run(root).unwrap_err().to_string();
+        assert!(err.contains("app.py"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("app.py")).unwrap(),
+            "USER_EDIT\n"
+        );
+        assert!(root.join(".brakecheck/backups/app.bak").exists());
+        assert!(root.join(".brakecheck/journal.json").exists());
+        assert!(!root.join(".brakecheck/lock").exists());
+    }
+
+    #[test]
+    fn recover_before_run_is_noop_without_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(recover_before_run(tmp.path()).unwrap(), 0);
+        assert!(!tmp.path().join(".brakecheck").exists());
     }
 }

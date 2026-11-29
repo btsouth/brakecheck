@@ -366,6 +366,7 @@ pub fn run_whole_repo_audit(opts: &WholeRepoAuditOptions) -> Result<AuditReport>
     let t0 = Instant::now();
     let start_dir = std::fs::canonicalize(&opts.dir).unwrap_or_else(|_| opts.dir.clone());
     let repo_root = git::find_repo_root(&start_dir).unwrap_or_else(|_| start_dir.clone());
+    schemata::recover_before_run(&repo_root)?;
     let fc = FileConfig::load(&repo_root).unwrap_or_default();
 
     let explicit_filters = !opts.paths.is_empty();
@@ -526,6 +527,7 @@ pub fn run_whole_repo_audit(opts: &WholeRepoAuditOptions) -> Result<AuditReport>
 
 pub fn run_static_audit_only(repo_dir: &Path, range: Option<&str>) -> Result<Vec<HollowFinding>> {
     let repo_root = git::find_repo_root(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
+    schemata::recover_before_run(&repo_root)?;
     let fc = FileConfig::load(&repo_root).unwrap_or_default();
     let scope = resolve_diff(&repo_root, range, false, false)?;
     let mut findings = scope.tampering_findings;
@@ -1080,6 +1082,7 @@ fn bisect_viable_mutants(
 
 pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
     let t0 = Instant::now();
+    schemata::recover_before_run(&opts.repo_dir)?;
     let explicit_files_mode = !opts.files.is_empty();
 
     let scope = if explicit_files_mode {
