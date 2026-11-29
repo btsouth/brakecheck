@@ -769,6 +769,16 @@ fn is_direct_assert_call(fn_txt: &str, imported_bindings: &BTreeSet<String>) -> 
         || fn_txt.contains(".should")
 }
 
+/// A Jest/Vitest matcher or modifier name: `not`, `resolves`, `rejects`, or `to` followed by an
+/// uppercase letter (`toBe`, `toEqual`). Left uncalled at the end of a chain, it checks nothing.
+fn is_jest_chain_word(part: &str) -> bool {
+    matches!(part, "not" | "resolves" | "rejects")
+        || part
+            .strip_prefix("to")
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(|c| c.is_ascii_uppercase())
+}
+
 fn is_weak_matcher(base_matcher: &str, matcher_has_args: bool) -> bool {
     match base_matcher {
         "toBeDefined" | "toBeTruthy" | "toBeFalsy" => true,
@@ -1396,23 +1406,14 @@ pub fn audit_hollow_tests_detailed(
                         break;
                     }
                 }
-                // A matcher chain that is never called (`expect(x).not;`, `expect(x).toBe;`,
-                // `expect(p).resolves;`) checks nothing. Only Chai's property terminals
-                // (`expect(x).to.be.true`) assert without a call.
+                // A Jest/Vitest matcher chain that is never called (`expect(x).not;`,
+                // `expect(x).toBe;`, `expect(p).resolves;`) checks nothing. Any other property
+                // ending is a Chai-style terminal that asserts on access (`.to.be.true`,
+                // sinon-chai `.calledOnce`, chai-as-promised `.rejected`, `.frozen`).
                 let uncalled_non_terminal = outer_call.is_none()
-                    && !matcher_parts.last().is_some_and(|last| {
-                        matches!(
-                            *last,
-                            "true"
-                                | "false"
-                                | "null"
-                                | "undefined"
-                                | "ok"
-                                | "empty"
-                                | "exist"
-                                | "NaN"
-                        )
-                    });
+                    && matcher_parts
+                        .last()
+                        .is_some_and(|last| is_jest_chain_word(last));
                 let base_matcher = matcher_parts
                     .iter()
                     .copied()
@@ -1992,8 +1993,20 @@ test('chai ok', () => {
 test('chai empty', () => {
   expect(list()).to.be.empty;
 });
+test('sinon-chai called once', () => {
+  expect(spy).to.have.been.calledOnce;
+});
+test('chai-as-promised rejected', async () => {
+  await expect(load()).to.be.rejected;
+});
+test('chai frozen', () => {
+  expect(config()).to.be.frozen;
+});
+test('negated jest matcher never called', () => {
+  expect(total()).not.toEqual;
+});
 "#;
-        let lines: BTreeSet<usize> = (1..=20).collect();
+        let lines: BTreeSet<usize> = (1..=40).collect();
         let findings =
             audit_hollow_tests("ui.test.ts", LanguageId::TypeScript, src, &lines).unwrap();
         let mut zero: Vec<&str> = findings
@@ -2004,10 +2017,15 @@ test('chai empty', () => {
         zero.sort();
         assert_eq!(
             zero,
-            vec!["matcher never called", "not only", "resolves never called"],
+            vec![
+                "matcher never called",
+                "negated jest matcher never called",
+                "not only",
+                "resolves never called"
+            ],
             "findings: {findings:?}"
         );
-        assert_eq!(findings.len(), 3, "findings: {findings:?}");
+        assert_eq!(findings.len(), 4, "findings: {findings:?}");
     }
 
     #[test]
