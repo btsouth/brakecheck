@@ -1982,7 +1982,7 @@ export function nested(a: { name: string }) {
   return (isA(a) && a.name) || isB(a);
 }
 "#;
-        let lines: BTreeSet<usize> = (1..=12).collect();
+        let lines: BTreeSet<usize> = (1..=30).collect();
         let mutants = collect_mutants("src/ok.ts", LanguageId::TypeScript, src, &lines).unwrap();
         let or_flips: Vec<usize> = mutants
             .iter()
@@ -2142,6 +2142,7 @@ test('true switch, later case', () => {
         let cases: &[(&str, Option<bool>)] = &[
             ("1 === 1", Some(true)),
             ("1 === 2", Some(false)),
+            ("1 === 1.0", Some(true)),
             ("1 !== 1", Some(false)),
             ("1 != 2", Some(true)),
             ("'a' === 'a'", Some(true)),
