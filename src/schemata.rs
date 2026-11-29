@@ -390,6 +390,37 @@ pub fn recover_if_needed(repo_dir: &Path) -> Result<usize> {
     Ok(rep.restored)
 }
 
+/// Restore files left instrumented by a killed in-place run before a new run reads any source,
+/// so the diff and mutant offsets are computed from the real files. Takes the lock, so a live
+/// in-place run in the same repo makes this fail instead of being clobbered.
+/// Both ways out of an interrupted run whose files were edited afterwards, and what each costs.
+fn externally_modified_message(files: &[String]) -> String {
+    format!(
+        "previous brakecheck run left externally modified file(s) ({}) with backups preserved in .brakecheck/backups. \
+         To restore the backups and discard those edits, run `brakecheck recover --force`. \
+         To keep the edits, delete the .brakecheck/ directory. Then start a new run",
+        files.join(", ")
+    )
+}
+
+pub fn recover_before_run(repo_dir: &Path) -> Result<usize> {
+    let state_dir = repo_dir.join(STATE_DIR);
+    let backups_dir = state_dir.join("backups");
+    if !state_dir.join(JOURNAL_FILE).exists() && !backups_dir.exists() {
+        return Ok(0);
+    }
+    let _lock = LockFile::acquire(&state_dir)?;
+    let recovery = recover_with_mode(repo_dir, false)?;
+    if !recovery.skipped.is_empty() {
+        anyhow::bail!(externally_modified_message(&recovery.skipped));
+    }
+    // Backups are written before the journal, so backups without a journal never touched a source file.
+    if !state_dir.join(JOURNAL_FILE).exists() {
+        let _ = std::fs::remove_dir_all(&backups_dir);
+    }
+    Ok(recovery.restored)
+}
+
 pub fn recover_explicit(repo_dir: &Path, force: bool) -> Result<RecoverReport> {
     let state_dir = repo_dir.join(STATE_DIR);
     let lock_path = state_dir.join(LOCK_FILE);
@@ -1075,10 +1106,7 @@ pub fn apply_in_place(repo_dir: &Path, mutants: &[Mutant]) -> Result<SchemataGua
     // Recover any orphaned journal safely (never drops our lock, never clobbers modified files!)
     let recovery = recover_with_mode(repo_dir, false)?;
     if !recovery.skipped.is_empty() {
-        anyhow::bail!(
-            "previous brakecheck run left externally modified file(s) ({}) with backups preserved in .brakecheck/backups; resolve them or run `brakecheck recover --force` before starting a new run",
-            recovery.skipped.join(", ")
-        );
+        anyhow::bail!(externally_modified_message(&recovery.skipped));
     }
 
     std::fs::create_dir_all(state_dir.join("backups")).context("create .brakecheck/backups")?;
@@ -1337,6 +1365,102 @@ mod tests {
             "pristine file must not block future runs: {rep:?}"
         );
         assert!(!root.join(".brakecheck/journal.json").exists());
+    }
+
+    #[test]
+    fn recover_before_run_removes_orphan_backups_without_journal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("app.py"), "ORIGINAL = 1\n").unwrap();
+        std::fs::create_dir_all(root.join(".brakecheck/backups")).unwrap();
+        std::fs::write(root.join(".brakecheck/backups/app.bak"), "ORIGINAL = 1\n").unwrap();
+
+        assert_eq!(recover_before_run(root).unwrap(), 0);
+        assert!(!root.join(".brakecheck").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("app.py")).unwrap(),
+            "ORIGINAL = 1\n"
+        );
+    }
+
+    #[test]
+    fn recover_before_run_restores_and_clears_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("app.py"), "INSTRUMENTED\n").unwrap();
+        std::fs::create_dir_all(root.join(".brakecheck/backups")).unwrap();
+        std::fs::write(root.join(".brakecheck/backups/app.bak"), "ORIGINAL = 1\n").unwrap();
+        std::fs::write(
+            root.join(".brakecheck/journal.json"),
+            format!(
+                r#"{{"entries":[{{"rel_path":"app.py","backup_file":"app.bak","instrumented_sha256":"{}"}}]}}"#,
+                sha256_hex(b"INSTRUMENTED\n")
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(recover_before_run(root).unwrap(), 1);
+        assert_eq!(
+            std::fs::read_to_string(root.join("app.py")).unwrap(),
+            "ORIGINAL = 1\n"
+        );
+        assert!(!root.join(".brakecheck").exists());
+    }
+
+    #[test]
+    fn recover_before_run_refuses_externally_modified_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("app.py"), "USER_EDIT\n").unwrap();
+        std::fs::create_dir_all(root.join(".brakecheck/backups")).unwrap();
+        std::fs::write(root.join(".brakecheck/backups/app.bak"), "ORIGINAL = 1\n").unwrap();
+        std::fs::write(
+            root.join(".brakecheck/journal.json"),
+            format!(
+                r#"{{"entries":[{{"rel_path":"app.py","backup_file":"app.bak","instrumented_sha256":"{}"}}]}}"#,
+                sha256_hex(b"INSTRUMENTED\n")
+            ),
+        )
+        .unwrap();
+
+        let err = recover_before_run(root).unwrap_err().to_string();
+        assert!(err.contains("app.py"), "{err}");
+        assert!(
+            err.contains(
+                "restore the backups and discard those edits, run `brakecheck recover --force`"
+            ),
+            "{err}"
+        );
+        assert!(
+            err.contains("To keep the edits, delete the .brakecheck/ directory"),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("app.py")).unwrap(),
+            "USER_EDIT\n"
+        );
+        assert!(root.join(".brakecheck/backups/app.bak").exists());
+        assert!(root.join(".brakecheck/journal.json").exists());
+        assert!(!root.join(".brakecheck/lock").exists());
+    }
+
+    #[test]
+    fn recover_before_run_is_noop_without_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(recover_before_run(tmp.path()).unwrap(), 0);
+        assert!(!tmp.path().join(".brakecheck").exists());
+    }
+
+    #[test]
+    fn recover_before_run_ignores_live_lock_without_journal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".brakecheck")).unwrap();
+        let lock = root.join(".brakecheck").join(LOCK_FILE);
+        std::fs::write(&lock, format!("{}\n", std::process::id())).unwrap();
+
+        assert_eq!(recover_before_run(root).unwrap(), 0);
+        assert!(lock.exists());
     }
 
     /// Hold `.brakecheck/lock` the way another process would: its own handle and OS lock.

@@ -3496,6 +3496,155 @@ mod unix_tests {
     );
 }
 
+/// Leave `app.py` the way a SIGKILLed in-place run does: instrumented on disk, with the
+/// real source in `.brakecheck/backups` and a journal that records the instrumented hash.
+fn write_killed_in_place_run(root: &Path, real: &str) {
+    use sha2::Digest;
+    let mut instrumented = String::from("import os\n");
+    for i in 0..20 {
+        instrumented.push_str(&format!(
+            "def mutant_guard_{i}(x):\n    if os.environ.get('BRAKECHECK_ACTIVE') == '{i}' and x > {i}:\n        return x - {i}\n    return x\n"
+        ));
+    }
+    let hash: String = sha2::Sha256::digest(instrumented.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    std::fs::write(root.join("app.py"), &instrumented).unwrap();
+    std::fs::create_dir_all(root.join(".brakecheck/backups")).unwrap();
+    std::fs::write(root.join(".brakecheck/backups/app.bak"), real).unwrap();
+    std::fs::write(
+        root.join(".brakecheck/journal.json"),
+        format!(
+            r#"{{"entries":[{{"rel_path":"app.py","backup_file":"app.bak","instrumented_sha256":"{hash}"}}]}}"#
+        ),
+    )
+    .unwrap();
+}
+
+fn assert_recovered_run(out: &std::process::Output, root: &Path, real: &str) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("panicked"), "run panicked: {stderr}");
+    assert!(out.status.success(), "stderr: {stderr}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["source_files"], 1, "report: {report}");
+    assert!(
+        report["tested"].as_u64().unwrap() > 0,
+        "expected mutants from the real source: {report}"
+    );
+    assert_eq!(std::fs::read_to_string(root.join("app.py")).unwrap(), real);
+    assert!(
+        !root.join(".brakecheck").exists(),
+        "leftover state: {:?}",
+        std::fs::read_dir(root.join(".brakecheck"))
+            .map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>())
+    );
+}
+
+const REAL_APP_PY: &str = "def f(x):\n    if x < 0:\n        return 0\n    return x\n";
+
+#[test]
+fn in_place_run_recovers_killed_run_before_computing_mutants() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_killed_in_place_run(root, REAL_APP_PY);
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "app.py",
+            "--in-place",
+            "--no-cache",
+            "--cmd",
+            if cfg!(windows) {
+                "python -c \"import app\""
+            } else {
+                "python3 -c \"import app\""
+            },
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_recovered_run(&out, root, REAL_APP_PY);
+}
+
+#[test]
+fn diff_run_recovers_killed_run_before_reading_diff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("app.py"), "def f(x):\n    return x\n").unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    write_killed_in_place_run(root, REAL_APP_PY);
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--no-cache",
+            "--cmd",
+            if cfg!(windows) {
+                "python -c \"import app\""
+            } else {
+                "python3 -c \"import app\""
+            },
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_recovered_run(&out, root, REAL_APP_PY);
+}
+
+fn killed_run_repo() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("app.py"), "def f(x):\n    return x\n").unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    write_killed_in_place_run(root, REAL_APP_PY);
+    tmp
+}
+
+#[test]
+fn static_audit_recovers_killed_run_first() {
+    let tmp = killed_run_repo();
+    let root = tmp.path();
+    brakecheck::run_static_audit_only(root, None).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("app.py")).unwrap(),
+        REAL_APP_PY
+    );
+    assert!(!root.join(".brakecheck").exists());
+}
+
+#[test]
+fn whole_repo_audit_recovers_killed_run_first() {
+    let tmp = killed_run_repo();
+    let root = tmp.path();
+    brakecheck::run_whole_repo_audit(&brakecheck::WholeRepoAuditOptions {
+        dir: root.to_path_buf(),
+        paths: Vec::new(),
+        fail_on_hollow: false,
+        fail_under: None,
+        include_suppressions: false,
+    })
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("app.py")).unwrap(),
+        REAL_APP_PY
+    );
+    assert!(!root.join(".brakecheck").exists());
+}
+
 /// Names git C-quotes even with `core.quotePath=false`. Not valid file names on Windows.
 #[cfg(unix)]
 #[test]
