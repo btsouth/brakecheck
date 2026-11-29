@@ -393,6 +393,16 @@ pub fn recover_if_needed(repo_dir: &Path) -> Result<usize> {
 /// Restore files left instrumented by a killed in-place run before a new run reads any source,
 /// so the diff and mutant offsets are computed from the real files. Takes the lock, so a live
 /// in-place run in the same repo makes this fail instead of being clobbered.
+/// Both ways out of an interrupted run whose files were edited afterwards, and what each costs.
+fn externally_modified_message(files: &[String]) -> String {
+    format!(
+        "previous brakecheck run left externally modified file(s) ({}) with backups preserved in .brakecheck/backups. \
+         To restore the backups and discard those edits, run `brakecheck recover --force`. \
+         To keep the edits, delete the .brakecheck/ directory. Then start a new run",
+        files.join(", ")
+    )
+}
+
 pub fn recover_before_run(repo_dir: &Path) -> Result<usize> {
     let state_dir = repo_dir.join(STATE_DIR);
     let backups_dir = state_dir.join("backups");
@@ -402,10 +412,7 @@ pub fn recover_before_run(repo_dir: &Path) -> Result<usize> {
     let _lock = LockFile::acquire(&state_dir)?;
     let recovery = recover_with_mode(repo_dir, false)?;
     if !recovery.skipped.is_empty() {
-        anyhow::bail!(
-            "previous brakecheck run left externally modified file(s) ({}) with backups preserved in .brakecheck/backups; resolve them or run `brakecheck recover --force` before starting a new run",
-            recovery.skipped.join(", ")
-        );
+        anyhow::bail!(externally_modified_message(&recovery.skipped));
     }
     // Backups are written before the journal, so backups without a journal never touched a source file.
     if !state_dir.join(JOURNAL_FILE).exists() {
@@ -1099,10 +1106,7 @@ pub fn apply_in_place(repo_dir: &Path, mutants: &[Mutant]) -> Result<SchemataGua
     // Recover any orphaned journal safely (never drops our lock, never clobbers modified files!)
     let recovery = recover_with_mode(repo_dir, false)?;
     if !recovery.skipped.is_empty() {
-        anyhow::bail!(
-            "previous brakecheck run left externally modified file(s) ({}) with backups preserved in .brakecheck/backups; resolve them or run `brakecheck recover --force` before starting a new run",
-            recovery.skipped.join(", ")
-        );
+        anyhow::bail!(externally_modified_message(&recovery.skipped));
     }
 
     std::fs::create_dir_all(state_dir.join("backups")).context("create .brakecheck/backups")?;
@@ -1421,6 +1425,16 @@ mod tests {
 
         let err = recover_before_run(root).unwrap_err().to_string();
         assert!(err.contains("app.py"), "{err}");
+        assert!(
+            err.contains(
+                "restore the backups and discard those edits, run `brakecheck recover --force`"
+            ),
+            "{err}"
+        );
+        assert!(
+            err.contains("To keep the edits, delete the .brakecheck/ directory"),
+            "{err}"
+        );
         assert_eq!(
             std::fs::read_to_string(root.join("app.py")).unwrap(),
             "USER_EDIT\n"
