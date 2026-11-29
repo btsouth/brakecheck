@@ -2818,6 +2818,7 @@ it.todo('planned later');
     std::fs::write(
         root.join("py/tests/test_routes.py"),
         "\
+import sys
 import pytest
 from unittest.mock import patch
 
@@ -2826,7 +2827,7 @@ def test_get_user(m):
     assert m is not None
     assert 1 + 1 == 2
 
-@pytest.mark.skipif(True, reason='os specific')
+@pytest.mark.skipif(sys.platform == 'win32', reason='os specific')
 def test_os_only():
     assert 1 + 1 == 2
 

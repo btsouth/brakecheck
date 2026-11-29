@@ -772,7 +772,10 @@ fn contains_exact_word_marker(haystack: &str, needle: &str) -> bool {
 
 fn looks_like_constant_true_py_skipif(t: &str) -> bool {
     let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
-    compact.contains("pytest.mark.skipif(True") || compact.contains("unittest.skipIf(True")
+    // The text form also catches a decorator whose arguments continue on the next lines.
+    compact.contains("pytest.mark.skipif(True")
+        || compact.contains("unittest.skipIf(True")
+        || crate::lang::python::line_has_constant_skip_decorator(t)
 }
 
 fn looks_like_skip_or_focus(line: &str) -> bool {
@@ -1351,5 +1354,29 @@ diff --git a/src/doc.ts b/src/doc.ts
         let (files, _) = parse_unified_diff(sample);
         assert!(files.contains_key("src/doc.ts"));
         assert!(!files.contains_key("fake.ts"));
+    }
+
+    #[test]
+    fn constant_skipif_decorators_added_in_a_diff_are_flagged() {
+        let sample = r#"diff --git a/tests/test_a.py b/tests/test_a.py
+--- a/tests/test_a.py
++++ b/tests/test_a.py
+@@ -1,0 +2,4 @@
++@pytest.mark.skipif("True", reason="later")
++@pytest.mark.skipif(2 > 1, reason="later")
++@pytest.mark.skipif(sys.platform == "win32", reason="posix only")
++@unittest.skipUnless(HAS_GPU, "gpu")
++@pytest.mark.skipif(True,
++@unittest.skipIf(True,
+"#;
+        let (_files, findings) = parse_unified_diff(sample);
+        let mut lines: Vec<usize> = findings
+            .iter()
+            .filter(|f| f.kind == FindingKind::TestSkipped)
+            .map(|f| f.line)
+            .collect();
+        lines.sort();
+        // The last two are decorators whose arguments continue on the next line.
+        assert_eq!(lines, vec![2, 3, 6, 7], "{findings:?}");
     }
 }
