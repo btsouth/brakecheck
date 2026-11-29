@@ -1966,6 +1966,8 @@ test('true switch, later case', () => {
             ("2 > 1", Some(true)),
             ("-1 < 0", Some(true)),
             ("1 >= 1", Some(true)),
+            ("1 <= 1", Some(true)),
+            ("2 <= 1", Some(false)),
             ("'b' < 'a'", Some(false)),
             ("x > 1", None),
             ("true > false", None),
