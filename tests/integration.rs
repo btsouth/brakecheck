@@ -3611,14 +3611,15 @@ fn pr_base_wins_over_config_base_and_a_range_in_base_still_works() {
     write_file(root, ".brakecheck.toml", "base = \"HEAD\"\n");
     commit_all(root, "work");
 
-    // Outside a PR too, a base that leaves nothing to check is ignored, not obeyed.
+    // Outside a PR too, a `base` the branch itself set is not obeyed: the merge base's
+    // (unset here) applies.
     let (_, local) = run_json(root, cache.path(), &["--dry-run"]);
     assert_eq!(local["diff_range"], "main...HEAD", "report: {local}");
     assert!(
         local["total_candidates"].as_u64().unwrap() > 0,
         "report: {local}"
     );
-    assert!(has_empty_base_note(&local), "report: {local}");
+    assert!(has_branch_base_note(&local), "report: {local}");
 
     let out = Command::cargo_bin("brakecheck")
         .unwrap()
@@ -3636,9 +3637,17 @@ fn pr_base_wins_over_config_base_and_a_range_in_base_still_works() {
         "report: {in_pr}"
     );
 
-    // A complete range in `base` is used as written when no scope is given.
+    // A complete range in `base` (set on main, so trusted) is used as written when no scope
+    // is given.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_main_repo(root);
+    write_file(root, "pkg/a.py", "def a():\n    return 1\n");
     write_file(root, ".brakecheck.toml", "base = \"main..HEAD\"\n");
-    commit_all(root, "range base");
+    commit_all(root, "init");
+    git(root, &["checkout", "-q", "-b", "feature"]);
+    write_file(root, "pkg/a.py", GUARDED_PY);
+    commit_all(root, "work");
     let (_, ranged) = run_json(root, cache.path(), &["--dry-run"]);
     assert_eq!(ranged["diff_range"], "main..HEAD", "report: {ranged}");
     assert!(
@@ -3876,47 +3885,88 @@ fn has_empty_base_note(report: &serde_json::Value) -> bool {
     })
 }
 
+fn has_branch_base_note(report: &serde_json::Value) -> bool {
+    report["warnings"].as_array().is_some_and(|ws| {
+        ws.iter()
+            .any(|w| w.as_str().unwrap().contains("is changed on this branch"))
+    })
+}
+
+fn has_covers_head_note(report: &serde_json::Value) -> bool {
+    report["warnings"].as_array().is_some_and(|ws| {
+        ws.iter()
+            .any(|w| w.as_str().unwrap().contains("is HEAD or contains it"))
+    })
+}
+
 #[test]
 fn config_base_with_an_empty_self_range_is_ignored() {
-    /// `main` with one commit; `dev` at main; `feature` (checked out) one commit on top with
-    /// `base` set; `ahead` one commit past `feature`.
-    fn case(base: &str) -> serde_json::Value {
+    /// `main` with one commit; `dev` at main; `feature` (checked out) one commit on top;
+    /// `ahead` one commit past `feature`. `base` is set on `main` when `on_main`, else by the
+    /// `feature` commit.
+    fn case(base: &str, on_main: bool) -> serde_json::Value {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
         let root = tmp.path();
+        let config = format!("base = \"{base}\"\n");
         init_main_repo(root);
         write_file(root, "pkg/a.py", "def a():\n    return 1\n");
+        if on_main {
+            write_file(root, ".brakecheck.toml", &config);
+        }
         commit_all(root, "init");
         git(root, &["branch", "dev"]);
         git(root, &["checkout", "-q", "-b", "feature"]);
         write_file(root, "pkg/a.py", GUARDED_PY);
-        write_file(root, ".brakecheck.toml", &format!("base = \"{base}\"\n"));
+        if !on_main {
+            write_file(root, ".brakecheck.toml", &config);
+        }
         commit_all(root, "work");
         git(root, &["checkout", "-q", "-b", "ahead"]);
         git(root, &["commit", "-q", "--allow-empty", "-m", "ahead"]);
         git(root, &["checkout", "-q", "feature"]);
         run_json(root, cache.path(), &["--dry-run"]).1
     }
-    for base in [
+    let all = [
         "HEAD..HEAD",
         "feature",
         "HEAD~0",
         "HEAD..",
         "..HEAD",
         "ahead",
-    ] {
-        let report = case(base);
+        "dev",
+    ];
+    // Set by the branch itself: the merge base's value (none) applies.
+    for base in all {
+        let report = case(base, false);
         assert_eq!(report["diff_range"], "main...HEAD", "{base}: {report}");
         assert!(
             report["total_candidates"].as_u64().unwrap() > 0,
             "{base}: {report}"
         );
+        assert!(has_branch_base_note(&report), "{base}: {report}");
+    }
+    // Set on main. An empty range is ignored for the default base.
+    for base in ["HEAD..HEAD", "HEAD..", "..HEAD"] {
+        let report = case(base, true);
+        assert_eq!(report["diff_range"], "main...HEAD", "{base}: {report}");
         assert!(has_empty_base_note(&report), "{base}: {report}");
     }
+    // A base at or past HEAD means no branch commits: the last commit is checked.
+    for base in ["feature", "HEAD~0", "ahead"] {
+        let report = case(base, true);
+        assert_eq!(report["diff_range"], "HEAD~1..HEAD", "{base}: {report}");
+        assert!(
+            report["total_candidates"].as_u64().unwrap() > 0,
+            "{base}: {report}"
+        );
+        assert!(has_covers_head_note(&report), "{base}: {report}");
+    }
     // A real base that is not one of the defaults is used as given.
-    let report = case("dev");
+    let report = case("dev", true);
     assert_eq!(report["diff_range"], "dev...HEAD", "report: {report}");
     assert!(!has_empty_base_note(&report), "report: {report}");
+    assert!(!has_branch_base_note(&report), "report: {report}");
 
     // A configured range whose diff is empty is ignored too.
     let tmp = tempfile::tempdir().unwrap();
@@ -3952,6 +4002,157 @@ fn config_base_with_an_empty_self_range_is_ignored() {
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn config_base_at_head_checks_the_last_commit_not_an_older_default_branch() {
+    // `base = "develop"` while on develop, with `main` far behind: develop's history is not
+    // this change, so it must not be mutated or audited.
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_main_repo(root);
+    write_file(root, ".brakecheck.toml", "base = \"develop\"\n");
+    write_file(root, "pkg/old.py", "def old():\n    return 1\n");
+    write_file(root, "pkg/new.py", "def new():\n    return 1\n");
+    commit_all(root, "init");
+    git(root, &["checkout", "-q", "-b", "develop"]);
+    write_file(root, "pkg/old.py", GUARDED_PY);
+    commit_all(root, "older develop work");
+    write_file(root, "pkg/new.py", GUARDED_PY);
+    commit_all(root, "latest commit");
+
+    let (_, report) = run_json(root, cache.path(), &["--dry-run"]);
+    assert_eq!(report["diff_range"], "HEAD~1..HEAD", "report: {report}");
+    let files = survivor_files(&report);
+    assert!(
+        !files.is_empty() && files.iter().all(|f| f == "pkg/new.py"),
+        "report: {report}"
+    );
+    assert!(has_covers_head_note(&report), "report: {report}");
+    assert!(
+        report["hollow_findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["kind"] != "config-weakened"),
+        "report: {report}"
+    );
+
+    // Uncommitted work on top is what gets checked.
+    write_file(
+        root,
+        "pkg/old.py",
+        "def old(x):\n    if x > 2:\n        return 2\n    return 1\n",
+    );
+    let (_, report) = run_json(root, cache.path(), &["--dry-run"]);
+    assert_eq!(report["diff_range"], "working-tree", "report: {report}");
+    let files = survivor_files(&report);
+    assert!(
+        !files.is_empty() && files.iter().all(|f| f == "pkg/old.py"),
+        "report: {report}"
+    );
+
+    // Same with `base = "origin/main"` at HEAD while a stale local `main` lags behind.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_main_repo(root);
+    write_file(root, ".brakecheck.toml", "base = \"origin/main\"\n");
+    write_file(root, "pkg/old.py", "def old():\n    return 1\n");
+    write_file(root, "pkg/new.py", "def new():\n    return 1\n");
+    commit_all(root, "init");
+    git(root, &["checkout", "-q", "--detach"]);
+    write_file(root, "pkg/old.py", GUARDED_PY);
+    commit_all(root, "pulled work");
+    write_file(root, "pkg/new.py", GUARDED_PY);
+    commit_all(root, "latest commit");
+    git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let (_, report) = run_json(root, cache.path(), &["--dry-run"]);
+    assert_eq!(report["diff_range"], "HEAD~1..HEAD", "report: {report}");
+    let files = survivor_files(&report);
+    assert!(
+        !files.is_empty() && files.iter().all(|f| f == "pkg/new.py"),
+        "report: {report}"
+    );
+}
+
+#[test]
+fn push_ci_on_a_one_commit_clone_of_the_base_branch_passes_with_an_empty_range() {
+    // `fetch-depth: 1` push build of main with `base = "origin/main"`: HEAD is the base.
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    let shallow = tmp.path().join("shallow");
+    std::fs::create_dir_all(&origin).unwrap();
+    init_main_repo(&origin);
+    write_file(&origin, ".brakecheck.toml", "base = \"origin/main\"\n");
+    write_file(&origin, "a.py", "x = 1\n");
+    commit_all(&origin, "c1");
+    write_file(&origin, "a.py", GUARDED_PY);
+    commit_all(&origin, "c2");
+    let origin_url = format!("file://{}", origin.display());
+    let clone = StdCmd::new("git")
+        .args(["clone", "-q", "--depth", "1", &origin_url])
+        .arg(&shallow)
+        .output()
+        .unwrap();
+    assert!(clone.status.success());
+
+    let (code, report) = run_json(&shallow, cache.path(), &["--dry-run"]);
+    assert_eq!(code, Some(0), "report: {report}");
+    assert_eq!(
+        report["diff_range"], "origin/main...HEAD",
+        "report: {report}"
+    );
+    assert_eq!(report["total_candidates"], 0, "report: {report}");
+    assert!(has_covers_head_note(&report), "report: {report}");
+}
+
+#[test]
+fn branch_cannot_point_base_at_its_own_commits() {
+    // A branch commit sets `base = "HEAD~1"`, then a trivial commit follows: the logic change
+    // must still be checked against main.
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_main_repo(root);
+    write_file(root, "pkg/a.py", "def a():\n    return 1\n");
+    write_file(root, "NOTES.md", "notes\n");
+    commit_all(root, "init");
+    git(root, &["checkout", "-q", "-b", "feature"]);
+    write_file(root, "pkg/a.py", GUARDED_PY);
+    write_file(root, ".brakecheck.toml", "base = \"HEAD~1\"\n");
+    commit_all(root, "logic and config");
+    write_file(root, "NOTES.md", "more notes\n");
+    commit_all(root, "trivial");
+
+    let (_, report) = run_json(root, cache.path(), &["--dry-run"]);
+    assert_eq!(report["diff_range"], "main...HEAD", "report: {report}");
+    assert!(
+        survivor_files(&report).contains(&"pkg/a.py".to_string()),
+        "report: {report}"
+    );
+    assert!(has_branch_base_note(&report), "report: {report}");
+
+    // A base the merge base already had is kept, even when the branch edits other settings.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_main_repo(root);
+    write_file(root, "pkg/a.py", "def a():\n    return 1\n");
+    write_file(root, ".brakecheck.toml", "base = \"dev\"\n");
+    commit_all(root, "init");
+    git(root, &["branch", "dev"]);
+    git(root, &["checkout", "-q", "-b", "feature"]);
+    write_file(root, "pkg/a.py", GUARDED_PY);
+    write_file(
+        root,
+        ".brakecheck.toml",
+        "base = \"dev\"\nmax_mutants = 50\n",
+    );
+    commit_all(root, "work");
+    let (_, report) = run_json(root, cache.path(), &["--dry-run"]);
+    assert_eq!(report["diff_range"], "dev...HEAD", "report: {report}");
+    assert!(!has_branch_base_note(&report), "report: {report}");
 }
 
 #[test]

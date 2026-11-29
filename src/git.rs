@@ -661,18 +661,41 @@ fn select_diff(
         return Ok(SelectedDiff::range(repo_dir, range, raw));
     }
 
-    // `base` comes from a file the diff itself can edit. A value that leaves nothing to check
-    // (`base = "HEAD"`, `HEAD..HEAD`, a ref at or past HEAD) is ignored instead of passing an
-    // empty diff, and the default base is used.
+    // `base` comes from a file the diff itself can edit. When this branch (measured from the
+    // default base) changes `.brakecheck.toml`, the merge base's `base` is used instead, so a
+    // branch cannot point the gate at its own last commit.
     let mut warnings: Vec<String> = Vec::new();
     let mut config_base = config_base;
+    let default_base = DEFAULT_BASES
+        .iter()
+        .copied()
+        .find(|c| git_ref_exists(repo_dir, c));
+    let trusted_base: Option<String>;
+    if let Some(candidate) = default_base
+        && let Some(mb) = merge_base(repo_dir, candidate, "HEAD")
+        && config_changed_between(repo_dir, &mb, "HEAD")
+    {
+        trusted_base = read_file_at_rev(repo_dir, &mb, crate::config::FileConfig::FILENAME)
+            .and_then(|raw| toml::from_str::<crate::config::FileConfig>(&raw).ok())
+            .and_then(|fc| fc.base);
+        if trusted_base.as_deref() != config_base {
+            warnings.push(branch_config_base_note(
+                config_base,
+                trusted_base.as_deref(),
+            ));
+        }
+        config_base = trusted_base.as_deref();
+    }
 
-    // `base = "a..b"` in the config is a complete range, not a branch base.
+    // `base = "a..b"` in the config is a complete range, not a branch base. One whose diff is
+    // empty is ignored and the default base is used.
     if let Some(range) = config_base.filter(|b| b.contains("..")) {
         validate_git_range(range)?;
         let raw = run_git_diff_checked(repo_dir, &["--end-of-options", range])?;
         if !raw.trim().is_empty() {
-            return Ok(SelectedDiff::range(repo_dir, range.to_string(), raw));
+            let mut sel = SelectedDiff::range(repo_dir, range.to_string(), raw);
+            sel.warnings = warnings;
+            return Ok(sel);
         }
         warnings.push(empty_config_base_note(range));
         config_base = None;
@@ -682,10 +705,15 @@ fn select_diff(
         anyhow::bail!("repository has no commits yet; pass --staged or --uncommitted");
     }
 
+    // A configured base at or past HEAD (`base = "develop"` while on develop) means this branch
+    // has no commits of its own. That is not a reason to fall back to another base, which could
+    // be far behind: check the uncommitted work, or else the last commit.
+    let mut base_covers_head: Option<String> = None;
     if let Some(base) = config_base {
         validate_git_range(base)?;
         if config_base_covers_head(repo_dir, base) {
-            warnings.push(empty_config_base_note(base));
+            warnings.push(base_covers_head_note(base));
+            base_covers_head = Some(base.to_string());
             config_base = None;
         }
     }
@@ -699,8 +727,8 @@ fn select_diff(
         let range = format!("{base}...HEAD");
         let txt = run_git_diff_checked(repo_dir, &["--end-of-options", &range])?;
         branch = Some((base.to_string(), range, txt));
-    } else {
-        for candidate in ["origin/main", "main", "origin/master", "master"] {
+    } else if base_covers_head.is_none() {
+        for candidate in DEFAULT_BASES {
             if git_ref_exists(repo_dir, candidate) {
                 let range = format!("{candidate}...HEAD");
                 if let Ok(txt) = run_git_diff_checked(repo_dir, &[&range])
@@ -762,6 +790,12 @@ fn select_diff(
             warnings,
         });
     }
+    if let Some(base) = base_covers_head {
+        // Push CI on the base branch itself with a one-commit checkout: nothing to compare.
+        let mut sel = SelectedDiff::range(repo_dir, format!("{base}...HEAD"), String::new());
+        sel.warnings = warnings;
+        return Ok(sel);
+    }
     if is_shallow_repository(repo_dir) {
         anyhow::bail!(
             "repository is a shallow clone (HEAD~1 is missing); fetch full history (e.g. `fetch-depth: 0` in actions/checkout) or pass an explicit range / --uncommitted"
@@ -821,9 +855,27 @@ fn config_base_covers_head(repo_dir: &Path, base: &str) -> bool {
     base_sha == head || merge_base(repo_dir, &base_sha, &head).is_some_and(|mb| mb == head)
 }
 
-fn empty_config_base_note(base: &str) -> String {
+/// Default branch bases, in the order they are tried.
+const DEFAULT_BASES: [&str; 4] = ["origin/main", "main", "origin/master", "master"];
+
+fn empty_config_base_note(range: &str) -> String {
     format!(
-        "`base = \"{base}\"` in `.brakecheck.toml` leaves nothing to check (it is HEAD, contains HEAD, or its range is empty), so it was ignored and the default base was used. Set it to the branch's real base, such as `origin/main`."
+        "`base = \"{range}\"` in `.brakecheck.toml` leaves nothing to check (its range is empty), so it was ignored and the default base was used. Set it to the branch's real base, such as `origin/main`."
+    )
+}
+
+fn base_covers_head_note(base: &str) -> String {
+    format!(
+        "`base = \"{base}\"` in `.brakecheck.toml` is HEAD or contains it, so this branch has no commits of its own past it; the uncommitted changes, or else the last commit, were checked."
+    )
+}
+
+fn branch_config_base_note(current: Option<&str>, trusted: Option<&str>) -> String {
+    let show = |b: Option<&str>| b.map_or_else(|| "unset".to_string(), |b| format!("`{b}`"));
+    format!(
+        "`base` in `.brakecheck.toml` is changed on this branch ({} here), so the value from the branch's merge base ({}) was used. The new value applies once merged.",
+        show(current),
+        show(trusted)
     )
 }
 
