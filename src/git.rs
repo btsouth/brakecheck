@@ -1069,7 +1069,9 @@ fn parse_unified_diff_with_root(
                 let new = unquote_git_path(new_path);
                 // A pure rename has no hunks, so this header is the only trace of it.
                 if let Some(old) = rename_from.take()
-                    && is_bc_config_file(&old)
+                    // Only the config at the repo root is read, so a nested one moving with its
+                    // directory changes nothing.
+                    && old == ".brakecheck.toml"
                     && old != new
                 {
                     tampering.push(HollowFinding {
@@ -1493,6 +1495,30 @@ rename to "docs/\tx.toml"
         );
         assert_eq!(decode_git_quoted(r#""\101\x""#), None, "unknown escape");
         assert_eq!(decode_git_quoted(r#""open"#), None, "no closing quote");
+    }
+
+    #[test]
+    fn only_moving_the_root_brakecheck_config_is_flagged() {
+        fn rename(from: &str, to: &str) -> String {
+            format!(
+                "diff --git a/{from} b/{to}\nsimilarity index 100%\nrename from {from}\nrename to {to}\n"
+            )
+        }
+        for to in ["docs.toml", "cfg/.brakecheck.toml"] {
+            let (_files, findings) = parse_unified_diff(&rename(".brakecheck.toml", to));
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.kind == FindingKind::ConfigWeakened && f.file == ".brakecheck.toml"),
+                "{to}: {findings:?}"
+            );
+        }
+        // `git mv apps/web apps/site`: the nested config is never read, so nothing weakens.
+        let (_files, findings) = parse_unified_diff(&rename(
+            "apps/web/.brakecheck.toml",
+            "apps/site/.brakecheck.toml",
+        ));
+        assert!(findings.is_empty(), "{findings:?}");
     }
 
     #[test]
