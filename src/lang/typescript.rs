@@ -1090,6 +1090,92 @@ fn ts_const_truth(node: Node<'_>, source: &str) -> Option<bool> {
 
 /// True when `node` only runs on some executions of its function: under an `if` / ternary /
 /// `switch` whose condition is not a constant truth. `if (true) test.skip()` is unconditional.
+/// Modules whose `expect` is the Jest-style one (`expect(x).toBe(y)`).
+const JEST_STYLE_EXPECT_MODULES: &[&str] = &[
+    "@jest/globals",
+    "expect",
+    "vitest",
+    "@vitest/expect",
+    "bun:test",
+    "@playwright/test",
+    "playwright/test",
+];
+
+/// Whether the file's `expect` is the Jest/Vitest global (or imported from a Jest-style module).
+/// False when the file declares its own `expect` (function, class or variable) or binds it
+/// from another library (`import expect from "unexpected"`,
+/// `const { expect } = require("chai")`).
+fn file_uses_jest_style_expect(root: Node<'_>, source: &str) -> bool {
+    fn module_name(node: Node<'_>, source: &str) -> Option<String> {
+        let t = node_text(node, source);
+        (t.len() >= 2).then(|| t[1..t.len() - 1].to_string())
+    }
+    fn binds_expect(n: Node<'_>, source: &str) -> bool {
+        match n.kind() {
+            "identifier" | "shorthand_property_identifier_pattern" => {
+                node_text(n, source) == "expect"
+            }
+            "pair_pattern" => n
+                .child_by_field_name("value")
+                .is_some_and(|v| binds_expect(v, source)),
+            "import_specifier" => n
+                .child_by_field_name("alias")
+                .or_else(|| n.child_by_field_name("name"))
+                .is_some_and(|b| node_text(b, source) == "expect"),
+            _ => {
+                let mut c = n.walk();
+                n.named_children(&mut c).any(|ch| binds_expect(ch, source))
+            }
+        }
+    }
+    fn foreign(node: Node<'_>, source: &str) -> bool {
+        match node.kind() {
+            "import_statement" => {
+                let from = node
+                    .child_by_field_name("source")
+                    .and_then(|m| module_name(m, source));
+                let mut c = node.walk();
+                let binds = node
+                    .named_children(&mut c)
+                    .any(|ch| ch.kind() == "import_clause" && binds_expect(ch, source));
+                return binds
+                    && !from.is_some_and(|m| JEST_STYLE_EXPECT_MODULES.contains(&m.as_str()));
+            }
+            "function_declaration" | "generator_function_declaration" | "class_declaration" => {
+                if node
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_text(n, source) == "expect")
+                {
+                    return true;
+                }
+            }
+            "variable_declarator" => {
+                if let Some(name) = node.child_by_field_name("name")
+                    && binds_expect(name, source)
+                {
+                    let jest_require = node.child_by_field_name("value").is_some_and(|v| {
+                        v.kind() == "call_expression"
+                            && v.child_by_field_name("function")
+                                .is_some_and(|f| node_text(f, source) == "require")
+                            && v.child_by_field_name("arguments")
+                                .and_then(|a| a.named_child(0))
+                                .filter(|a| a.kind() == "string")
+                                .and_then(|a| module_name(a, source))
+                                .is_some_and(|m| JEST_STYLE_EXPECT_MODULES.contains(&m.as_str()))
+                    });
+                    if !jest_require {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut c = node.walk();
+        node.children(&mut c).any(|ch| foreign(ch, source))
+    }
+    !foreign(root, source)
+}
+
 fn has_enclosing_conditional(node: Node<'_>, source: &str) -> bool {
     let mut child = node;
     let mut case: Option<Node<'_>> = None;
@@ -1191,6 +1277,7 @@ pub fn audit_hollow_tests_detailed(
         source: &str,
         assertion_helpers: &BTreeSet<String>,
         local_defs: &BTreeSet<String>,
+        jest_expect: bool,
         expect_count: &mut usize,
         strong_count: &mut usize,
         mock_only_count: &mut usize,
@@ -1244,8 +1331,8 @@ pub fn audit_hollow_tests_detailed(
                 "expect" | "expect.soft" | "expect.poll" | "expect.element"
             ) {
                 *expect_count += 1;
-                let expect_arg_txt = node
-                    .child_by_field_name("arguments")
+                let expect_args = node.child_by_field_name("arguments");
+                let expect_arg_txt = expect_args
                     .and_then(|a| a.named_child(0))
                     .map(|a| node_text(a, source).trim())
                     .unwrap_or("");
@@ -1305,10 +1392,20 @@ pub fn audit_hollow_tests_detailed(
                     && expect_arg_txt == first_matcher_arg
                     && is_simple_tautology_arg(expect_arg_txt);
 
-                // `expect(x)` with no matcher or property chain checks nothing. As a bare
-                // statement it does not count at all; when its result is kept (assigned,
-                // returned, passed on) it counts as a weak assertion at most.
-                let is_bare_expect = matcher_parts.is_empty() || uncalled_non_terminal;
+                // `expect(x)` with no matcher or property chain checks nothing, and neither does
+                // an uncalled Jest chain. Only for the Jest-style `expect`: another library's
+                // `expect` (a local one, `unexpected`'s `expect(x, "to equal", 3)`) may assert
+                // on its own, and two or more arguments mean such a library.
+                let jest_style_call = jest_expect
+                    && expect_args.is_none_or(|a| {
+                        let mut c = a.walk();
+                        a.named_children(&mut c)
+                            .filter(|n| n.kind() != "comment")
+                            .count()
+                            < 2
+                    });
+                let is_bare_expect =
+                    jest_style_call && (matcher_parts.is_empty() || uncalled_non_terminal);
                 let mut holder = chain_top.parent();
                 while let Some(h) = holder {
                     if matches!(h.kind(), "await_expression" | "parenthesized_expression") {
@@ -1317,13 +1414,14 @@ pub fn audit_hollow_tests_detailed(
                         break;
                     }
                 }
+                // Only a statement on its own is dropped. A kept result (`const r =
+                // expect(p).resolves; await r.toBe(3)`, `list.forEach(expect(x).toContain)`)
+                // may be called later, so it is rated like any other assertion.
                 let is_bare_statement =
                     is_bare_expect && holder.is_some_and(|h| h.kind() == "expression_statement");
 
                 if is_bare_statement {
                     *expect_count -= 1;
-                } else if is_bare_expect {
-                    // counted above, never strong
                 } else if is_tautology {
                     *tautology_count += 1;
                 } else if base_matcher.contains("toHaveBeenCalled") {
@@ -1345,6 +1443,7 @@ pub fn audit_hollow_tests_detailed(
                 source,
                 assertion_helpers,
                 local_defs,
+                jest_expect,
                 expect_count,
                 strong_count,
                 mock_only_count,
@@ -1363,6 +1462,7 @@ pub fn audit_hollow_tests_detailed(
         changed_lines: &BTreeSet<usize>,
         assertion_helpers: &BTreeSet<String>,
         local_defs: &BTreeSet<String>,
+        jest_expect: bool,
         subject_stem: Option<&str>,
         audit_skips: bool,
         tests_scanned: &mut usize,
@@ -1543,6 +1643,7 @@ pub fn audit_hollow_tests_detailed(
                     source,
                     assertion_helpers,
                     local_defs,
+                    jest_expect,
                     &mut expect_count,
                     &mut strong_count,
                     &mut mock_only_count,
@@ -1637,6 +1738,7 @@ pub fn audit_hollow_tests_detailed(
                 changed_lines,
                 assertion_helpers,
                 local_defs,
+                jest_expect,
                 subject_stem,
                 audit_skips,
                 tests_scanned,
@@ -1652,6 +1754,7 @@ pub fn audit_hollow_tests_detailed(
         changed_lines,
         &assertion_helpers,
         &local_defs,
+        file_uses_jest_style_expect(tree.root_node(), source),
         subject_stem.as_deref(),
         audit_skips,
         &mut tests_scanned,
@@ -1797,6 +1900,83 @@ test('negated jest matcher never called', () => {
             "findings: {findings:?}"
         );
         assert_eq!(findings.len(), 4, "findings: {findings:?}");
+    }
+
+    fn ts_findings(src: &str) -> Vec<HollowFinding> {
+        let lines: BTreeSet<usize> = (1..=src.lines().count() + 1).collect();
+        audit_hollow_tests("ui.test.ts", LanguageId::TypeScript, src, &lines).unwrap()
+    }
+
+    #[test]
+    fn another_librarys_expect_is_not_held_to_jest_rules() {
+        let sources = [
+            r#"
+function expect(cond: boolean, msg?: string) { if (!cond) throw new Error(msg); }
+test("h16", () => { expect(sum(1, 2) === 3, "sum"); });
+"#,
+            r#"
+import expect from "unexpected";
+test("h17", () => { expect(sum(1, 2), "to equal", 3); });
+test("h18", async () => { await expect(load(), "to be fulfilled with", 3); });
+"#,
+            r#"
+import { assert as expect } from "./checks";
+test("aliased", () => { expect(ready()); });
+"#,
+            r#"
+const { expect } = require("chai");
+test("chai require", () => { expect(total()).not; });
+"#,
+            r#"
+const expect = makeExpect();
+test("local value", () => { expect(ready()); });
+"#,
+            r#"
+test("two args, no import", () => { expect(sum(1, 2) === 3, "sum"); });
+"#,
+        ];
+        for src in sources {
+            let findings = ts_findings(src);
+            assert!(findings.is_empty(), "{src}: {findings:?}");
+        }
+    }
+
+    #[test]
+    fn jest_style_expect_from_an_import_is_still_checked() {
+        let sources = [
+            "test('global', () => {\n  expect(ready());\n});\n",
+            "import { expect, test } from 'vitest';\ntest('vitest', () => {\n  expect(ready());\n});\n",
+            "import { expect } from '@playwright/test';\ntest('pw', async () => {\n  await expect(page).not;\n});\n",
+            "const { expect } = require('@jest/globals');\ntest('jest require', () => {\n  expect(total()).toBe;\n});\n",
+            "import expect from 'expect';\ntest('expect pkg', () => {\n  (expect(ready()));\n});\n",
+        ];
+        for src in sources {
+            let findings = ts_findings(src);
+            assert_eq!(findings.len(), 1, "{src}: {findings:?}");
+            assert_eq!(findings[0].kind, FindingKind::ZeroAssertions, "{src}");
+        }
+    }
+
+    #[test]
+    fn a_kept_matcher_chain_is_rated_like_main() {
+        let src = r#"
+test('kept resolves', async () => {
+  const r = expect(load()).resolves;
+  await r.toBe(3);
+});
+test('kept rejects', async () => {
+  const a = expect(load()).rejects;
+  await a.toThrow("boom");
+});
+test('passed as a value', () => {
+  [1, 2].forEach(expect(list()).toContain);
+});
+test('returned', () => {
+  return expect(load()).resolves;
+});
+"#;
+        let findings = ts_findings(src);
+        assert!(findings.is_empty(), "{findings:?}");
     }
 
     const TS_CONSTANT_SKIPS: &str = r#"
