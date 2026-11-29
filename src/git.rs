@@ -1149,7 +1149,10 @@ fn contains_exact_word_marker(haystack: &str, needle: &str) -> bool {
 
 fn looks_like_constant_true_py_skipif(t: &str) -> bool {
     let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
-    compact.contains("pytest.mark.skipif(True") || compact.contains("unittest.skipIf(True")
+    // The text form also catches a decorator whose arguments continue on the next lines.
+    compact.contains("pytest.mark.skipif(True")
+        || compact.contains("unittest.skipIf(True")
+        || crate::lang::python::line_has_constant_skip_decorator(t)
 }
 
 /// Like `contains_word_prefix`, but a method call (`model.fit(...)`) does not count: `fit(`,

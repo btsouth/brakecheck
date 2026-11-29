@@ -722,8 +722,105 @@ fn py_xfail_kwargs(call_node: Node<'_>, source: &str) -> (bool, bool) {
     (strict_true, run_false)
 }
 
+/// True when `call` is a conditional-skip decorator whose condition is a constant that always
+/// skips: `pytest.mark.skipif(True)`, `skipif(1 == 1)`, the string forms pytest evaluates
+/// (`skipif("True")`), `unittest.skipIf(True, ...)`, `unittest.skipUnless(False, ...)`.
+/// Named constants and anything read at run time are not decided here.
+fn py_is_constant_skip_call(call: Node<'_>, source: &str) -> bool {
+    let Some(func) = call.child_by_field_name("function") else {
+        return false;
+    };
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let fname = node_text(func, source);
+    let mut c = args.walk();
+    let conditions: Vec<Node<'_>> = args
+        .named_children(&mut c)
+        .filter_map(|a| {
+            if a.kind() == "keyword_argument" {
+                let is_cond = a
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_text(n, source) == "condition");
+                return if is_cond {
+                    a.child_by_field_name("value")
+                } else {
+                    None
+                };
+            }
+            (a.kind() != "comment").then_some(a)
+        })
+        .collect();
+    match fname {
+        // pytest skips when any condition holds; a string condition is evaluated as code.
+        "pytest.mark.skipif" => conditions.iter().any(|cond| {
+            if cond.kind() == "string" {
+                return match py_literal(*cond, source) {
+                    Some(PyLit::Str(code)) => py_const_truth_of_code(&code) == Some(true),
+                    _ => false,
+                };
+            }
+            py_const_truth(*cond, source) == Some(true)
+        }),
+        "unittest.skipIf" => conditions
+            .first()
+            .is_some_and(|cond| py_const_truth(*cond, source) == Some(true)),
+        "unittest.skipUnless" => conditions
+            .first()
+            .is_some_and(|cond| py_const_truth(*cond, source) == Some(false)),
+        _ => false,
+    }
+}
+
+/// Truth value of a one-expression Python snippet such as `"True"` or `"1 == 1"`.
+fn py_const_truth_of_code(code: &str) -> Option<bool> {
+    let mut parser = make_parser().ok()?;
+    let tree = parser.parse(code, None)?;
+    let root = tree.root_node();
+    if root.has_error() || root.named_child_count() != 1 {
+        return None;
+    }
+    let stmt = root.named_child(0)?;
+    if stmt.kind() != "expression_statement" || stmt.named_child_count() != 1 {
+        return None;
+    }
+    py_const_truth(stmt.named_child(0)?, code)
+}
+
+/// True when a decorator line (`@pytest.mark.skipif("True", reason="x")`) always skips. Used by
+/// the diff-mode check, which sees one line at a time.
+pub fn line_has_constant_skip_decorator(line: &str) -> bool {
+    let t = line.trim();
+    let Some(expr) = t.strip_prefix('@') else {
+        return false;
+    };
+    if !(expr.contains("skipif") || expr.contains("skipIf") || expr.contains("skipUnless")) {
+        return false;
+    }
+    let Ok(mut parser) = make_parser() else {
+        return false;
+    };
+    let Some(tree) = parser.parse(expr, None) else {
+        return false;
+    };
+    let root = tree.root_node();
+    if root.has_error() {
+        return false;
+    }
+    root.named_child(0)
+        .filter(|st| st.kind() == "expression_statement")
+        .and_then(|st| st.named_child(0))
+        .is_some_and(|call| call.kind() == "call" && py_is_constant_skip_call(call, expr))
+}
+
 fn py_decorator_skip_severity(dec_node: Node<'_>, source: &str) -> Option<FindingSeverity> {
     let dt = node_text(dec_node, source);
+    if let Some(call) = dec_node.named_child(0)
+        && call.kind() == "call"
+        && py_is_constant_skip_call(call, source)
+    {
+        return Some(FindingSeverity::High);
+    }
     if contains_exact_decorator_marker(dt, "pytest.mark.skip")
         || contains_exact_decorator_marker(dt, "unittest.skip")
     {
@@ -789,36 +886,145 @@ fn py_const_truth(node: Node<'_>, source: &str) -> Option<bool> {
                 _ => None,
             }
         }
-        "comparison_operator" => {
-            let (a, b) = (node.named_child(0)?, node.named_child(1)?);
-            let literal = |n: Node<'_>| {
-                matches!(
-                    n.kind(),
-                    "integer" | "string" | "true" | "false" | "none" | "float"
-                )
-            };
-            if !literal(a) || !literal(b) {
-                return None;
+        "unary_operator" => {
+            let op = node_text(node.child_by_field_name("operator")?, source);
+            let arg = node.child_by_field_name("argument")?;
+            match op {
+                // `-1` is as truthy as `1`.
+                "-" | "+" => py_literal(arg, source)
+                    .filter(|l| matches!(l, PyLit::Int(_) | PyLit::Float(_)))
+                    .and_then(|_| py_const_truth(arg, source)),
+                _ => None,
             }
-            // Operator tokens in order; a chain such as `1 == 1 == 2` has more than one.
+        }
+        "comparison_operator" => {
+            // `1 == 1`, `2 > 1`, `"a" != "b"`, chains such as `0 < 1 < 2`.
             let mut c = node.walk();
-            let op: Vec<&str> = node
+            let operands: Vec<Node<'_>> = node.named_children(&mut c).collect();
+            let mut c = node.walk();
+            let ops: Vec<&str> = node
                 .children(&mut c)
                 .filter(|ch| !ch.is_named())
                 .map(|ch| node_text(ch, source))
                 .collect();
-            let (at, bt) = (node_text(a, source), node_text(b, source));
-            let equal = match (py_int_value(at), py_int_value(bt)) {
-                (Some(x), Some(y)) if a.kind() == "integer" && b.kind() == "integer" => x == y,
-                _ if at == bt => true,
-                _ => return None,
-            };
-            match op.as_slice() {
-                ["=="] | ["is"] => Some(equal),
-                ["!="] | ["is", "not"] | ["is not"] => Some(!equal),
+            // `is not` / `not in` arrive as two tokens or one, depending on the grammar.
+            let mut joined: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < ops.len() {
+                if i + 1 < ops.len() && ops[i] == "is" && ops[i + 1] == "not" {
+                    joined.push("is not".to_string());
+                    i += 2;
+                } else {
+                    joined.push(ops[i].to_string());
+                    i += 1;
+                }
+            }
+            if operands.len() < 2 || joined.len() != operands.len() - 1 {
+                return None;
+            }
+            let lits: Vec<PyLit> = operands
+                .iter()
+                .map(|n| py_literal(*n, source))
+                .collect::<Option<_>>()?;
+            let mut all = true;
+            for (k, op) in joined.iter().enumerate() {
+                all &= py_compare(&lits[k], op, &lits[k + 1])?;
+            }
+            Some(all)
+        }
+        _ => None,
+    }
+}
+
+/// A literal operand whose value is known without running anything.
+#[derive(Debug, Clone, PartialEq)]
+enum PyLit {
+    Int(i128),
+    Float(f64),
+    Str(String),
+    Bool(bool),
+    None,
+}
+
+fn py_literal(node: Node<'_>, source: &str) -> Option<PyLit> {
+    match node.kind() {
+        "integer" => py_int_value(node_text(node, source)).map(PyLit::Int),
+        "float" => node_text(node, source)
+            .replace('_', "")
+            .parse::<f64>()
+            .ok()
+            .map(PyLit::Float),
+        "true" => Some(PyLit::Bool(true)),
+        "false" => Some(PyLit::Bool(false)),
+        "none" => Some(PyLit::None),
+        "parenthesized_expression" => py_literal(node.named_child(0)?, source),
+        "unary_operator" => {
+            let op = node_text(node.child_by_field_name("operator")?, source);
+            match (
+                op,
+                py_literal(node.child_by_field_name("argument")?, source)?,
+            ) {
+                ("-", PyLit::Int(v)) => Some(PyLit::Int(-v)),
+                ("-", PyLit::Float(v)) => Some(PyLit::Float(-v)),
+                ("+", v @ (PyLit::Int(_) | PyLit::Float(_))) => Some(v),
                 _ => None,
             }
         }
+        "string" => {
+            // Plain `"..."` / `'...'` only: no prefix, escapes or interpolation.
+            let text = node_text(node, source);
+            if !(text.starts_with('"') || text.starts_with('\'')) || text.contains('\\') {
+                return None;
+            }
+            let mut c = node.walk();
+            let mut out = String::new();
+            for ch in node.named_children(&mut c) {
+                match ch.kind() {
+                    "string_start" | "string_end" => {}
+                    "string_content" => out.push_str(node_text(ch, source)),
+                    _ => return None,
+                }
+            }
+            Some(PyLit::Str(out))
+        }
+        _ => None,
+    }
+}
+
+fn py_compare(a: &PyLit, op: &str, b: &PyLit) -> Option<bool> {
+    use std::cmp::Ordering;
+    let ord = match (a, b) {
+        (PyLit::Int(x), PyLit::Int(y)) => Some(x.cmp(y)),
+        (PyLit::Int(_) | PyLit::Float(_), PyLit::Int(_) | PyLit::Float(_)) => {
+            let f = |l: &PyLit| match l {
+                PyLit::Int(v) => *v as f64,
+                PyLit::Float(v) => *v,
+                _ => f64::NAN,
+            };
+            f(a).partial_cmp(&f(b))
+        }
+        (PyLit::Str(x), PyLit::Str(y)) => Some(x.cmp(y)),
+        _ => None,
+    };
+    match op {
+        "==" | "!=" => {
+            let equal = match ord {
+                Some(o) => o == Ordering::Equal,
+                // `True == 1` and friends: only the same kind of literal is decided.
+                None if std::mem::discriminant(a) == std::mem::discriminant(b) => a == b,
+                None => return None,
+            };
+            Some(if op == "==" { equal } else { !equal })
+        }
+        "is" | "is not" => {
+            // Literals of different kinds or values are never the same object.
+            let same = std::mem::discriminant(a) == std::mem::discriminant(b) && a == b;
+            Some(same == (op == "is"))
+        }
+        "<" => ord.map(|o| o == Ordering::Less),
+        "<=" => ord.map(|o| o != Ordering::Greater),
+        ">" => ord.map(|o| o == Ordering::Greater),
+        ">=" => ord.map(|o| o != Ordering::Less),
         _ => None,
     }
 }
@@ -883,7 +1089,15 @@ fn py_is_catch_all_first_case(case: Node<'_>, source: &str) -> bool {
         .named_children(&mut c)
         .filter(|n| n.kind() == "case_pattern")
         .collect();
-    patterns.len() == 1 && node_text(patterns[0], source).trim() == "_"
+    // `case _:` and a bare capture (`case other:`) match anything. A dotted name
+    // (`case Color.RED:`) is a value pattern, and `None` / `True` / `False` are literals.
+    patterns.len() == 1 && {
+        let t = node_text(patterns[0], source).trim();
+        let mut chars = t.chars();
+        chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())
+            && chars.all(|c| c == '_' || c.is_alphanumeric())
+            && !matches!(t, "None" | "True" | "False")
+    }
 }
 
 /// `try:` whose body starts with `raise`, so its `except` handlers always run.
@@ -1492,6 +1706,32 @@ def test_same_string():
     if "a" == "a":
         pytest.skip("j")
     assert run() == 0
+
+def test_if_minus_one():
+    if -1:
+        pytest.skip("k")
+    assert run() == 0
+
+def test_two_gt_one():
+    if 2 > 1:
+        pytest.skip("l")
+    assert run() == 0
+
+def test_strings_differ():
+    if "a" != "b":
+        pytest.skip("m")
+    assert run() == 0
+
+def test_ordered_chain():
+    if 0 <= 1 < 2.5:
+        pytest.skip("n")
+    assert run() == 0
+
+def test_capture_case():
+    match mode:
+        case other:
+            pytest.skip("o")
+    assert run() == 0
 "#;
 
     const PY_REAL_GUARDS: &str = r#"
@@ -1549,6 +1789,35 @@ def test_zero_float():
     if 0.0:
         pytest.skip("j")
     assert run() == 0
+
+def test_minus_zero():
+    if -0:
+        pytest.skip("k")
+    assert run() == 0
+
+def test_one_gt_two():
+    if 1 > 2 or "b" < "a":
+        pytest.skip("l")
+    assert run() == 0
+
+def test_variable_compare():
+    if count > 1:
+        pytest.skip("m")
+    assert run() == 0
+
+def test_value_and_literal_patterns():
+    match mode:
+        case Color.RED:
+            pytest.skip("n")
+    match flag:
+        case None:
+            pytest.skip("o")
+    assert run() == 0
+
+def test_named_constant():
+    if SKIP_SLOW:
+        pytest.skip("p")
+    assert run() == 0
 "#;
 
     fn skip_lines(src: &str) -> Vec<usize> {
@@ -1565,7 +1834,7 @@ def test_zero_float():
         for ln in skip_lines(PY_CONSTANT_GUARDS) {
             assert!(!veto.contains(&ln), "line {ln} is an unconditional skip");
         }
-        let lines: BTreeSet<usize> = (1..=60).collect();
+        let lines: BTreeSet<usize> = (1..=120).collect();
         let res = audit_hollow_tests_detailed("test_guards.py", PY_CONSTANT_GUARDS, &lines, true)
             .unwrap();
         let mut skipped: Vec<&str> = res
@@ -1578,20 +1847,107 @@ def test_zero_float():
         assert_eq!(
             skipped,
             vec![
+                "test_capture_case",
                 "test_catch_all_case",
+                "test_if_minus_one",
                 "test_if_not_false",
                 "test_if_one",
                 "test_if_true",
                 "test_is_not",
                 "test_one_eq_one",
+                "test_ordered_chain",
                 "test_raise_then_except",
                 "test_same_string",
                 "test_skip_in_condition",
+                "test_strings_differ",
                 "test_try_body",
+                "test_two_gt_one",
             ],
             "{:?}",
             res.findings
         );
+    }
+
+    #[test]
+    fn constant_skipif_conditions_are_unconditional_skips() {
+        let src = r#"
+import sys
+import unittest
+import pytest
+
+@pytest.mark.skipif(True, reason="a")
+def test_bool():
+    assert run() == 0
+
+@pytest.mark.skipif("True", reason="b")
+def test_string_true():
+    assert run() == 0
+
+@pytest.mark.skipif("1 == 1", reason="c")
+def test_string_compare():
+    assert run() == 0
+
+@pytest.mark.skipif(2 > 1, reason="d")
+def test_literal_compare():
+    assert run() == 0
+
+@pytest.mark.skipif(condition=-1, reason="e")
+def test_keyword_condition():
+    assert run() == 0
+
+@unittest.skipUnless(False, "f")
+def test_skip_unless_false():
+    assert run() == 0
+
+@pytest.mark.skipif(sys.platform == "win32", reason="g")
+def test_platform():
+    assert run() == 0
+
+@pytest.mark.skipif("sys.version_info < (3, 9)", reason="h")
+def test_string_runtime():
+    assert run() == 0
+
+@pytest.mark.skipif("False", reason="i")
+def test_string_false():
+    assert run() == 0
+
+@pytest.mark.skipif(not HAS_GPU, reason="j")
+def test_named_flag():
+    assert run() == 0
+
+@unittest.skipIf(0, "k")
+def test_skip_if_zero():
+    assert run() == 0
+"#;
+        let lines: BTreeSet<usize> = (1..=60).collect();
+        let res = audit_hollow_tests_detailed("test_skipif.py", src, &lines, true).unwrap();
+        let mut skipped: Vec<&str> = res
+            .findings
+            .iter()
+            .filter(|f| f.kind == FindingKind::TestSkipped)
+            .map(|f| f.test_name.as_str())
+            .collect();
+        skipped.sort();
+        assert_eq!(
+            skipped,
+            vec![
+                "test_bool",
+                "test_keyword_condition",
+                "test_literal_compare",
+                "test_skip_unless_false",
+                "test_string_compare",
+                "test_string_true",
+            ],
+            "{:?}",
+            res.findings
+        );
+        assert!(line_has_constant_skip_decorator(
+            "    @pytest.mark.skipif(\"True\", reason=\"x\")"
+        ));
+        assert!(!line_has_constant_skip_decorator(
+            "@pytest.mark.skipif(sys.platform == \"win32\", reason=\"x\")"
+        ));
+        assert!(!line_has_constant_skip_decorator("@pytest.mark.skipif("));
     }
 
     #[test]
@@ -1603,7 +1959,7 @@ def test_zero_float():
                 "line {ln} is a conditional skip: {veto:?}"
             );
         }
-        let lines: BTreeSet<usize> = (1..=60).collect();
+        let lines: BTreeSet<usize> = (1..=120).collect();
         let res =
             audit_hollow_tests_detailed("test_guards.py", PY_REAL_GUARDS, &lines, true).unwrap();
         assert!(

@@ -1018,28 +1018,65 @@ fn is_ts_self_mock_specifier(rel_path: &str, subject_stem: &str, specifier: &str
     false
 }
 
+fn ts_number_value(text: &str) -> Option<f64> {
+    let t = text.replace('_', "").to_ascii_lowercase();
+    let t = t.trim_end_matches('n');
+    if let Some(h) = t.strip_prefix("0x") {
+        u128::from_str_radix(h, 16).ok().map(|v| v as f64)
+    } else if let Some(o) = t.strip_prefix("0o") {
+        u128::from_str_radix(o, 8).ok().map(|v| v as f64)
+    } else if let Some(b) = t.strip_prefix("0b") {
+        u128::from_str_radix(b, 2).ok().map(|v| v as f64)
+    } else {
+        t.parse::<f64>().ok()
+    }
+}
+
+/// A literal operand whose value is known without running anything.
+#[derive(Debug, Clone, PartialEq)]
+enum JsLit {
+    Num(f64),
+    Str(String),
+    Bool(bool),
+    Null,
+    Undefined,
+}
+
+fn ts_literal(node: Node<'_>, source: &str) -> Option<JsLit> {
+    match node.kind() {
+        "number" => ts_number_value(node_text(node, source)).map(JsLit::Num),
+        "true" => Some(JsLit::Bool(true)),
+        "false" => Some(JsLit::Bool(false)),
+        "null" => Some(JsLit::Null),
+        "undefined" => Some(JsLit::Undefined),
+        // Plain quoted text only; escapes could spell one value two ways.
+        "string" => {
+            let t = node_text(node, source);
+            (t.len() >= 2 && !t.contains('\\')).then(|| JsLit::Str(t[1..t.len() - 1].to_string()))
+        }
+        "parenthesized_expression" => ts_literal(node.named_child(0)?, source),
+        "unary_expression" => {
+            let op = node_text(node.child_by_field_name("operator")?, source);
+            match (
+                op,
+                ts_literal(node.child_by_field_name("argument")?, source)?,
+            ) {
+                ("-", JsLit::Num(v)) => Some(JsLit::Num(-v)),
+                ("+", JsLit::Num(v)) => Some(JsLit::Num(v)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Truth value of a constant JS expression (`true`, `1`, `!0`, `'x'`, `1 === 1`), or `None`
 /// when it depends on anything at run time.
 fn ts_const_truth(node: Node<'_>, source: &str) -> Option<bool> {
     match node.kind() {
         "true" | "object" | "array" | "regex" => Some(true),
         "false" | "null" | "undefined" => Some(false),
-        "number" => {
-            let t = node_text(node, source)
-                .replace('_', "")
-                .to_ascii_lowercase();
-            let t = t.trim_end_matches('n');
-            let v = if let Some(h) = t.strip_prefix("0x") {
-                u128::from_str_radix(h, 16).ok().map(|v| v as f64)
-            } else if let Some(o) = t.strip_prefix("0o") {
-                u128::from_str_radix(o, 8).ok().map(|v| v as f64)
-            } else if let Some(b) = t.strip_prefix("0b") {
-                u128::from_str_radix(b, 2).ok().map(|v| v as f64)
-            } else {
-                t.parse::<f64>().ok()
-            };
-            v.map(|v| v != 0.0 && !v.is_nan())
-        }
+        "number" => ts_number_value(node_text(node, source)).map(|v| v != 0.0 && !v.is_nan()),
         "string" => Some(node_text(node, source).len() > 2),
         "template_string" => {
             let mut c = node.walk();
@@ -1060,6 +1097,11 @@ fn ts_const_truth(node: Node<'_>, source: &str) -> Option<bool> {
             match op {
                 "!" => ts_const_truth(arg, source).map(|v| !v),
                 "void" => Some(false),
+                // `-1` is as truthy as `1`.
+                "-" | "+" => match ts_literal(node, source)? {
+                    JsLit::Num(v) => Some(v != 0.0 && !v.is_nan()),
+                    _ => None,
+                },
                 _ => None,
             }
         }
@@ -1076,34 +1118,42 @@ fn ts_const_truth(node: Node<'_>, source: &str) -> Option<bool> {
                         _ => None,
                     }
                 }
-                "===" | "==" | "!==" | "!=" => {
-                    let literal = |n: Node<'_>| {
-                        matches!(
-                            n.kind(),
-                            "number" | "string" | "true" | "false" | "null" | "undefined"
-                        )
+                "===" | "==" | "!==" | "!=" | "<" | "<=" | ">" | ">=" => {
+                    use std::cmp::Ordering;
+                    let (l, r) = (ts_literal(left, source)?, ts_literal(right, source)?);
+                    let ord = match (&l, &r) {
+                        (JsLit::Num(a), JsLit::Num(b)) => a.partial_cmp(b),
+                        (JsLit::Str(a), JsLit::Str(b)) => Some(a.cmp(b)),
+                        (JsLit::Bool(a), JsLit::Bool(b)) => Some(a.cmp(b)),
+                        _ if l == r => Some(Ordering::Equal),
+                        _ => None,
                     };
-                    let class = |n: Node<'_>| match n.kind() {
-                        "true" | "false" => "bool",
-                        k => k,
-                    };
-                    if !literal(left) || !literal(right) || class(left) != class(right) {
-                        return None;
-                    }
-                    let (lt, rt) = (node_text(left, source), node_text(right, source));
-                    let equal = if left.kind() == "number" {
-                        match (lt.parse::<f64>(), rt.parse::<f64>()) {
-                            (Ok(a), Ok(b)) => a == b,
-                            _ => return None,
+                    match op {
+                        "===" | "==" | "!==" | "!=" => {
+                            // Only literals of one kind are decided (`1 == "1"` is not).
+                            if std::mem::discriminant(&l) != std::mem::discriminant(&r) {
+                                return None;
+                            }
+                            // `NaN` compares unequal to everything.
+                            let equal = ord == Some(Ordering::Equal);
+                            Some(if op.starts_with('!') { !equal } else { equal })
                         }
-                    } else if lt == rt {
-                        true
-                    } else if left.kind() == "string" {
-                        return None;
-                    } else {
-                        false
-                    };
-                    Some(if op.starts_with('!') { !equal } else { equal })
+                        _ => {
+                            if !matches!(
+                                (&l, &r),
+                                (JsLit::Num(_), JsLit::Num(_)) | (JsLit::Str(_), JsLit::Str(_))
+                            ) {
+                                return None;
+                            }
+                            let o = ord?;
+                            Some(match op {
+                                "<" => o == Ordering::Less,
+                                "<=" => o != Ordering::Greater,
+                                ">" => o == Ordering::Greater,
+                                _ => o != Ordering::Less,
+                            })
+                        }
+                    }
                 }
                 _ => None,
             }
@@ -2022,6 +2072,15 @@ test('lone default', () => {
       test.skip();
   }
 });
+test('minus one', () => {
+  test.skip(-1);
+});
+test('literal compare', () => {
+  if (2 > 1) test.skip();
+});
+test('strings differ', () => {
+  if ("a" !== "b") test.skip();
+});
 "#;
 
     const TS_REAL_SKIPS: &str = r#"
@@ -2045,6 +2104,15 @@ test('case', () => {
 });
 test('never', () => {
   test.skip(false);
+});
+test('minus zero', () => {
+  test.skip(-0);
+});
+test('false compare', () => {
+  if (1 > 2 || 'a' === 'b') test.skip();
+});
+test('variable compare', () => {
+  if (retries > 1) test.skip();
 });
 test('template', () => {
   if (`${name}`) test.skip();
@@ -2089,7 +2157,7 @@ test('true switch, later case', () => {
         let veto = skip_veto_lines(LanguageId::TypeScript, skip_if).unwrap();
         assert!(!veto.contains(&1) && !veto.contains(&2), "{veto:?}");
 
-        let lines: BTreeSet<usize> = (1..=40).collect();
+        let lines: BTreeSet<usize> = (1..=60).collect();
         let res = audit_hollow_tests_detailed(
             "ui.spec.ts",
             LanguageId::TypeScript,
@@ -2119,7 +2187,7 @@ test('true switch, later case', () => {
         for ln in ts_skip_lines(TS_REAL_SKIPS) {
             assert!(veto.contains(&ln), "line {ln} is conditional: {veto:?}");
         }
-        let lines: BTreeSet<usize> = (1..=40).collect();
+        let lines: BTreeSet<usize> = (1..=60).collect();
         let res = audit_hollow_tests_detailed(
             "ui.spec.ts",
             LanguageId::TypeScript,
@@ -2146,7 +2214,17 @@ test('true switch, later case', () => {
             ("1 !== 1", Some(false)),
             ("1 != 2", Some(true)),
             ("'a' === 'a'", Some(true)),
-            ("'a' === 'b'", None),
+            ("'a' === 'b'", Some(false)),
+            ("'a' !== 'b'", Some(true)),
+            ("\"a\" === 'a'", Some(true)),
+            ("'a\\x62' === 'ab'", None),
+            ("2 > 1", Some(true)),
+            ("-1 < 0", Some(true)),
+            ("1 >= 1", Some(true)),
+            ("'b' < 'a'", Some(false)),
+            ("x > 1", None),
+            ("true > false", None),
+            ("null === undefined", None),
             ("'a' !== 'a'", Some(false)),
             ("true === true", Some(true)),
             ("true === false", Some(false)),
@@ -2164,7 +2242,10 @@ test('true switch, later case', () => {
             ("0x10", Some(true)),
             ("!0", Some(true)),
             ("void 0", Some(false)),
-            ("-1", None),
+            ("-1", Some(true)),
+            ("-0", Some(false)),
+            ("+2", Some(true)),
+            ("-x", None),
             ("false && x", Some(false)),
             ("true || x", Some(true)),
             ("true && x", None),
