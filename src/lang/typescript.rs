@@ -1967,6 +1967,10 @@ export function label(name?: string) {
   return name || 'anon';
 }
 export const pick = (a?: string, b?: string) => a || b;
+export function stored(a: number) {
+  const flag = isA(a) || a > 0;
+  return flag;
+}
 "#;
         let lines: BTreeSet<usize> = (1..=12).collect();
         let mutants = collect_mutants("src/ok.ts", LanguageId::TypeScript, src, &lines).unwrap();
@@ -2031,6 +2035,9 @@ test('case', () => {
 });
 test('never', () => {
   test.skip(false);
+});
+test('template', () => {
+  if (`${name}`) test.skip();
 });
 "#;
 

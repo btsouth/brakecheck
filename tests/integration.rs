@@ -3898,6 +3898,28 @@ fn config_base_with_an_empty_self_range_is_ignored() {
         );
         assert!(has_empty_base_note(&report), "{base}: {report}");
     }
+
+    // A base that does not resolve is an error, not a silent fallback.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_main_repo(root);
+    write_file(root, ".brakecheck.toml", "base = \"no-such-branch\"\n");
+    write_file(root, "pkg/a.py", GUARDED_PY);
+    commit_all(root, "init");
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .arg("-C")
+        .arg(root)
+        .arg("--dry-run")
+        .env_remove("GITHUB_BASE_REF")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
@@ -3948,6 +3970,30 @@ fn branch_plus_working_tree_reads_gate_config_from_the_merge_base() {
     );
     assert!(!has_base_config_note(&local), "report: {local}");
     assert_eq!(local["total_candidates"], 0, "report: {local}");
+}
+
+#[test]
+fn non_ascii_dirty_file_still_counts_as_uncommitted_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_main_repo(root);
+    write_file(root, "pkg/café.py", "def a():\n    return 1\n");
+    commit_all(root, "init");
+    git(root, &["checkout", "-q", "-b", "feature"]);
+    write_file(root, "pkg/a.py", GUARDED_PY);
+    commit_all(root, "work");
+    write_file(root, "pkg/café.py", GUARDED_PY);
+
+    let (_, report) = run_json(root, cache.path(), &["--dry-run"]);
+    assert_eq!(
+        report["diff_range"], "main...HEAD + working tree",
+        "report: {report}"
+    );
+    assert!(
+        survivor_files(&report).contains(&"pkg/café.py".to_string()),
+        "report: {report}"
+    );
 }
 
 fn has_base_config_note(report: &serde_json::Value) -> bool {

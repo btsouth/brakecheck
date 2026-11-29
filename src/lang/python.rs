@@ -753,15 +753,11 @@ fn py_const_truth(node: Node<'_>, source: &str) -> Option<bool> {
         "true" => Some(true),
         "false" | "none" => Some(false),
         "integer" => py_int_value(node_text(node, source)).map(|v| v != 0),
-        "float" => {
-            let t = node_text(node, source)
-                .replace('_', "")
-                .to_ascii_lowercase();
-            if let Some(imag) = t.strip_suffix('j') {
-                return imag.parse::<f64>().ok().map(|v| v != 0.0);
-            }
-            t.parse::<f64>().ok().map(|v| v != 0.0)
-        }
+        "float" => node_text(node, source)
+            .replace('_', "")
+            .parse::<f64>()
+            .ok()
+            .map(|v| v != 0.0),
         "string" => {
             let mut c = node.walk();
             let mut has_text = false;
@@ -794,9 +790,6 @@ fn py_const_truth(node: Node<'_>, source: &str) -> Option<bool> {
             }
         }
         "comparison_operator" => {
-            if node.named_child_count() != 2 {
-                return None;
-            }
             let (a, b) = (node.named_child(0)?, node.named_child(1)?);
             let literal = |n: Node<'_>| {
                 matches!(
@@ -807,23 +800,22 @@ fn py_const_truth(node: Node<'_>, source: &str) -> Option<bool> {
             if !literal(a) || !literal(b) {
                 return None;
             }
-            let mut op = String::new();
+            // Operator tokens in order; a chain such as `1 == 1 == 2` has more than one.
             let mut c = node.walk();
-            for ch in node.children(&mut c) {
-                if !ch.is_named() {
-                    op.push_str(node_text(ch, source));
-                    op.push(' ');
-                }
-            }
+            let op: Vec<&str> = node
+                .children(&mut c)
+                .filter(|ch| !ch.is_named())
+                .map(|ch| node_text(ch, source))
+                .collect();
             let (at, bt) = (node_text(a, source), node_text(b, source));
             let equal = match (py_int_value(at), py_int_value(bt)) {
                 (Some(x), Some(y)) if a.kind() == "integer" && b.kind() == "integer" => x == y,
                 _ if at == bt => true,
                 _ => return None,
             };
-            match op.trim() {
-                "==" | "is" => Some(equal),
-                "!=" | "is not" => Some(!equal),
+            match op.as_slice() {
+                ["=="] | ["is"] => Some(equal),
+                ["!="] | ["is", "not"] | ["is not"] => Some(!equal),
                 _ => None,
             }
         }
@@ -1485,6 +1477,16 @@ def test_raise_then_except():
     except ValueError:
         pytest.skip("g")
     assert run() == 0
+
+def test_skip_in_condition():
+    if pytest.skip("h"):
+        pass
+    assert run() == 0
+
+def test_is_not():
+    if 1 is not 2:
+        pytest.skip("i")
+    assert run() == 0
 "#;
 
     const PY_REAL_GUARDS: &str = r#"
@@ -1521,6 +1523,27 @@ def test_if_true_elif():
     elif True:
         pytest.skip("f")
     assert run() == 0
+
+def test_same_call_twice():
+    if flaky() == flaky():
+        pytest.skip("g")
+    assert run() == 0
+
+def test_guarded_catch_all():
+    match mode:
+        case _ if slow:
+            pytest.skip("h")
+    assert run() == 0
+
+def test_chained_compare():
+    if 1 == 1 == 2:
+        pytest.skip("i")
+    assert run() == 0
+
+def test_zero_float():
+    if 0.0:
+        pytest.skip("j")
+    assert run() == 0
 "#;
 
     fn skip_lines(src: &str) -> Vec<usize> {
@@ -1554,8 +1577,10 @@ def test_if_true_elif():
                 "test_if_not_false",
                 "test_if_one",
                 "test_if_true",
+                "test_is_not",
                 "test_one_eq_one",
                 "test_raise_then_except",
+                "test_skip_in_condition",
                 "test_try_body",
             ],
             "{:?}",

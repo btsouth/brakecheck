@@ -93,17 +93,21 @@ fn is_shallow_repository(repo_dir: &Path) -> bool {
 }
 
 fn list_untracked_files(repo_dir: &Path) -> Vec<String> {
-    git_cmd(repo_dir, &["ls-files", "--others", "--exclude-standard"])
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
+    // `-z` keeps names unquoted, so `café.py` stays `café.py`.
+    git_cmd(
+        repo_dir,
+        &["ls-files", "-z", "--others", "--exclude-standard"],
+    )
+    .ok()
+    .filter(|o| o.status.success())
+    .map(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .split('\0')
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 fn validate_git_range(range: &str) -> Result<()> {
@@ -121,6 +125,9 @@ fn validate_git_range(range: &str) -> Result<()> {
 
 fn run_git_diff_checked(repo_dir: &Path, extra_args: &[&str]) -> Result<String> {
     let mut args = vec![
+        // Keep non-ASCII paths as-is in `+++ b/...` headers instead of C-quoting them.
+        "-c",
+        "core.quotePath=false",
         "diff",
         "--no-ext-diff",
         "--no-color",
@@ -562,16 +569,24 @@ fn is_gate_relevant_path(rel: &str) -> bool {
 /// True when the working tree holds uncommitted changes to code or test/gate config. Notes,
 /// lockfiles and other unrelated files do not count, so they cannot change which diff is checked.
 fn has_relevant_uncommitted_changes(repo_dir: &Path) -> bool {
+    // Unquoted, NUL-separated names, so `café.py` is not read as `"caf\303\251.py"`.
     let tracked = git_cmd(
         repo_dir,
-        &["-c", "core.quotePath=false", "diff", "--name-only", "HEAD"],
+        &[
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--name-only",
+            "-z",
+            "HEAD",
+        ],
     )
     .ok()
     .filter(|o| o.status.success())
     .map(|o| {
         String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .any(|l| is_gate_relevant_path(l.trim()))
+            .split('\0')
+            .any(|l| !l.is_empty() && is_gate_relevant_path(l))
     })
     // If git cannot tell, assume there is work to check.
     .unwrap_or(true);
@@ -787,11 +802,12 @@ fn config_changed_between(repo_dir: &Path, from: &str, to: &str) -> bool {
 }
 
 fn rev_commit(repo_dir: &Path, rev: &str) -> Option<String> {
-    let spec = format!("{rev}^{{commit}}");
-    let out = git_cmd(repo_dir, &["rev-parse", "--verify", "--quiet", &spec]).ok()?;
-    if !out.status.success() {
+    if rev.starts_with('-') {
         return None;
     }
+    let spec = format!("{rev}^{{commit}}");
+    // `--verify --quiet` prints nothing when the revision does not resolve.
+    let out = git_cmd(repo_dir, &["rev-parse", "--verify", "--quiet", &spec]).ok()?;
     let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (!sha.is_empty()).then_some(sha)
 }

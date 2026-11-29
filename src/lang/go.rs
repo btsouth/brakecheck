@@ -1031,6 +1031,20 @@ func TestSecondCase(t *testing.T) {
 	}
 	if Run() != 0 { t.Fatal("x") }
 }
+
+func TestNotLinux(t *testing.T) {
+	if goos != "linux" {
+		t.Skip("e")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestSameValueSpelledTwoWays(t *testing.T) {
+	if 1 != 0x1 {
+		t.Skip("f")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
 "#;
 
     fn go_skip_lines(src: &str) -> Vec<usize> {
