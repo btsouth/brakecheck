@@ -1716,6 +1716,10 @@ def test_string_two_statements():
 @pytest.mark.skipif(False, reason="True")
 def test_reason_is_not_a_condition():
     assert run() == 0
+
+@pytest.mark.skipif("assert True", reason="m")
+def test_string_statement_is_not_an_expression():
+    assert run() == 0
 "#;
         let lines: BTreeSet<usize> = (1..=100).collect();
         let res = audit_hollow_tests_detailed("test_skipif.py", src, &lines, true).unwrap();
@@ -1746,6 +1750,13 @@ def test_reason_is_not_a_condition():
             "@pytest.mark.skipif(sys.platform == \"win32\", reason=\"x\")"
         ));
         assert!(!line_has_constant_skip_decorator("@pytest.mark.skipif("));
+        assert!(!line_has_constant_skip_decorator("@pytest.fixture"));
+        assert!(!line_has_constant_skip_decorator(
+            "@pytest.mark.skipif(True) junk"
+        ));
+        assert!(!line_has_constant_skip_decorator(
+            "@pytest.mark.skipif(True, reason=\"x\""
+        ));
     }
 
     #[test]
