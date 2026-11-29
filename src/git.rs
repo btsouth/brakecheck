@@ -127,13 +127,30 @@ fn list_untracked_files(repo_dir: &Path) -> Vec<String> {
     .ok()
     .filter(|o| o.status.success())
     .map(|o| {
+        let mut tagged: BTreeMap<String, bool> = BTreeMap::new();
         String::from_utf8_lossy(&o.stdout)
             .split('\0')
-            .filter(|l| !l.is_empty())
+            .filter(|l| !l.is_empty() && !in_cache_dir(repo_dir, l, &mut tagged))
             .map(str::to_string)
             .collect()
     })
     .unwrap_or_default()
+}
+
+/// True when a directory above `rel` holds a `CACHEDIR.TAG`: build output such as a Cargo
+/// target directory that `.gitignore` happens not to cover. Its files are not part of the change.
+fn in_cache_dir(repo_dir: &Path, rel: &str, tagged: &mut BTreeMap<String, bool>) -> bool {
+    let mut dir = rel;
+    while let Some(idx) = dir.rfind('/') {
+        dir = &dir[..idx];
+        let is_tagged = *tagged
+            .entry(dir.to_string())
+            .or_insert_with(|| repo_dir.join(dir).join("CACHEDIR.TAG").is_file());
+        if is_tagged {
+            return true;
+        }
+    }
+    false
 }
 
 fn validate_git_range(range: &str) -> Result<()> {
