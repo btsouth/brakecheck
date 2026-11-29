@@ -143,7 +143,11 @@ runs:
         if [ -n "$BC_CMD" ]; then
           COMMON_ARGS+=(--cmd "$BC_CMD")
         fi
-        MD_ARGS=("${COMMON_ARGS[@]}" --format markdown -o brakecheck-report.md)
+        # Write reports outside the workspace while brakecheck runs. A report file in the
+        # workspace changes `git status`, which is part of the result cache key, so the
+        # second (JSON) run would repeat the whole mutation run instead of reusing the first.
+        REPORT_DIR="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/brakecheck-report.XXXXXX")"
+        MD_ARGS=("${COMMON_ARGS[@]}" --format markdown -o "$REPORT_DIR/brakecheck-report.md")
         if [ "$BC_ANNOTATIONS" = "true" ]; then
           MD_ARGS+=(--github-annotations)
         fi
@@ -151,9 +155,16 @@ runs:
         brakecheck "${MD_ARGS[@]}"
         EXIT_CODE=$?
         if [ "$BC_REVIEW_COMMENTS" = "true" ]; then
-          brakecheck "${COMMON_ARGS[@]}" --format json -o brakecheck-report.json >/dev/null 2>&1 || true
+          brakecheck "${COMMON_ARGS[@]}" --format json -o "$REPORT_DIR/brakecheck-report.json" >/dev/null 2>&1 || true
         fi
         set -e
+        # Later steps (and users' own steps) read the reports from the workspace.
+        for report in brakecheck-report.md brakecheck-report.json; do
+          if [ -f "$REPORT_DIR/$report" ]; then
+            cp "$REPORT_DIR/$report" "$report"
+          fi
+        done
+        rm -rf "$REPORT_DIR"
         if [ -s brakecheck-report.md ]; then
           cat brakecheck-report.md >> "$GITHUB_STEP_SUMMARY"
         fi

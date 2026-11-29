@@ -194,6 +194,7 @@ fn scope_from_explicit_files(repo_dir: &Path, files: &[String]) -> Result<DiffSc
         label,
         changed_lines,
         tampering_findings: Vec::new(),
+        config_base_rev: None,
     })
 }
 
@@ -527,7 +528,7 @@ pub fn run_whole_repo_audit(opts: &WholeRepoAuditOptions) -> Result<AuditReport>
 pub fn run_static_audit_only(repo_dir: &Path, range: Option<&str>) -> Result<Vec<HollowFinding>> {
     let repo_root = git::find_repo_root(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
     let fc = FileConfig::load(&repo_root).unwrap_or_default();
-    let scope = resolve_diff(&repo_root, range, false, false)?;
+    let scope = resolve_diff(&repo_root, range, false, false, fc.base.as_deref())?;
     let mut findings = scope.tampering_findings;
 
     for (rel_path, lines) in &scope.changed_lines {
@@ -1081,6 +1082,17 @@ fn bisect_viable_mutants(
 pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
     let t0 = Instant::now();
     let explicit_files_mode = !opts.files.is_empty();
+    // Warnings known before any mutant runs; every report path below carries them.
+    let mut pre_warnings: Vec<String> = Vec::new();
+
+    // A previous in-place run that was killed hard leaves instrumented sources behind. Put the
+    // originals back before anything reads, diffs or copies them.
+    let restored = schemata::recover_stale_run(&opts.repo_dir)?;
+    if restored > 0 {
+        pre_warnings.push(format!(
+            "Restored {restored} file(s) left instrumented by an interrupted in-place run before starting."
+        ));
+    }
 
     let scope = if explicit_files_mode {
         scope_from_explicit_files(&opts.repo_dir, &opts.files)?
@@ -1090,7 +1102,41 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             opts.range.as_deref(),
             opts.staged,
             opts.uncommitted,
+            opts.config_base.as_deref(),
         )?
+    };
+
+    // A branch or PR diff that edits `.brakecheck.toml` must not pick its own gate: read the
+    // verdict-relevant settings from the base revision. Command-line flags still apply on top.
+    let trusted_opts;
+    let opts = if let Some(base_rev) = scope.config_base_rev.as_deref() {
+        let mut parse_note = "";
+        let base_fc = match git::read_file_at_rev(&opts.repo_dir, base_rev, FileConfig::FILENAME) {
+            Some(raw) => toml::from_str::<FileConfig>(&raw).unwrap_or_else(|_| {
+                parse_note =
+                    " The base revision's file did not parse, so built-in defaults were used.";
+                FileConfig::default()
+            }),
+            None => FileConfig::default(),
+        };
+        let mut adjusted = opts.clone();
+        adjusted.apply_gate_config(&base_fc);
+        let short_rev = if base_rev.len() == 40 && base_rev.chars().all(|c| c.is_ascii_hexdigit()) {
+            &base_rev[..12]
+        } else {
+            base_rev
+        };
+        let note = format!(
+            "`.brakecheck.toml` is changed in this diff, so its gate settings (cmd, ignore, max_mutants, fail_under, fail_on_hollow, all_tests, timeouts) were read from the base revision ({short_rev}) instead. The new values apply once merged; command-line flags still override.{parse_note}"
+        );
+        // Also on stderr: if the run fails before a report exists (say the base revision's test
+        // command no longer works), this is the only place the reason is visible.
+        eprintln!("brakecheck: note: {note}");
+        pre_warnings.push(note);
+        trusted_opts = adjusted;
+        &trusted_opts
+    } else {
+        opts
     };
 
     let repo_name = opts
@@ -1104,6 +1150,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
     let mut test_files = 0usize;
     let mut tests_audited = 0usize;
     let mut candidates = Vec::new();
+    let mut generated_skipped: Vec<String> = Vec::new();
     let mut hollow_findings = if opts.no_hollow {
         Vec::new()
     } else {
@@ -1138,6 +1185,9 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                 continue;
             }
             source_files += 1;
+            if lang::is_generated_source(&src) && !lang::is_file_suppressed(&src) {
+                generated_skipped.push(rel_path.clone());
+            }
             if lang_id == LanguageId::Rust
                 && !opts.no_hollow
                 && let Ok(mut inline_res) =
@@ -1196,6 +1246,25 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             .then(a.line.cmp(&b.line))
     });
 
+    if !generated_skipped.is_empty() {
+        let shown: Vec<&str> = generated_skipped
+            .iter()
+            .take(5)
+            .map(String::as_str)
+            .collect();
+        let more = generated_skipped.len().saturating_sub(shown.len());
+        pre_warnings.push(format!(
+            "{} changed file(s) were not mutated because their header marks them as generated code: {}{}",
+            generated_skipped.len(),
+            shown.join(", "),
+            if more > 0 {
+                format!(" (+{more} more)")
+            } else {
+                String::new()
+            }
+        ));
+    }
+
     // Assign stable keys before filtering `.brakecheck-accept.toml` so occurrence indices stay invariant.
     mutant::assign_stable_keys(&mut candidates);
 
@@ -1247,7 +1316,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             accepted_count,
             outcomes: preview_outcomes,
             hollow_findings,
-            warnings: Vec::new(),
+            warnings: pre_warnings,
             baseline_ms: 0,
             total_ms: t0.elapsed().as_millis() as u64,
             workers: opts.workers,
@@ -1276,7 +1345,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             accepted_count,
             outcomes: Vec::new(),
             hollow_findings,
-            warnings: Vec::new(),
+            warnings: pre_warnings,
             baseline_ms: 0,
             total_ms: t0.elapsed().as_millis() as u64,
             workers: opts.workers,
@@ -1307,7 +1376,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             accepted_count,
             outcomes: cached.outcomes,
             hollow_findings,
-            warnings: cached.warnings,
+            warnings: pre_warnings.into_iter().chain(cached.warnings).collect(),
             baseline_ms: cached.baseline_ms,
             total_ms: t0.elapsed().as_millis() as u64,
             workers: opts.workers,
@@ -1614,7 +1683,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         accepted_count,
         outcomes: all_outcomes,
         hollow_findings,
-        warnings: all_warnings,
+        warnings: pre_warnings.into_iter().chain(all_warnings).collect(),
         baseline_ms: total_baseline_ms,
         total_ms: t0.elapsed().as_millis() as u64,
         workers: effective_workers,

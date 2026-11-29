@@ -186,6 +186,27 @@ fn looks_like_narrowing_and(left: Node<'_>, right: Node<'_>, source: &str) -> bo
     false
 }
 
+/// True when `node` is (part of) the condition of an `if`, `while`, `do` or ternary, looking
+/// through parentheses, `!` and enclosing `&&` / `||`.
+fn is_in_condition_position(node: Node<'_>, source: &str) -> bool {
+    node.parent().is_some_and(|p| {
+        let operator = p
+            .child_by_field_name("operator")
+            .map(|o| node_text(o, source));
+        match p.kind() {
+            "parenthesized_expression" => is_in_condition_position(p, source),
+            "unary_expression" => operator == Some("!") && is_in_condition_position(p, source),
+            "binary_expression" => {
+                matches!(operator, Some("&&") | Some("||")) && is_in_condition_position(p, source)
+            }
+            "if_statement" | "while_statement" | "do_statement" | "ternary_expression" => p
+                .child_by_field_name("condition")
+                .is_some_and(|c| c.id() == node.id()),
+            _ => false,
+        }
+    })
+}
+
 pub fn collect_mutants(
     rel_path: &str,
     lang: LanguageId,
@@ -443,7 +464,11 @@ pub fn collect_mutants(
                             "&&" if !looks_like_narrowing_and(left, right, source) => {
                                 Some(("||", MutantKind::LogicFlip, Impact::High))
                             }
-                            "||" if !is_ts => Some(("&&", MutantKind::LogicFlip, Impact::High)),
+                            // TS only flips `||` where it is a condition: as a value default
+                            // (`a || fallback`) the flip mostly yields type noise, not a logic bug.
+                            "||" if !is_ts || is_in_condition_position(node, source) => {
+                                Some(("&&", MutantKind::LogicFlip, Impact::High))
+                            }
                             "+" if !is_ts && !is_string_like(left) && !is_string_like(right) => {
                                 Some(("-", MutantKind::ArithmeticFlip, Impact::Medium))
                             }
@@ -959,6 +984,50 @@ fn is_string_like_arg(node: Node<'_>) -> bool {
     matches!(node.kind(), "string" | "template_string")
 }
 
+/// Lines the diff-mode skip check must not flag: comment/string text and conditional runtime
+/// skips (`test.skip(cond, reason)`, `if (x) test.skip()`, `it.skipIf(cond)`). A literal `true`
+/// condition still counts as a skip. `None` when the file does not parse cleanly.
+pub fn skip_veto_lines(lang: LanguageId, source: &str) -> Option<BTreeSet<usize>> {
+    let mut parser = make_parser(lang).ok()?;
+    let tree = parser.parse(source, None)?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return None;
+    }
+    let mut out = crate::lang::comment_or_string_lines(root, source);
+
+    fn walk(node: Node<'_>, source: &str, out: &mut BTreeSet<usize>) {
+        if node.kind() == "call_expression"
+            && let Some(func) = node.child_by_field_name("function")
+        {
+            let fname = node_text(func, source);
+            let first_arg = node
+                .child_by_field_name("arguments")
+                .and_then(|a| a.named_child(0));
+            let constant_true = first_arg.is_some_and(|a| a.kind() == "true");
+            let conditional = match fname {
+                "test.skip" | "test.fixme" | "test.fail" => {
+                    has_enclosing_conditional(node)
+                        || first_arg.is_some_and(|a| !is_string_like_arg(a) && !constant_true)
+                }
+                "it.skipIf" | "test.skipIf" | "describe.skipIf" => {
+                    first_arg.is_some() && !constant_true
+                }
+                _ => false,
+            };
+            if conditional {
+                out.insert(node_line(node));
+            }
+        }
+        let mut c = node.walk();
+        for ch in node.children(&mut c) {
+            walk(ch, source, out);
+        }
+    }
+    walk(root, source, &mut out);
+    Some(out)
+}
+
 pub fn audit_hollow_tests(
     rel_path: &str,
     lang: LanguageId,
@@ -1086,7 +1155,26 @@ pub fn audit_hollow_tests_detailed(
                     && expect_arg_txt == first_matcher_arg
                     && is_simple_tautology_arg(expect_arg_txt);
 
-                if is_tautology {
+                // `expect(x)` with no matcher or property chain checks nothing. As a bare
+                // statement it does not count at all; when its result is kept (assigned,
+                // returned, passed on) it counts as a weak assertion at most.
+                let is_bare_expect = matcher_parts.is_empty();
+                let mut holder = node.parent();
+                while let Some(h) = holder {
+                    if matches!(h.kind(), "await_expression" | "parenthesized_expression") {
+                        holder = h.parent();
+                    } else {
+                        break;
+                    }
+                }
+                let is_bare_statement =
+                    is_bare_expect && holder.is_some_and(|h| h.kind() == "expression_statement");
+
+                if is_bare_statement {
+                    *expect_count -= 1;
+                } else if is_bare_expect {
+                    // counted above, never strong
+                } else if is_tautology {
                     *tautology_count += 1;
                 } else if base_matcher.contains("toHaveBeenCalled") {
                     *mock_only_count += 1;
@@ -1201,6 +1289,8 @@ pub fn audit_hollow_tests_detailed(
                         | "xdescribe"
                         | "fit"
                         | "fdescribe"
+                        | "Deno.test.ignore"
+                        | "Deno.test.only"
                 );
                 if is_low_placeholder || is_unconditional_skip_or_focus {
                     let args_node = node.child_by_field_name("arguments");
@@ -1276,6 +1366,8 @@ pub fn audit_hollow_tests_detailed(
                     | "it.scopedLive"
                     | "it.prop"
                     | "test.effect"
+                    | "Deno.test"
+                    | "Deno.test.only"
             ) || fname.starts_with("it.each(")
                 || fname.starts_with("test.each(")
                 || fname.starts_with("it.effect.each(");
@@ -1284,7 +1376,7 @@ pub fn audit_hollow_tests_detailed(
                 && let Some(name_arg) = args.named_child(0)
                 && let Some(body_arg) = find_test_body_arg(args)
             {
-                if !(audit_skips && matches!(fname, "it.only" | "test.only")) {
+                if !(audit_skips && matches!(fname, "it.only" | "test.only" | "Deno.test.only")) {
                     *tests_scanned += 1;
                 }
                 let test_name = node_text(name_arg, source)
@@ -1473,5 +1565,132 @@ test('resolves weak', async () => { await expect(p).resolves.toBeDefined(); });
                 |f| f.test_name == "resolves weak" && f.kind == FindingKind::WeakAssertionsOnly
             )
         );
+    }
+
+    #[test]
+    fn bare_expect_without_a_matcher_is_not_an_assertion() {
+        let src = r#"
+test('bare statement', async () => {
+  expect(page);
+});
+test('bare awaited', async () => {
+  await expect(page);
+});
+test('real matcher', () => {
+  expect(total()).toBe(3);
+});
+test('chai property', () => {
+  expect(ready()).to.be.true;
+});
+"#;
+        let lines: BTreeSet<usize> = (1..=15).collect();
+        let findings =
+            audit_hollow_tests("ui.test.ts", LanguageId::TypeScript, src, &lines).unwrap();
+        for name in ["bare statement", "bare awaited"] {
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.test_name == name && f.kind == FindingKind::ZeroAssertions),
+                "`{name}` must be zero-assertions: {findings:?}"
+            );
+        }
+        assert_eq!(findings.len(), 2, "findings: {findings:?}");
+    }
+
+    #[test]
+    fn typescript_flips_logical_or_in_conditions_but_not_value_defaults() {
+        let src = r#"
+export function allow(a: boolean, b: boolean, name?: string) {
+  const label = name || 'anon';
+  if (a || b) {
+    return label;
+  }
+  return !(a || b) ? 'x' : 'y';
+}
+export function notConditions(a: any, b: any, c: any) {
+  if (typeof (a || b) === 'string') {
+    return 1;
+  }
+  while ((a || b) === c) {
+    return 2;
+  }
+  run(a || b);
+  const neither = !(a || b);
+  if (-(a || b)) {
+    return 4;
+  }
+  return neither;
+}
+"#;
+        let lines: BTreeSet<usize> = (1..=30).collect();
+        let mutants = collect_mutants("src/allow.ts", LanguageId::TypeScript, src, &lines).unwrap();
+        let or_flips: Vec<usize> = mutants
+            .iter()
+            .filter(|m| m.kind == MutantKind::LogicFlip && m.replacement.contains("&&"))
+            .map(|m| m.line)
+            .collect();
+        assert_eq!(or_flips, vec![4, 7], "mutants: {mutants:?}");
+    }
+
+    #[test]
+    fn deno_test_bodies_are_audited() {
+        let src = r#"
+Deno.test("adds", () => {
+  add(1, 2);
+});
+Deno.test("adds for real", () => {
+  assertEquals(add(1, 2), 3);
+});
+"#;
+        let lines: BTreeSet<usize> = (1..=8).collect();
+        let findings =
+            audit_hollow_tests("math_test.ts", LanguageId::TypeScript, src, &lines).unwrap();
+        assert_eq!(findings.len(), 1, "findings: {findings:?}");
+        assert_eq!(findings[0].test_name, "adds");
+        assert_eq!(findings[0].kind, FindingKind::ZeroAssertions);
+    }
+
+    #[test]
+    fn skip_veto_covers_conditional_playwright_skips_and_comments_only() {
+        let src = r#"
+test('webkit', async ({ page, browserName }) => {
+  test.skip(browserName === 'webkit', 'flaky');
+  // test.skip('left over note', () => {});
+  expect(1).toBe(1);
+});
+test.skip('disabled', () => {});
+test('constant', () => {
+  test.skip(true, 'always');
+});
+it.skipIf(process.env.CI)('ci only', () => {});
+it.skipIf(true)('never runs', () => {});
+const banner = `
+${
+  it.skip('live code inside a template substitution', () => {})
+}
+`;
+"#;
+        let veto = skip_veto_lines(LanguageId::TypeScript, src).unwrap();
+        assert!(
+            !veto.contains(&15),
+            "code in `${{}}` is not string text: {veto:?}"
+        );
+        assert!(
+            skip_veto_lines(
+                LanguageId::TypeScript,
+                "test('x', () => { test.skip(a, 'b' "
+            )
+            .is_none(),
+            "a file that does not parse must fall back to the textual check"
+        );
+        assert!(veto.contains(&3), "conditional skip: {veto:?}");
+        assert!(veto.contains(&4), "comment: {veto:?}");
+        assert!(veto.contains(&11), "skipIf(cond): {veto:?}");
+        for unconditional in [7, 9, 12] {
+            assert!(
+                !veto.contains(&unconditional),
+                "line {unconditional}: {veto:?}"
+            );
+        }
     }
 }

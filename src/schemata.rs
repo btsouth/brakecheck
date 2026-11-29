@@ -233,6 +233,45 @@ pub fn recover_if_needed(repo_dir: &Path) -> Result<usize> {
     Ok(rep.restored)
 }
 
+/// Startup recovery for every run mode. A previous in-place run that died without restoring
+/// (SIGKILL, OOM, power loss) leaves instrumented sources in the working tree; the next run
+/// would diff, mutate and copy that text. Returns the number of files restored.
+///
+/// Fails when another run still holds the lock, or when a journaled file was edited since the
+/// crash: in both cases the tree is not safe to read or mutate.
+pub fn recover_stale_run(repo_dir: &Path) -> Result<usize> {
+    let state_dir = repo_dir.join(STATE_DIR);
+    if !state_dir.join(JOURNAL_FILE).exists() {
+        return Ok(0);
+    }
+    let lock_path = state_dir.join(LOCK_FILE);
+    if lock_path.exists() {
+        let holder = std::fs::read_to_string(&lock_path).unwrap_or_default();
+        let pid_str = holder.trim();
+        let stale = pid_str
+            .parse::<u32>()
+            .ok()
+            .map(|pid| !process_alive(pid))
+            .unwrap_or(false);
+        if !stale {
+            anyhow::bail!(
+                "another brakecheck process (pid {pid_str}) is instrumenting this repo in place; wait for it to finish (or if it crashed, run `brakecheck recover`)"
+            );
+        }
+    }
+    let rep = recover_with_mode(repo_dir, false)?;
+    if !rep.skipped.is_empty() {
+        anyhow::bail!(
+            "previous brakecheck run left externally modified file(s) ({}) with backups preserved in .brakecheck/backups; resolve them or run `brakecheck recover --force` before starting a new run",
+            rep.skipped.join(", ")
+        );
+    }
+    // The run that held this lock is gone and its files are restored.
+    let _ = std::fs::remove_file(&lock_path);
+    cleanup_state_dir_if_idle(&state_dir);
+    Ok(rep.restored)
+}
+
 pub fn recover_explicit(repo_dir: &Path, force: bool) -> Result<RecoverReport> {
     let state_dir = repo_dir.join(STATE_DIR);
     let lock_path = state_dir.join(LOCK_FILE);

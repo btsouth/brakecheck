@@ -73,6 +73,30 @@ fn is_inside_const_fn(node: Node<'_>, source: &str) -> bool {
     false
 }
 
+fn fn_is_const(func: Node<'_>, source: &str) -> bool {
+    let mut c = func.walk();
+    func.children(&mut c)
+        .any(|ch| ch.kind() == "function_modifiers" && node_text(ch, source).contains("const"))
+}
+
+/// True for a function carrying a test attribute (`#[test]`, `#[tokio::test]`, `#[rstest]`, ...).
+fn fn_has_test_attr(func: Node<'_>, source: &str) -> bool {
+    let mut prev = func.prev_sibling();
+    while let Some(sib) = prev {
+        if sib.kind() == "attribute_item" {
+            if is_rust_test_attr(node_text(sib, source)) {
+                return true;
+            }
+            prev = sib.prev_sibling();
+        } else if matches!(sib.kind(), "line_comment" | "block_comment") {
+            prev = sib.prev_sibling();
+        } else {
+            break;
+        }
+    }
+    false
+}
+
 /// True if an attribute like `#[cfg(windows)]` or `#[cfg(target_os = "macos")]` is inactive on this host.
 fn is_inactive_platform_cfg(attr: &str) -> bool {
     let compact: String = attr.chars().filter(|c| !c.is_whitespace()).collect();
@@ -262,6 +286,13 @@ pub fn collect_mutants(
             return;
         }
         if is_log_macro(node, source) || has_inactive_platform_cfg_attr(node, source) {
+            return;
+        }
+        // Test code is not a mutation target wherever it lives: any item under `#[cfg(test)]`
+        // and any `#[test]` function, not only code inside a `#[cfg(test)] mod`.
+        if node_has_cfg_test_attr(node, source)
+            || (node.kind() == "function_item" && fn_has_test_attr(node, source))
+        {
             return;
         }
 
@@ -484,6 +515,7 @@ pub fn collect_mutants(
         // Idiomatic Rust tail-expression returns inside function bodies (no `return` keyword!)
         if node.kind() == "function_item"
             && !is_inside_cfg_test_mod(node, source)
+            && !fn_is_const(node, source)
             && !is_inside_const_fn(node, source)
             && let Some(body) = node.child_by_field_name("body")
         {
@@ -883,6 +915,18 @@ fn classify_rust_ignore_attr(attr_item: Node<'_>, source: &str) -> Option<Findin
     None
 }
 
+/// Lines the diff-mode skip check must not flag: `#[ignore]` text that only appears inside a
+/// comment or string literal (test fixtures, docs). `None` when the file does not parse cleanly.
+pub fn skip_veto_lines(source: &str) -> Option<BTreeSet<usize>> {
+    let mut parser = make_parser().ok()?;
+    let tree = parser.parse(source, None)?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return None;
+    }
+    Some(crate::lang::comment_or_string_lines(root, source))
+}
+
 pub fn audit_hollow_tests(
     rel_path: &str,
     source: &str,
@@ -1126,5 +1170,82 @@ fn truly_hollow() {
         let findings = audit_hollow_tests("tests/a.rs", src, &lines).unwrap();
         assert_eq!(findings.len(), 1, "findings: {findings:?}");
         assert_eq!(findings[0].test_name, "truly_hollow");
+    }
+
+    #[test]
+    fn const_fn_literal_tail_is_not_mutated() {
+        // A mutated `const fn` body calls the non-const harness and does not compile.
+        let src = r#"
+pub const fn enabled() -> bool {
+    true
+}
+
+pub fn plain() -> bool {
+    true
+}
+"#;
+        let lines: BTreeSet<usize> = (1..=10).collect();
+        let mutants = collect_mutants("src/flags.rs", src, &lines).unwrap();
+        assert!(
+            !mutants.iter().any(|m| m.line == 3),
+            "const fn tail must not be mutated: {mutants:?}"
+        );
+        assert!(
+            mutants
+                .iter()
+                .any(|m| m.line == 7 && m.kind == MutantKind::ReturnCorrupt),
+            "ordinary fn tail must still be mutated: {mutants:?}"
+        );
+    }
+
+    #[test]
+    fn test_functions_and_cfg_test_items_outside_a_test_module_are_not_mutated() {
+        let src = r#"
+pub fn real(x: i32) -> bool {
+    setup();
+    x > 0
+}
+
+#[test]
+fn loose_test() {
+    setup();
+    assert!(real(1));
+}
+
+#[cfg(test)]
+fn test_only_helper(x: i32) -> bool {
+    setup();
+    x > 0
+}
+
+#[tokio::test]
+async fn loose_async_test() {
+    setup();
+}
+"#;
+        let lines: BTreeSet<usize> = (1..=25).collect();
+        let mutants = collect_mutants("src/lib.rs", src, &lines).unwrap();
+        assert!(
+            mutants
+                .iter()
+                .any(|m| m.line == 3 && m.kind == MutantKind::CallDelete),
+            "production code must still be mutated: {mutants:?}"
+        );
+        assert!(
+            !mutants.iter().any(|m| m.line > 5),
+            "test code outside `mod tests` must not be mutated: {mutants:?}"
+        );
+    }
+
+    #[test]
+    fn skip_veto_covers_ignore_text_in_strings_and_comments_only() {
+        let src = "const FIXTURE: &str = r#\"\n#[ignore]\n#[test]\nfn a() {}\n\"#;\n\n#[test]\n#[ignore]\nfn real() {}\n";
+        let veto = skip_veto_lines(src).unwrap();
+        assert!(veto.contains(&2), "string text: {veto:?}");
+        assert!(!veto.contains(&8), "real attribute: {veto:?}");
+        assert!(
+            skip_veto_lines("#[ignore]\nfn broken( {").is_none(),
+            "a file that does not parse must fall back to the textual check"
+        );
     }
 }

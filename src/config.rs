@@ -245,6 +245,8 @@ pub struct FileConfig {
 }
 
 impl FileConfig {
+    pub const FILENAME: &'static str = ".brakecheck.toml";
+
     pub fn load(repo_dir: &Path) -> Result<Self> {
         let path = repo_dir.join(".brakecheck.toml");
         if !path.exists() {
@@ -344,10 +346,32 @@ impl AcceptedSurvivorsFile {
     }
 }
 
+/// Verdict-relevant settings given on the command line (or by the MCP caller). They are kept
+/// apart from `.brakecheck.toml` values so the file's share can be re-read from a trusted
+/// revision without losing what the caller asked for.
+#[derive(Debug, Clone, Default)]
+pub struct GateOverrides {
+    pub cmds: Vec<String>,
+    pub max_mutants: Option<usize>,
+    pub default_max_mutants: usize,
+    pub fail_under: Option<f64>,
+    pub fail_on_hollow: bool,
+    pub all_tests: bool,
+    pub no_default_ignore: bool,
+    pub timeout_factor: Option<f64>,
+    pub min_timeout_ms: Option<u64>,
+    pub baseline_timeout_secs: Option<u64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     pub repo_dir: PathBuf,
+    /// Diff range given explicitly by the caller. `base` from the config file is `config_base`.
     pub range: Option<String>,
+    /// `base` from `.brakecheck.toml`: the branch base for auto-detection, never an override of
+    /// `--staged`, `--uncommitted` or an explicit range.
+    pub config_base: Option<String>,
+    pub gate_overrides: GateOverrides,
     pub files: Vec<String>,
     pub staged: bool,
     pub uncommitted: bool,
@@ -616,30 +640,15 @@ impl RunOptions {
             Some(w) => w,
         };
 
-        let config_range = fc.base.map(|b| {
-            if b.contains("..") {
-                b
-            } else {
-                format!("{b}...HEAD")
-            }
-        });
-
         let no_color_env = no_color_env_set();
         let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
         let use_color = !cli.no_color && !no_color_env && is_tty && cli.output.is_none();
 
-        let cmds: Vec<String> = if !cli.cmd.is_empty() {
-            for c in &cli.cmd {
-                if c.trim().is_empty() {
-                    anyhow::bail!("--cmd cannot be empty");
-                }
+        for c in &cli.cmd {
+            if c.trim().is_empty() {
+                anyhow::bail!("--cmd cannot be empty");
             }
-            cli.cmd.clone()
-        } else if !fc.cmds.is_empty() {
-            fc.cmds
-        } else {
-            fc.cmd.into_iter().collect()
-        };
+        }
 
         let isolated = if cli.in_place {
             false
@@ -651,38 +660,79 @@ impl RunOptions {
             fc.isolated.unwrap_or(true)
         };
 
-        Ok(Self {
+        let mut opts = Self {
             repo_dir: repo_root,
-            range: cli.range.clone().or(config_range),
+            range: cli.range.clone(),
+            config_base: fc.base.clone(),
+            gate_overrides: GateOverrides {
+                cmds: cli.cmd.clone(),
+                max_mutants: cli.max_mutants,
+                default_max_mutants: 40,
+                fail_under: cli.fail_under,
+                fail_on_hollow: cli.fail_on_hollow,
+                all_tests: cli.all_tests,
+                no_default_ignore: cli.no_default_ignore,
+                timeout_factor: cli.timeout_factor,
+                min_timeout_ms: cli.min_timeout_ms,
+                baseline_timeout_secs: cli.baseline_timeout_secs,
+            },
             files,
             staged: cli.staged,
             uncommitted: cli.uncommitted,
             only: cli.only.clone(),
-            max_mutants: cli.max_mutants.or(fc.max_mutants).unwrap_or(40),
+            max_mutants: 0,
             workers,
             workers_explicit,
-            fail_under: cli.fail_under.or(fc.fail_under),
-            fail_on_hollow: cli.fail_on_hollow || fc.fail_on_hollow.unwrap_or(false),
-            cmds,
-            all_tests: cli.all_tests || fc.all_tests.unwrap_or(false),
+            fail_under: None,
+            fail_on_hollow: false,
+            cmds: Vec::new(),
+            all_tests: false,
             dry_run: cli.dry_run,
-            timeout_factor: cli.timeout_factor.or(fc.timeout_factor).unwrap_or(5.0),
-            min_timeout_ms: cli.min_timeout_ms.or(fc.min_timeout_ms).unwrap_or(4000),
-            baseline_timeout_secs: cli
-                .baseline_timeout_secs
-                .or(fc.baseline_timeout_secs)
-                .unwrap_or(120),
+            timeout_factor: 0.0,
+            min_timeout_ms: 0,
+            baseline_timeout_secs: 0,
             format: cli.format,
             output_path: cli.output.clone(),
             github_annotations: cli.github_annotations,
             use_color,
             show_all: cli.all,
             isolated,
-            no_default_ignore,
+            no_default_ignore: false,
             no_cache: cli.no_cache || fc.no_cache.unwrap_or(false),
             no_hollow: cli.no_hollow,
-            ignore_globs: fc.ignore,
-        })
+            ignore_globs: Vec::new(),
+        };
+        opts.apply_gate_config(&fc);
+        Ok(opts)
+    }
+
+    /// Fill every verdict-relevant setting from `fc`, with caller overrides on top. Called once
+    /// with the working-tree config, and again with the base revision's config when the diff
+    /// under test edits `.brakecheck.toml` itself.
+    pub fn apply_gate_config(&mut self, fc: &FileConfig) {
+        let ov = &self.gate_overrides;
+        self.cmds = if !ov.cmds.is_empty() {
+            ov.cmds.clone()
+        } else if !fc.cmds.is_empty() {
+            fc.cmds.clone()
+        } else {
+            fc.cmd.clone().into_iter().collect()
+        };
+        self.max_mutants = ov
+            .max_mutants
+            .or(fc.max_mutants)
+            .unwrap_or(ov.default_max_mutants);
+        self.fail_under = ov.fail_under.or(fc.fail_under);
+        self.fail_on_hollow = ov.fail_on_hollow || fc.fail_on_hollow.unwrap_or(false);
+        self.all_tests = ov.all_tests || fc.all_tests.unwrap_or(false);
+        self.no_default_ignore = ov.no_default_ignore || fc.no_default_ignore.unwrap_or(false);
+        self.timeout_factor = ov.timeout_factor.or(fc.timeout_factor).unwrap_or(5.0);
+        self.min_timeout_ms = ov.min_timeout_ms.or(fc.min_timeout_ms).unwrap_or(4000);
+        self.baseline_timeout_secs = ov
+            .baseline_timeout_secs
+            .or(fc.baseline_timeout_secs)
+            .unwrap_or(120);
+        self.ignore_globs = fc.ignore.clone();
     }
 
     pub fn for_mcp(
@@ -710,54 +760,144 @@ impl RunOptions {
         let default_workers = std::thread::available_parallelism()
             .map(|n| n.get().saturating_sub(1).clamp(1, 6))
             .unwrap_or(4);
-        let config_range = fc.base.map(|b| {
-            if b.contains("..") {
-                b
-            } else {
-                format!("{b}...HEAD")
-            }
-        });
-
-        let cmds = if !fc.cmds.is_empty() {
-            fc.cmds
-        } else {
-            fc.cmd.into_iter().collect()
-        };
-
         let isolated = if let Some(ip) = fc.in_place {
             !ip
         } else {
             fc.isolated.unwrap_or(true)
         };
 
-        Ok(Self {
+        let mut opts = Self {
             repo_dir: repo_root,
-            range: range.or(config_range),
+            range,
+            config_base: fc.base.clone(),
+            gate_overrides: GateOverrides {
+                max_mutants,
+                default_max_mutants: 30,
+                fail_under,
+                ..GateOverrides::default()
+            },
             files,
             staged: false,
             uncommitted: false,
             only,
-            max_mutants: max_mutants.or(fc.max_mutants).unwrap_or(30),
+            max_mutants: 0,
             workers: fc.workers.unwrap_or(default_workers).max(1),
             workers_explicit: fc.workers.is_some_and(|w| w > 0),
-            fail_under: fail_under.or(fc.fail_under),
-            fail_on_hollow: fc.fail_on_hollow.unwrap_or(false),
-            cmds,
-            all_tests: fc.all_tests.unwrap_or(false),
+            fail_under: None,
+            fail_on_hollow: false,
+            cmds: Vec::new(),
+            all_tests: false,
             dry_run,
-            timeout_factor: fc.timeout_factor.unwrap_or(5.0),
-            min_timeout_ms: fc.min_timeout_ms.unwrap_or(4000),
-            baseline_timeout_secs: fc.baseline_timeout_secs.unwrap_or(120),
+            timeout_factor: 0.0,
+            min_timeout_ms: 0,
+            baseline_timeout_secs: 0,
             format: OutputFormat::Json,
             output_path: None,
             github_annotations: false,
             use_color: false,
             show_all: true,
             isolated,
-            no_default_ignore,
+            no_default_ignore: false,
             no_cache: fc.no_cache.unwrap_or(false),
             no_hollow: false,
-            ignore_globs: fc.ignore,
-        })
+            ignore_globs: Vec::new(),
+        };
+        opts.apply_gate_config(&fc);
+        Ok(opts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_options_take_gate_settings_from_the_config_file_under_caller_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join(FileConfig::FILENAME),
+            "base = \"develop\"\nfail_under = 70\nmax_mutants = 5\ncmd = \"make test\"\nignore = [\"gen/**\"]\nmin_timeout_ms = 9000\n",
+        )
+        .unwrap();
+        let dir = tmp.path().to_path_buf();
+
+        let from_file =
+            RunOptions::for_mcp(dir.clone(), None, Vec::new(), Vec::new(), None, None, true)
+                .unwrap();
+        assert_eq!(from_file.range, None, "`base` is not an explicit range");
+        assert_eq!(from_file.config_base.as_deref(), Some("develop"));
+        assert_eq!(from_file.fail_under, Some(70.0));
+        assert_eq!(from_file.max_mutants, 5);
+        assert_eq!(from_file.cmds, vec!["make test".to_string()]);
+        assert_eq!(from_file.ignore_globs, vec!["gen/**".to_string()]);
+        assert_eq!(from_file.min_timeout_ms, 9000);
+        assert_eq!(from_file.timeout_factor, 5.0);
+
+        let overridden = RunOptions::for_mcp(
+            dir,
+            None,
+            Vec::new(),
+            Vec::new(),
+            Some(12),
+            Some(90.0),
+            true,
+        )
+        .unwrap();
+        assert_eq!(overridden.max_mutants, 12);
+        assert_eq!(overridden.fail_under, Some(90.0));
+
+        // Re-reading the file's share from another revision keeps the caller's overrides.
+        let mut reapplied = overridden.clone();
+        reapplied.apply_gate_config(&FileConfig::default());
+        assert_eq!(reapplied.max_mutants, 12);
+        assert_eq!(reapplied.fail_under, Some(90.0));
+        assert!(reapplied.cmds.is_empty());
+        assert!(reapplied.ignore_globs.is_empty());
+        assert_eq!(reapplied.min_timeout_ms, 4000);
+
+        let empty = tempfile::tempdir().unwrap();
+        let defaults = RunOptions::for_mcp(
+            empty.path().to_path_buf(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(defaults.max_mutants, 30);
+        assert_eq!(defaults.fail_under, None);
+    }
+
+    #[test]
+    fn cmds_list_wins_over_single_cmd_and_cli_cmd_wins_over_both() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join(FileConfig::FILENAME),
+            "cmd = \"make unit\"\ncmds = [\"make fast\", \"make slow\"]\n",
+        )
+        .unwrap();
+        let dir = tmp.path().to_str().unwrap();
+
+        let from_file = RunOptions::from_cli(&Cli::parse_from(["brakecheck", "-C", dir])).unwrap();
+        assert_eq!(from_file.cmds, vec!["make fast", "make slow"]);
+        assert_eq!(from_file.max_mutants, 40);
+
+        let from_cli = RunOptions::from_cli(&Cli::parse_from([
+            "brakecheck",
+            "-C",
+            dir,
+            "--cmd",
+            "make mine",
+        ]))
+        .unwrap();
+        assert_eq!(from_cli.cmds, vec!["make mine"]);
+
+        let blank = RunOptions::from_cli(&Cli::parse_from(["brakecheck", "-C", dir, "--cmd", " "]));
+        assert!(
+            blank.is_err_and(|e| e.to_string().contains("--cmd cannot be empty")),
+            "a blank --cmd must be rejected"
+        );
     }
 }

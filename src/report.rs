@@ -28,6 +28,9 @@ pub struct RunReport {
     pub total_ms: u64,
     pub workers: usize,
     pub gate_passed: bool,
+    /// Why the gate failed, one entry per failing check. Empty when it passed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gate_failures: Vec<String>,
     pub fail_under: Option<f64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cache_hit: bool,
@@ -135,13 +138,54 @@ impl RunReport {
         } else {
             fail_under.map(|min| score_pct >= min).unwrap_or(true)
         };
-        let hollow_ok = if fail_on_hollow {
-            !hollow_findings
-                .iter()
-                .any(|f| f.severity == FindingSeverity::High)
-        } else {
-            true
-        };
+        let high_findings = hollow_findings
+            .iter()
+            .filter(|f| f.severity == FindingSeverity::High)
+            .count();
+        let hollow_ok = !fail_on_hollow || high_findings == 0;
+
+        // A timeout is scored as a kill, but it is weaker evidence than a failing test: on a
+        // loaded machine a mutant that would survive can simply run out of time. Say so whenever
+        // timeouts carry a real share of the score, or the gate itself.
+        if !dry_run && timed_out > 0 {
+            let strict_pct = if tested == 0 {
+                100.0
+            } else {
+                ((killed as f64 / tested as f64) * 1000.0).round() / 10.0
+            };
+            let gate_needs_timeouts = !(all_unviable || majority_unviable)
+                && fail_under.is_some_and(|min| score_pct >= min && strict_pct < min);
+            if gate_needs_timeouts || timed_out * 5 >= effective_killed {
+                let mut msg = format!(
+                    "{timed_out} of {effective_killed} kill(s) were timeouts, not failing tests. Under load a mutant that would survive can time out instead; rerun with `-j 1` or a higher `--timeout-factor` to confirm."
+                );
+                if gate_needs_timeouts && let Some(min) = fail_under {
+                    msg.push_str(&format!(
+                        " Without them the score would be {strict_pct:.1}%, below the {min:.1}% gate."
+                    ));
+                }
+                warnings.push(msg);
+            }
+        }
+
+        let mut gate_failures = Vec::new();
+        if !score_ok && let Some(min) = fail_under {
+            if all_unviable || majority_unviable {
+                gate_failures.push(format!(
+                    "{unviable} of {} mutant(s) were unviable, so the score cannot back the {min:.1}% threshold",
+                    unviable + tested
+                ));
+            } else {
+                gate_failures.push(format!(
+                    "mutation score {score_pct:.1}% is below the {min:.1}% threshold"
+                ));
+            }
+        }
+        if !hollow_ok {
+            gate_failures.push(format!(
+                "{high_findings} high-severity test-integrity finding(s) with --fail-on-hollow"
+            ));
+        }
 
         Self {
             repo,
@@ -164,6 +208,7 @@ impl RunReport {
             total_ms,
             workers,
             gate_passed: score_ok && hollow_ok,
+            gate_failures,
             fail_under,
             cache_hit,
             warnings,
@@ -360,8 +405,13 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
             } else {
                 String::new()
             };
+            let timeout_note = if report.timed_out > 0 {
+                format!(" ({} by timeout)", report.timed_out)
+            } else {
+                String::new()
+            };
             out.push_str(&format!(
-                "  {}  {} ({}/{} killed, {} survived{uncov_note}{unviable_note}{accepted_note})\n",
+                "  {}  {} ({}/{} killed{timeout_note}, {} survived{uncov_note}{unviable_note}{accepted_note})\n",
                 c_dim("score", color),
                 score_colored,
                 report.killed,
@@ -483,22 +533,25 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
         }
     }
 
-    if let Some(min) = report.fail_under {
-        if report.gate_passed {
-            out.push_str(&format!(
-                "\n{} Score {:.1}% meets gate {:.1}%.\n",
-                c_green_bold("PASS", color),
-                report.score_pct,
-                min
-            ));
+    if !report.gate_passed {
+        // Name the check that failed: a hollow-only failure used to read
+        // "score 100.0%, threshold 80.0%".
+        let reason = if report.gate_failures.is_empty() {
+            "see findings above".to_string()
         } else {
-            out.push_str(&format!(
-                "\n{} Gate failed (score {:.1}%, threshold {:.1}%).\n",
-                c_red_bold("FAIL", color),
-                report.score_pct,
-                min
-            ));
-        }
+            report.gate_failures.join("; ")
+        };
+        out.push_str(&format!(
+            "\n{} Gate failed: {reason}.\n",
+            c_red_bold("FAIL", color)
+        ));
+    } else if let Some(min) = report.fail_under {
+        out.push_str(&format!(
+            "\n{} Score {:.1}% meets gate {:.1}%.\n",
+            c_green_bold("PASS", color),
+            report.score_pct,
+            min
+        ));
     }
 
     out
@@ -555,8 +608,13 @@ pub fn render_markdown(report: &RunReport) -> String {
         } else {
             String::new()
         };
+        let timeout_str = if report.timed_out > 0 {
+            format!(" (**{}** by timeout)", report.timed_out)
+        } else {
+            String::new()
+        };
         md.push_str(&format!(
-            "`{bar}` **{}/{}** mutants killed · **{}** survived{uncov_str}{unviable_str}{accepted_str} · **{}** hollow/tampering issue(s) · **{:.2}s** (`{}`)\n\n",
+            "`{bar}` **{}/{}** mutants killed{timeout_str} · **{}** survived{uncov_str}{unviable_str}{accepted_str} · **{}** hollow/tampering issue(s) · **{:.2}s** (`{}`)\n\n",
             report.killed,
             report.tested,
             report.survived_count,
@@ -568,6 +626,13 @@ pub fn render_markdown(report: &RunReport) -> String {
 
     for w in &report.warnings {
         md.push_str(&format!("> **Warning:** {w}\n\n"));
+    }
+
+    if !report.gate_passed && !report.gate_failures.is_empty() {
+        md.push_str(&format!(
+            "**Gate failed:** {}.\n\n",
+            report.gate_failures.join("; ")
+        ));
     }
 
     if !report.survivors.is_empty() {
@@ -975,4 +1040,182 @@ pub fn render_audit_github_annotations(report: &AuditReport) -> String {
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hollow::FindingKind;
+    use crate::mutant::MutantKind;
+
+    fn outcome(id: usize, status: MutantStatus) -> MutantOutcome {
+        MutantOutcome {
+            id,
+            key: format!("{id:08x}"),
+            file: "src/app.py".to_string(),
+            line: id,
+            column: 1,
+            kind: MutantKind::GuardDelete,
+            impact: Impact::Critical,
+            original: "if x: return".to_string(),
+            replacement: "/* guard deleted */".to_string(),
+            hint: String::new(),
+            status,
+            duration_ms: 1,
+            covered: None,
+            nearest_test: None,
+        }
+    }
+
+    fn input(
+        outcomes: Vec<MutantOutcome>,
+        hollow_findings: Vec<HollowFinding>,
+        fail_under: Option<f64>,
+        fail_on_hollow: bool,
+    ) -> ReportInput {
+        ReportInput {
+            repo: "repo".to_string(),
+            diff_range: "main...HEAD".to_string(),
+            runner: "pytest".to_string(),
+            source_files: 1,
+            test_files: 1,
+            tests_audited: 1,
+            total_candidates: outcomes.len(),
+            accepted_count: 0,
+            outcomes,
+            hollow_findings,
+            warnings: Vec::new(),
+            baseline_ms: 10,
+            total_ms: 20,
+            workers: 1,
+            fail_under,
+            fail_on_hollow,
+            dry_run: false,
+            cache_hit: false,
+        }
+    }
+
+    #[test]
+    fn timeouts_are_shown_and_warned_about_instead_of_hiding_inside_kills() {
+        let outcomes = vec![
+            outcome(1, MutantStatus::Killed),
+            outcome(2, MutantStatus::Killed),
+            outcome(3, MutantStatus::Timeout),
+            outcome(4, MutantStatus::Timeout),
+            outcome(5, MutantStatus::Survived),
+        ];
+        let report = RunReport::build(input(outcomes, Vec::new(), Some(80.0), false));
+        assert_eq!(report.timed_out, 2);
+        assert_eq!(report.killed, 4, "timeouts still score as kills");
+        assert!(report.gate_passed);
+
+        let term = render_terminal(&report, false, false);
+        assert!(
+            term.contains("4/5 killed (2 by timeout)"),
+            "terminal:\n{term}"
+        );
+        assert!(
+            term.contains("PASS Score 80.0% meets gate 80.0%."),
+            "terminal:\n{term}"
+        );
+        let md = render_markdown(&report);
+        assert!(md.contains("(**2** by timeout)"), "markdown:\n{md}");
+
+        let warning = report
+            .warnings
+            .iter()
+            .find(|w| w.contains("timeouts"))
+            .unwrap_or_else(|| panic!("no timeout warning: {:?}", report.warnings));
+        assert!(warning.contains("2 of 4 kill(s)"), "{warning}");
+        // 2 real kills of 5 is 40%: the 80% gate only passes because of the timeouts.
+        assert!(warning.contains("40.0%"), "{warning}");
+        assert!(term.contains(warning.as_str()), "terminal:\n{term}");
+        assert!(md.contains(warning.as_str()), "markdown:\n{md}");
+    }
+
+    #[test]
+    fn runs_without_timeouts_say_nothing_about_them() {
+        let outcomes = vec![
+            outcome(1, MutantStatus::Killed),
+            outcome(2, MutantStatus::Survived),
+        ];
+        let report = RunReport::build(input(outcomes, Vec::new(), None, false));
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert!(!render_terminal(&report, false, false).contains("timeout"));
+        assert!(!render_markdown(&report).contains("timeout"));
+    }
+
+    #[test]
+    fn hollow_only_gate_failure_names_the_hollow_gate_not_the_score() {
+        let finding = HollowFinding {
+            file: "tests/test_app.py".to_string(),
+            line: 3,
+            test_name: "test_nothing".to_string(),
+            severity: FindingSeverity::High,
+            kind: FindingKind::ZeroAssertions,
+            detail: "Test executes code with 0 assertions.".to_string(),
+            hint: String::new(),
+        };
+        let report = RunReport::build(input(
+            vec![outcome(1, MutantStatus::Killed)],
+            vec![finding.clone()],
+            Some(80.0),
+            true,
+        ));
+        assert!(!report.gate_passed);
+        let term = render_terminal(&report, false, false);
+        assert!(
+            term.contains("FAIL Gate failed: 1 high-severity test-integrity finding(s)"),
+            "terminal:\n{term}"
+        );
+        assert!(!term.contains("threshold"), "terminal:\n{term}");
+
+        // With no --fail-under at all, a hollow failure still gets a FAIL line.
+        let report = RunReport::build(input(
+            vec![outcome(1, MutantStatus::Killed)],
+            vec![finding],
+            None,
+            true,
+        ));
+        let term = render_terminal(&report, false, false);
+        assert!(term.contains("FAIL Gate failed:"), "terminal:\n{term}");
+
+        // A score failure names the score.
+        let report = RunReport::build(input(
+            vec![
+                outcome(1, MutantStatus::Killed),
+                outcome(2, MutantStatus::Survived),
+            ],
+            Vec::new(),
+            Some(80.0),
+            true,
+        ));
+        let term = render_terminal(&report, false, false);
+        assert!(
+            term.contains("FAIL Gate failed: mutation score 50.0% is below the 80.0% threshold."),
+            "terminal:\n{term}"
+        );
+    }
+
+    #[test]
+    fn unviable_majority_failure_is_named() {
+        let outcomes = vec![
+            outcome(1, MutantStatus::Killed),
+            outcome(2, MutantStatus::CompileError),
+            outcome(3, MutantStatus::CompileError),
+        ];
+        let report = RunReport::build(input(outcomes, Vec::new(), Some(80.0), false));
+        assert!(!report.gate_passed);
+        assert_eq!(report.gate_failures.len(), 1, "{:?}", report.gate_failures);
+        assert!(
+            report.gate_failures[0].contains("2 of 3 mutant(s) were unviable"),
+            "{:?}",
+            report.gate_failures
+        );
+        let md = render_markdown(&report);
+        assert!(
+            md.contains("**Gate failed:** 2 of 3 mutant(s) were unviable"),
+            "{md}"
+        );
+    }
 }

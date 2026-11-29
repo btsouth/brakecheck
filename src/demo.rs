@@ -81,6 +81,15 @@ class TestRefunds(unittest.TestCase):
     let opts = RunOptions {
         repo_dir: root.to_path_buf(),
         range: None,
+        config_base: None,
+        gate_overrides: crate::config::GateOverrides {
+            max_mutants: Some(30),
+            default_max_mutants: 30,
+            fail_under: Some(80.0),
+            fail_on_hollow: true,
+            baseline_timeout_secs: Some(60),
+            ..Default::default()
+        },
         files: Vec::new(),
         staged: false,
         uncommitted: true,

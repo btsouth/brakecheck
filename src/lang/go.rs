@@ -305,6 +305,46 @@ pub fn collect_mutants(
     Ok(out)
 }
 
+/// Lines the diff-mode skip check must not flag: comment/string text and `Skip` calls guarded by
+/// an `if` / `switch` / `select` inside their function (`if testing.Short() { t.Skip("slow") }`).
+/// `None` when the file does not parse cleanly.
+pub fn skip_veto_lines(source: &str) -> Option<BTreeSet<usize>> {
+    let mut parser = make_parser().ok()?;
+    let tree = parser.parse(source, None)?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return None;
+    }
+    let mut out = crate::lang::comment_or_string_lines(root, source);
+
+    fn walk(node: Node<'_>, source: &str, inside_cond: bool, out: &mut BTreeSet<usize>) {
+        // A closure (subtest body) starts a fresh scope: a skip there is judged on its own.
+        let inside_cond = match node.kind() {
+            "func_literal" | "function_declaration" | "method_declaration" => false,
+            "if_statement"
+            | "expression_switch_statement"
+            | "type_switch_statement"
+            | "select_statement" => true,
+            _ => inside_cond,
+        };
+        if inside_cond
+            && node.kind() == "call_expression"
+            && let Some(f) = node.child_by_field_name("function")
+            && f.kind() == "selector_expression"
+            && let Some(field) = f.child_by_field_name("field")
+            && matches!(node_text(field, source), "Skip" | "Skipf" | "SkipNow")
+        {
+            out.insert(node_line(node));
+        }
+        let mut c = node.walk();
+        for ch in node.children(&mut c) {
+            walk(ch, source, inside_cond, out);
+        }
+    }
+    walk(root, source, false, &mut out);
+    Some(out)
+}
+
 pub fn audit_hollow_tests(
     rel_path: &str,
     source: &str,
@@ -759,6 +799,41 @@ func f() error {
             mutants
                 .iter()
                 .any(|m| m.kind == MutantKind::BranchForceFalse)
+        );
+    }
+
+    #[test]
+    fn skip_veto_covers_conditional_skips_but_not_unconditional_subtest_skips() {
+        let src = r#"package demo
+
+import "testing"
+
+func TestSlow(t *testing.T) {
+	if testing.Short() { t.Skip("slow") }
+	if got() != 1 {
+		t.Fatal("bad")
+	}
+}
+
+func TestOff(t *testing.T) {
+	t.Skip("disabled")
+}
+
+func TestSub(t *testing.T) {
+	if testing.Short() {
+		t.Run("inner", func(t *testing.T) {
+			t.Skip("always")
+		})
+	}
+}
+"#;
+        let veto = skip_veto_lines(src).unwrap();
+        assert!(veto.contains(&6), "conditional skip: {veto:?}");
+        assert!(!veto.contains(&13), "unconditional skip: {veto:?}");
+        assert!(!veto.contains(&19), "unconditional subtest skip: {veto:?}");
+        assert!(
+            skip_veto_lines("package demo\nfunc TestX(t *testing.T) { if a { t.Skip() ").is_none(),
+            "a file that does not parse must fall back to the textual check"
         );
     }
 }

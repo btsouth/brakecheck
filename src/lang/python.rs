@@ -492,6 +492,28 @@ fn is_python_swallowed_except(except_node: Node<'_>) -> bool {
     non_comment_stmts > 0 && all_noop
 }
 
+/// True when an `except` clause is bare or names a catch-all / assertion type, so a `pass`
+/// body can hide the failure the test exists to catch. `except FileNotFoundError: pass`
+/// around cleanup is not broad.
+fn is_python_broad_except(except_node: Node<'_>, source: &str) -> bool {
+    let mut cursor = except_node.walk();
+    let mut saw_type = false;
+    for ch in except_node.named_children(&mut cursor) {
+        if matches!(ch.kind(), "block" | "comment") {
+            continue;
+        }
+        saw_type = true;
+        let txt = node_text(ch, source);
+        if txt
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|tok| matches!(tok, "Exception" | "BaseException" | "AssertionError"))
+        {
+            return true;
+        }
+    }
+    !saw_type
+}
+
 fn py_node_contains_assertion(node: Node<'_>, source: &str) -> bool {
     match node.kind() {
         "assert_statement" => return true,
@@ -724,6 +746,46 @@ fn py_decorator_skip_severity(dec_node: Node<'_>, source: &str) -> Option<Findin
     None
 }
 
+/// Lines the diff-mode skip check must not flag: comment/string text and runtime skips guarded
+/// by an `if` / `try` / `match` (`if sys.platform == "win32": pytest.skip(...)`).
+/// `None` when the file does not parse cleanly.
+pub fn skip_veto_lines(source: &str) -> Option<BTreeSet<usize>> {
+    let mut parser = make_parser().ok()?;
+    let tree = parser.parse(source, None)?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return None;
+    }
+    let mut out = crate::lang::comment_or_string_lines(root, source);
+
+    fn walk(node: Node<'_>, source: &str, inside_cond: bool, out: &mut BTreeSet<usize>) {
+        // A nested function or class starts a fresh scope: a skip there is judged on its own.
+        let inside_cond = match node.kind() {
+            "function_definition" | "class_definition" | "lambda" => false,
+            "if_statement" | "try_statement" | "match_statement" => true,
+            _ => inside_cond,
+        };
+        if inside_cond
+            && node.kind() == "call"
+            && let Some(f) = node.child_by_field_name("function")
+        {
+            let ft = node_text(f, source);
+            let tail = ft.rsplit('.').next().unwrap_or(ft);
+            if matches!(ft, "pytest.skip" | "pytest.xfail")
+                || matches!(tail, "skipTest" | "SkipTest")
+            {
+                out.insert(node_line(node));
+            }
+        }
+        let mut c = node.walk();
+        for ch in node.children(&mut c) {
+            walk(ch, source, inside_cond, out);
+        }
+    }
+    walk(root, source, false, &mut out);
+    Some(out)
+}
+
 pub fn audit_hollow_tests(
     rel_path: &str,
     source: &str,
@@ -760,6 +822,7 @@ pub fn audit_hollow_tests_detailed(
         strong: &mut usize,
         tautologies: &mut usize,
         swallowed: &mut usize,
+        swallowed_cleanup: &mut usize,
         self_mocks: &mut Vec<(usize, String)>,
         skip_sev: &mut Option<FindingSeverity>,
     ) {
@@ -816,7 +879,22 @@ pub fn audit_hollow_tests_detailed(
                 }
             }
             "except_clause" if is_python_swallowed_except(node) => {
-                *swallowed += 1;
+                // A specific exception swallowed around code with no assertion in the `try`
+                // body is usually cleanup (`try: os.remove(p)` / `except FileNotFoundError: pass`).
+                // It only counts when the test proves nothing else.
+                let try_has_assertion = node
+                    .parent()
+                    .filter(|p| p.kind() == "try_statement")
+                    .and_then(|p| p.child_by_field_name("body"))
+                    .is_some_and(|body| {
+                        py_node_contains_assertion(body, source)
+                            || py_node_calls_helper(body, source, helpers)
+                    });
+                if try_has_assertion || is_python_broad_except(node, source) {
+                    *swallowed += 1;
+                } else {
+                    *swallowed_cleanup += 1;
+                }
             }
             _ => {}
         }
@@ -834,6 +912,7 @@ pub fn audit_hollow_tests_detailed(
                 strong,
                 tautologies,
                 swallowed,
+                swallowed_cleanup,
                 self_mocks,
                 skip_sev,
             );
@@ -864,6 +943,7 @@ pub fn audit_hollow_tests_detailed(
                 let mut strong = 0;
                 let mut tautologies = 0;
                 let mut swallowed = 0;
+                let mut swallowed_cleanup = 0;
                 let mut self_mocks = Vec::new();
                 let mut skip_sev: Option<FindingSeverity> = None;
 
@@ -909,9 +989,13 @@ pub fn audit_hollow_tests_detailed(
                         &mut strong,
                         &mut tautologies,
                         &mut swallowed,
+                        &mut swallowed_cleanup,
                         &mut self_mocks,
                         &mut skip_sev,
                     );
+                }
+                if strong == 0 {
+                    swallowed += swallowed_cleanup;
                 }
                 let line = node_line(node);
                 if audit_skips && let Some(sev) = skip_sev {
@@ -1102,5 +1186,109 @@ if __name__ == "__main__":
                 .any(|m| m.kind == MutantKind::EqualityFlip && m.replacement.contains("is not"))
         );
         assert!(mutants.iter().any(|m| m.kind == MutantKind::BoolFlip));
+    }
+
+    #[test]
+    fn cleanup_except_pass_is_fine_when_a_real_assertion_follows() {
+        let src = r#"
+def test_cleanup_then_assert():
+    try:
+        os.remove(tmp)
+    except FileNotFoundError:
+        pass
+    assert compute() == 5
+
+def test_broad_swallow():
+    try:
+        compute()
+    except Exception:
+        pass
+    assert compute() == 5
+
+def test_swallowed_assertion():
+    try:
+        assert compute() == 6
+    except ValueError:
+        pass
+    assert compute() == 5
+
+def test_cleanup_only():
+    try:
+        os.remove(tmp)
+    except FileNotFoundError:
+        pass
+
+def test_bare_swallow():
+    try:
+        compute()
+    except:
+        pass
+    assert compute() == 5
+
+def test_cleanup_with_comment():
+    try:
+        os.remove(tmp)
+    except FileNotFoundError:
+        # not an Exception worth failing on
+        pass
+    assert compute() == 5
+
+def test_tuple_with_catch_all():
+    try:
+        compute()
+    except (ValueError, Exception):
+        pass
+    assert compute() == 5
+
+def test_specific_name_containing_exception():
+    try:
+        os.remove(tmp)
+    except Not_Exception:
+        pass
+    assert compute() == 5
+"#;
+        let lines: BTreeSet<usize> = (1..=70).collect();
+        let findings = audit_hollow_tests("test_files.py", src, &lines).unwrap();
+        let swallowed: Vec<&str> = findings
+            .iter()
+            .filter(|f| f.kind == FindingKind::SwallowedError)
+            .map(|f| f.test_name.as_str())
+            .collect();
+        assert_eq!(
+            swallowed,
+            vec![
+                "test_broad_swallow",
+                "test_swallowed_assertion",
+                "test_cleanup_only",
+                "test_bare_swallow",
+                "test_tuple_with_catch_all"
+            ],
+            "findings: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn skip_veto_covers_conditional_skips_and_strings_only() {
+        let src = r#"
+def test_posix_only():
+    if sys.platform == "win32":
+        pytest.skip("posix only")
+    assert run() == 0
+
+def test_always_skipped():
+    pytest.skip("later")
+
+DOC = """
+pytest.skip("inside a string")
+"""
+"#;
+        let veto = skip_veto_lines(src).unwrap();
+        assert!(veto.contains(&4), "conditional skip: {veto:?}");
+        assert!(veto.contains(&11), "string text: {veto:?}");
+        assert!(!veto.contains(&8), "unconditional skip: {veto:?}");
+        assert!(
+            skip_veto_lines("def test_x(:\n    if a:\n        pytest.skip('x')\n").is_none(),
+            "a file that does not parse must fall back to the textual check"
+        );
     }
 }

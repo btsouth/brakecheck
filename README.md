@@ -206,6 +206,10 @@ baseline_timeout_secs = 120
 ignore = ["src/generated/", "**/*.stories.tsx"]
 ```
 
+`base` is the branch base used when no scope is given. It never overrides `--staged`, `--uncommitted` or an explicit range, and in a GitHub Actions pull request the PR's own base branch wins. With no scope flag, brakecheck checks the commits since the base together with any uncommitted code changes on top of them.
+
+A branch or PR diff cannot loosen its own gate. When the diff being checked (`main...HEAD`, a PR) changes `.brakecheck.toml`, the settings that decide the verdict (`cmd`, `cmds`, `ignore`, `max_mutants`, `fail_under`, `fail_on_hollow`, `all_tests`, `no_default_ignore` and the timeouts) are read from the base revision, and the report says so. The new values apply once the change is merged. Command-line flags still override, and `--staged` / `--uncommitted` runs use the file as it is on disk.
+
 ## License
 
 MIT

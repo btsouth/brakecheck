@@ -2,6 +2,20 @@
 
 All notable changes to `brakecheck` are documented here.
 
+## [Unreleased]
+
+### Soundness and reliability fixes
+- **Scope flags beat `base`:** `base` in `.brakecheck.toml` no longer overrides `--staged`, `--uncommitted` or an explicit range, so the Claude Stop hook checks the work just written. In a GitHub Actions PR the PR's own base branch wins over `base`.
+- **Dirty files no longer hide the branch:** an unrelated modified or untracked file (notes, lockfiles) no longer switches auto-scope away from the branch diff. Uncommitted code on a feature branch is checked together with the branch's commits (`main...HEAD + working tree`).
+- **A diff cannot loosen its own gate:** when a branch or PR diff changes or deletes `.brakecheck.toml`, verdict-relevant settings (`cmd`, `cmds`, `ignore`, `max_mutants`, `fail_under`, `fail_on_hollow`, `all_tests`, `no_default_ignore`, timeouts) are read from the base revision and the report says so. Command-line flags still override. Deleting the file is reported as `config-weakened`.
+- **Fewer false `test-skipped` findings in diffs:** skip markers only apply to their own language (`model.fit(X, y)` in a Python test is not Jasmine's `fit(`), and the AST of the new file overrules text matches that are conditional skips (`if testing.Short() { t.Skip() }`, Playwright `test.skip(cond, reason)`, `if x: pytest.skip()`, `it.skipIf(cond)`) or sit inside comments and strings. Unconditional skips, and conditions that are a literal `true`, are still HIGH.
+- **Generated-code headers are no longer a silent bypass:** adding `// auto-generated`, `@generated` or `Code generated ... DO NOT EDIT` to the top of an existing hand-written file is a HIGH `suppression-added` finding (MED for a new file), unless the path is a conventional generated one. Files skipped as generated are listed in the report warnings.
+- **Moved test files:** a test file renamed out of every test path (`git mv tests/model_test.py disabled/model_checks.py`) is reported as HIGH `test-deleted`.
+- **More test files recognised:** Rust `tests.rs` (including `src/foo/tests.rs`), Django `tests.py` and Deno `foo_test.ts` are audited as tests instead of mutated, `Deno.test(...)` bodies are audited, and Rust `#[test]` functions and `#[cfg(test)]` items outside a test module are no longer mutated.
+- **Timeouts are visible:** the terminal and Markdown reports show how many kills were timeouts, and warn when timeouts make up a fifth of the kills or carry the `--fail-under` gate.
+- **Crashed in-place runs recover on the next run:** every run first restores files left instrumented by a hard-killed in-place run, and stops with a clear message if another run is still active or a journaled file was edited since.
+- **Smaller fixes:** `const fn` literal tails are not mutated (the mutant could not compile); a bare `expect(x);` with no matcher is not an assertion; TypeScript gets `||` to `&&` flips in conditions; a Python `except SomeError: pass` around cleanup is not `swallowed-error` when the test has a real assertion and the `try` body has none; a failed gate names the check that failed instead of printing `score 100.0%, threshold 80.0%`; the GitHub Action writes its reports outside the workspace while running, so the second run for review comments reuses the cached result.
+
 ## [0.4.1] - 2026-11-28
 
 ### Real-World Audit Accuracy & Helper Resolution

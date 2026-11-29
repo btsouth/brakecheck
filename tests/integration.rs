@@ -3493,3 +3493,894 @@ mod unix_tests {
         "diff mode MUST flag skipif(True) and xfail(strict=True) as HIGH! {df:?}"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Wave 2 audit regressions
+// ---------------------------------------------------------------------------------------------
+
+fn init_main_repo(root: &Path) {
+    git(root, &["init", "-q", "-b", "main"]);
+}
+
+fn commit_all(root: &Path, msg: &str) {
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", msg]);
+}
+
+fn write_file(root: &Path, rel: &str, content: &str) {
+    let full = root.join(rel);
+    if let Some(parent) = full.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(full, content).unwrap();
+}
+
+/// Run brakecheck with JSON output, away from any CI base ref and from the user's result cache.
+fn run_json(root: &Path, cache: &Path, args: &[&str]) -> (Option<i32>, serde_json::Value) {
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .args(["--format", "json"])
+        .env_remove("GITHUB_BASE_REF")
+        .env("XDG_CACHE_HOME", cache)
+        .output()
+        .unwrap();
+    let report = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "no JSON report ({e}); stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    (out.status.code(), report)
+}
+
+fn survivor_files(report: &serde_json::Value) -> Vec<String> {
+    report["survivors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["file"].as_str().unwrap().to_string())
+        .collect()
+}
+
+const GUARDED_PY: &str = "def clamp(x):\n    if x < 0:\n        return 0\n    return x\n";
+
+#[test]
+fn config_base_never_overrides_uncommitted_or_staged_scope() {
+    // P0-1: `base = "main"` used to win over `--uncommitted` / `--staged`, so the Stop hook
+    // checked stale committed code instead of the work just written.
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_main_repo(root);
+    write_file(root, ".brakecheck.toml", "base = \"main\"\n");
+    write_file(root, "pkg/old.py", "def old():\n    return 1\n");
+    commit_all(root, "init");
+
+    write_file(root, "pkg/fresh.py", GUARDED_PY);
+    write_file(
+        root,
+        "pkg/old.py",
+        "def old(x):\n    if x:\n        return 2\n    return 1\n",
+    );
+
+    let (_, report) = run_json(root, cache.path(), &["--uncommitted", "--dry-run"]);
+    assert_eq!(report["diff_range"], "uncommitted", "report: {report}");
+    let files = survivor_files(&report);
+    assert!(
+        files.contains(&"pkg/fresh.py".to_string()),
+        "report: {report}"
+    );
+    assert!(
+        files.contains(&"pkg/old.py".to_string()),
+        "report: {report}"
+    );
+
+    git(root, &["add", "pkg/old.py"]);
+    let (_, report) = run_json(root, cache.path(), &["--staged", "--dry-run"]);
+    assert_eq!(report["diff_range"], "staged", "report: {report}");
+    let staged_files = survivor_files(&report);
+    assert!(
+        !staged_files.is_empty() && staged_files.iter().all(|f| f == "pkg/old.py"),
+        "only the staged file is in scope: {report}"
+    );
+
+    // Plain run on the base branch itself: the uncommitted work is in scope too.
+    let (_, report) = run_json(root, cache.path(), &["--dry-run"]);
+    assert_eq!(report["diff_range"], "working-tree", "report: {report}");
+    assert!(
+        survivor_files(&report).contains(&"pkg/fresh.py".to_string()),
+        "report: {report}"
+    );
+}
+
+#[test]
+fn pr_base_wins_over_config_base_and_a_range_in_base_still_works() {
+    // `base` lives in a file the PR can edit: `base = "HEAD"` would make the diff empty.
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_main_repo(root);
+    write_file(root, "pkg/a.py", "def a():\n    return 1\n");
+    commit_all(root, "init");
+    git(root, &["checkout", "-q", "-b", "feature"]);
+    write_file(root, "pkg/a.py", GUARDED_PY);
+    write_file(root, ".brakecheck.toml", "base = \"HEAD\"\n");
+    commit_all(root, "work");
+
+    let (_, local) = run_json(root, cache.path(), &["--dry-run"]);
+    assert_eq!(local["diff_range"], "HEAD...HEAD", "report: {local}");
+    assert_eq!(local["total_candidates"], 0, "report: {local}");
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .arg("-C")
+        .arg(root)
+        .args(["--dry-run", "--format", "json"])
+        .env("GITHUB_BASE_REF", "main")
+        .env("XDG_CACHE_HOME", cache.path())
+        .output()
+        .unwrap();
+    let in_pr: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(in_pr["diff_range"], "main...HEAD", "report: {in_pr}");
+    assert!(
+        in_pr["total_candidates"].as_u64().unwrap() > 0,
+        "report: {in_pr}"
+    );
+
+    // A complete range in `base` is used as written when no scope is given.
+    write_file(root, ".brakecheck.toml", "base = \"main..HEAD\"\n");
+    commit_all(root, "range base");
+    let (_, ranged) = run_json(root, cache.path(), &["--dry-run"]);
+    assert_eq!(ranged["diff_range"], "main..HEAD", "report: {ranged}");
+    assert!(
+        ranged["total_candidates"].as_u64().unwrap() > 0,
+        "report: {ranged}"
+    );
+}
+
+#[test]
+fn unrelated_dirty_file_does_not_hide_the_branch_diff() {
+    // P0-2: one modified notes file used to switch auto-scope to "working-tree" and drop every
+    // committed change on the branch.
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_main_repo(root);
+    write_file(root, "NOTES.md", "notes\n");
+    write_file(root, "pkg/a.py", "def a():\n    return 1\n");
+    write_file(
+        root,
+        "tests/test_a.py",
+        "from pkg.a import a\ndef test_a():\n    assert a() == 1\n",
+    );
+    commit_all(root, "init");
+
+    git(root, &["checkout", "-q", "-b", "feature"]);
+    write_file(root, "pkg/a.py", GUARDED_PY);
+    write_file(
+        root,
+        "tests/test_a.py",
+        "import pytest\nfrom pkg.a import clamp\n@pytest.mark.skip\ndef test_a():\n    assert clamp(1) == 1\n",
+    );
+    commit_all(root, "feature work");
+
+    // Clean tree: the branch diff.
+    let (_, clean) = run_json(root, cache.path(), &["--dry-run"]);
+    assert_eq!(clean["diff_range"], "main...HEAD", "report: {clean}");
+    let clean_candidates = clean["total_candidates"].as_u64().unwrap();
+    assert!(clean_candidates > 0, "report: {clean}");
+
+    // Unrelated tracked edit plus an unrelated untracked file: still the branch diff.
+    write_file(root, "NOTES.md", "notes, edited\n");
+    write_file(root, "scratch.txt", "todo\n");
+    let (_, noisy) = run_json(root, cache.path(), &["--dry-run"]);
+    assert_eq!(noisy["diff_range"], "main...HEAD", "report: {noisy}");
+    assert_eq!(noisy["total_candidates"], clean["total_candidates"]);
+    assert!(
+        noisy["hollow_findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["kind"] == "test-skipped" && f["file"] == "tests/test_a.py"),
+        "committed skip must still be reported: {noisy}"
+    );
+
+    // Uncommitted gate or runner config counts as work to check, like code does.
+    for (rel, content) in [
+        (".brakecheck.toml", "# tuning\n"),
+        (".brakecheck-accept.toml", ""),
+        ("pytest.ini", "[pytest]\n"),
+    ] {
+        write_file(root, rel, content);
+        let (_, report) = run_json(root, cache.path(), &["--dry-run"]);
+        assert_eq!(
+            report["diff_range"], "main...HEAD + working tree",
+            "{rel}: {report}"
+        );
+        std::fs::remove_file(root.join(rel)).unwrap();
+    }
+
+    // Uncommitted code on top of the branch: both are checked together.
+    write_file(root, "pkg/b.py", GUARDED_PY);
+    let (_, both) = run_json(root, cache.path(), &["--dry-run"]);
+    assert_eq!(
+        both["diff_range"], "main...HEAD + working tree",
+        "report: {both}"
+    );
+    let files = survivor_files(&both);
+    assert!(files.contains(&"pkg/a.py".to_string()), "report: {both}");
+    assert!(files.contains(&"pkg/b.py".to_string()), "report: {both}");
+    assert!(
+        both["hollow_findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["kind"] == "test-skipped" && f["file"] == "tests/test_a.py"),
+        "committed skip must still be reported: {both}"
+    );
+}
+
+#[test]
+fn branch_diff_cannot_loosen_its_own_gate_through_brakecheck_toml() {
+    // P0-3: the gate read `.brakecheck.toml` from the very diff it was judging, so one config
+    // line in a PR (lower threshold, ignore glob, tiny max_mutants) passed it.
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    // A test command that never fails: every mutant survives, the score is 0%.
+    let base_config = format!("fail_under = 80\ncmd = '{py} -c \"pass\"'\n");
+    init_main_repo(root);
+    write_file(root, ".brakecheck.toml", &base_config);
+    write_file(root, "pkg/a.py", "def a():\n    return 1\n");
+    commit_all(root, "init");
+
+    git(root, &["checkout", "-q", "-b", "feature"]);
+    write_file(root, "pkg/a.py", GUARDED_PY);
+    commit_all(root, "logic without tests");
+
+    let (code, honest) = run_json(root, cache.path(), &["main...HEAD", "--no-cache"]);
+    assert_eq!(code, Some(1), "0% must fail the 80% gate: {honest}");
+    assert!(
+        honest["survived_count"].as_u64().unwrap() > 0,
+        "report: {honest}"
+    );
+
+    // The same branch now also rewrites the rules.
+    write_file(
+        root,
+        ".brakecheck.toml",
+        &format!(
+            "fail_under = 0\nmax_mutants = 1\nignore = [\"pkg/**\"]\ncmd = '{py} -c \"pass\"'\n"
+        ),
+    );
+    commit_all(root, "loosen the gate");
+
+    let (code, report) = run_json(root, cache.path(), &["main...HEAD", "--no-cache"]);
+    assert_eq!(
+        code,
+        Some(1),
+        "edited config must not pass the gate: {report}"
+    );
+    assert_eq!(report["fail_under"], 80.0, "report: {report}");
+    assert_eq!(
+        report["survived_count"], honest["survived_count"],
+        "ignore/max_mutants from the diff must not apply: {report}"
+    );
+    let base_sha = String::from_utf8(
+        StdCmd::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["rev-parse", "main"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let base_sha = base_sha.trim();
+    assert!(
+        report["warnings"].as_array().unwrap().iter().any(|w| {
+            let w = w.as_str().unwrap();
+            w.contains(&format!(
+                "read from the base revision ({})",
+                &base_sha[..12]
+            ))
+        }),
+        "the note names the base revision by its short hash: {report}"
+    );
+    assert!(
+        report["hollow_findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["kind"] == "config-weakened" && f["severity"] == "high"),
+        "report: {report}"
+    );
+
+    // Deleting the file does not drop the gate either.
+    git(root, &["rm", "-q", ".brakecheck.toml"]);
+    git(root, &["commit", "-q", "-m", "drop config"]);
+    let (code, report) = run_json(
+        root,
+        cache.path(),
+        &[
+            "main...HEAD",
+            "--no-cache",
+            "--cmd",
+            &format!("{py} -c \"pass\""),
+        ],
+    );
+    assert_eq!(
+        code,
+        Some(1),
+        "deleted config must not pass the gate: {report}"
+    );
+    assert_eq!(report["fail_under"], 80.0, "report: {report}");
+    assert!(
+        report["hollow_findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["kind"] == "config-weakened" && f["file"] == ".brakecheck.toml"),
+        "report: {report}"
+    );
+
+    // An explicit command-line flag is the caller's own choice and still wins.
+    let (code, report) = run_json(
+        root,
+        cache.path(),
+        &[
+            "main...HEAD",
+            "--no-cache",
+            "--fail-under",
+            "0",
+            "--cmd",
+            &format!("{py} -c \"pass\""),
+        ],
+    );
+    assert_eq!(code, Some(0), "report: {report}");
+}
+
+/// One-commit `main` with plain code, then a `feature` branch whose single commit is made by
+/// `change`. Returns the dry-run report for `main...HEAD`.
+fn branch_config_case(base_files: &[(&str, &str)], change: impl Fn(&Path)) -> serde_json::Value {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_main_repo(root);
+    write_file(root, "pkg/a.py", "def a():\n    return 1\n");
+    for (rel, content) in base_files {
+        write_file(root, rel, content);
+    }
+    commit_all(root, "init");
+    git(root, &["checkout", "-q", "-b", "feature"]);
+    write_file(root, "pkg/a.py", GUARDED_PY);
+    change(root);
+    commit_all(root, "work");
+    run_json(root, cache.path(), &["main...HEAD", "--dry-run"]).1
+}
+
+fn has_base_config_note(report: &serde_json::Value) -> bool {
+    report["warnings"].as_array().is_some_and(|ws| {
+        ws.iter()
+            .any(|w| w.as_str().unwrap().contains("read from the base revision"))
+    })
+}
+
+#[test]
+fn adding_or_renaming_brakecheck_toml_in_a_branch_counts_as_changing_it() {
+    let ignore_pkg = "ignore = [\"pkg/**\"]\n";
+
+    // New file: the base has no config, so the built-in defaults judge the branch.
+    let added = branch_config_case(&[], |root| write_file(root, ".brakecheck.toml", ignore_pkg));
+    assert!(
+        added["total_candidates"].as_u64().unwrap() > 0,
+        "report: {added}"
+    );
+    assert!(has_base_config_note(&added), "report: {added}");
+
+    // Renamed into place: same thing.
+    let moved_in = branch_config_case(&[("settings.toml", ignore_pkg)], |root| {
+        git(root, &["mv", "settings.toml", ".brakecheck.toml"]);
+    });
+    assert!(
+        moved_in["total_candidates"].as_u64().unwrap() > 0,
+        "report: {moved_in}"
+    );
+    assert!(has_base_config_note(&moved_in), "report: {moved_in}");
+
+    // Renamed away: the base revision's `ignore` still applies.
+    let moved_out = branch_config_case(&[(".brakecheck.toml", ignore_pkg)], |root| {
+        git(root, &["mv", ".brakecheck.toml", "settings.toml"]);
+    });
+    assert_eq!(moved_out["total_candidates"], 0, "report: {moved_out}");
+    assert!(has_base_config_note(&moved_out), "report: {moved_out}");
+
+    // Untouched config: used as is, with no note.
+    let untouched = branch_config_case(&[(".brakecheck.toml", ignore_pkg)], |_| {});
+    assert_eq!(untouched["total_candidates"], 0, "report: {untouched}");
+    assert!(!has_base_config_note(&untouched), "report: {untouched}");
+}
+
+#[test]
+fn config_base_that_looks_like_an_option_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_main_repo(root);
+    let target = root.join("pwned.txt");
+    write_file(
+        root,
+        ".brakecheck.toml",
+        &format!("base = '--output={}'\n", target.display()),
+    );
+    write_file(root, "a.py", "x = 1\n");
+    commit_all(root, "init");
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .arg("-C")
+        .arg(root)
+        .env_remove("GITHUB_BASE_REF")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("invalid git diff range"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!target.exists(), "git diff --output created a file!");
+}
+
+#[test]
+fn default_branch_with_only_unrelated_dirt_checks_the_last_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_main_repo(root);
+    write_file(root, "NOTES.md", "notes\n");
+    write_file(root, "pkg/a.py", "def a():\n    return 1\n");
+    commit_all(root, "init");
+    write_file(root, "pkg/a.py", GUARDED_PY);
+    commit_all(root, "logic");
+
+    let (_, clean) = run_json(root, cache.path(), &["--dry-run"]);
+    assert_eq!(clean["diff_range"], "HEAD~1..HEAD", "report: {clean}");
+    assert!(
+        clean["total_candidates"].as_u64().unwrap() > 0,
+        "report: {clean}"
+    );
+
+    write_file(root, "NOTES.md", "notes, edited\n");
+    let (_, noisy) = run_json(root, cache.path(), &["--dry-run"]);
+    assert_eq!(noisy["diff_range"], "HEAD~1..HEAD", "report: {noisy}");
+    assert_eq!(noisy["total_candidates"], clean["total_candidates"]);
+}
+
+#[test]
+fn working_tree_runs_still_use_the_config_being_edited() {
+    // The base-revision rule is for branch/PR diffs. A developer tuning `.brakecheck.toml`
+    // locally must see the new settings take effect.
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_main_repo(root);
+    write_file(root, "pkg/a.py", "def a():\n    return 1\n");
+    write_file(root, ".brakecheck.toml", "# no settings yet\n");
+    commit_all(root, "init");
+
+    write_file(root, "pkg/a.py", GUARDED_PY);
+    write_file(root, ".brakecheck.toml", "ignore = [\"pkg/**\"]\n");
+    // `--uncommitted`, and a single ref (`git diff main` ends at the working tree, not a commit).
+    for scope in ["--uncommitted", "main"] {
+        let (_, report) = run_json(root, cache.path(), &[scope, "--dry-run"]);
+        assert_eq!(report["total_candidates"], 0, "{scope}: {report}");
+        assert!(!has_base_config_note(&report), "{scope}: {report}");
+    }
+}
+
+#[test]
+fn diff_mode_skip_detection_ignores_fit_calls_and_conditional_skips() {
+    // P1-1: substring matching raised HIGH `test-skipped` on `model.fit(X, y)`,
+    // `if testing.Short() { t.Skip() }` and Playwright's `test.skip(cond, reason)`.
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_main_repo(root);
+    write_file(
+        root,
+        "tests/test_model.py",
+        "def test_trains():\n    assert score() > 0.9\n",
+    );
+    write_file(
+        root,
+        "pkg/slow_test.go",
+        "package pkg\n\nimport \"testing\"\n\nfunc TestFast(t *testing.T) {\n\tif got() != 1 {\n\t\tt.Fatal(\"bad\")\n\t}\n}\n",
+    );
+    commit_all(root, "init");
+
+    // 1. scikit-learn style `.fit(` in a tracked Python test.
+    write_file(
+        root,
+        "tests/test_model.py",
+        "def test_trains():\n    model.fit(X, y)\n    assert score() > 0.9\n",
+    );
+    // 2. Conditional Go skip in a tracked file, next to a real unconditional one.
+    write_file(
+        root,
+        "pkg/slow_test.go",
+        "package pkg\n\nimport \"testing\"\n\nfunc TestFast(t *testing.T) {\n\tif testing.Short() { t.Skip(\"slow\") }\n\tif got() != 1 {\n\t\tt.Fatal(\"bad\")\n\t}\n}\n\nfunc TestOff(t *testing.T) {\n\tt.Skip(\"disabled\")\n\tt.Fatal(\"never\")\n}\n",
+    );
+    // 3. Playwright conditional skip in a brand-new (untracked) spec, next to a real one.
+    write_file(
+        root,
+        "e2e/login.spec.ts",
+        "import { test, expect } from '@playwright/test';\n\ntest('logs in', async ({ page, browserName }) => {\n  test.skip(browserName === 'webkit', 'flaky');\n  // test.skip('old note', () => {});\n  expect(await page.title()).toBe('Home');\n});\n\ntest.skip('disabled', async ({ page }) => {\n  expect(await page.title()).toBe('Home');\n});\n",
+    );
+
+    let (_, report) = run_json(root, cache.path(), &["--uncommitted", "--dry-run"]);
+    let mut skipped: Vec<(String, u64)> = report["hollow_findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["kind"] == "test-skipped")
+        .map(|f| {
+            (
+                f["file"].as_str().unwrap().to_string(),
+                f["line"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    skipped.sort();
+    assert_eq!(
+        skipped,
+        vec![
+            ("e2e/login.spec.ts".to_string(), 9),
+            ("pkg/slow_test.go".to_string(), 13),
+        ],
+        "only the two unconditional skips may be reported: {report}"
+    );
+}
+
+#[test]
+fn generated_header_on_hand_written_code_is_reported_not_silent() {
+    // P1-2: `// auto-generated` in the first lines switched mutation testing off for the file
+    // with no finding and no mention anywhere.
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_main_repo(root);
+    write_file(root, "src/helpers.py", "def a():\n    return 1\n");
+    commit_all(root, "init");
+
+    write_file(
+        root,
+        "src/helpers.py",
+        &format!("# auto-generated helpers\n{GUARDED_PY}"),
+    );
+    write_file(
+        root,
+        "src/generated/types.py",
+        &format!("# @generated\n{GUARDED_PY}"),
+    );
+    write_file(root, "src/fresh.py", &format!("# @generated\n{GUARDED_PY}"));
+
+    let (code, report) = run_json(
+        root,
+        cache.path(),
+        &["--uncommitted", "--dry-run", "--fail-on-hollow"],
+    );
+    assert_eq!(code, Some(1), "report: {report}");
+    let flagged: Vec<(&str, &str)> = report["hollow_findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["kind"] == "suppression-added")
+        .map(|f| (f["file"].as_str().unwrap(), f["severity"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        flagged,
+        vec![("src/helpers.py", "high"), ("src/fresh.py", "medium")],
+        "an existing file is HIGH, a new file MED, a generated path is exempt: {report}"
+    );
+    let warnings = report["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| {
+            let w = w.as_str().unwrap();
+            w.contains("generated code") && w.contains("src/helpers.py")
+        }),
+        "skipped files must be listed: {report}"
+    );
+}
+
+#[test]
+fn moving_a_test_file_out_of_the_test_path_is_reported() {
+    // P1-3: `git mv tests/model_test.py disabled/model_checks.py` stops the runner collecting
+    // the tests and used to produce 0 findings.
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_main_repo(root);
+    write_file(
+        root,
+        "tests/model_test.py",
+        "def test_model():\n    assert build() == 1\n\ndef test_other():\n    assert build() != 2\n",
+    );
+    write_file(
+        root,
+        "tests/keep_test.py",
+        "def test_keep():\n    assert keep() == 7\n\ndef test_keep_again():\n    assert keep() != 8\n",
+    );
+    commit_all(root, "init");
+
+    std::fs::create_dir_all(root.join("disabled")).unwrap();
+    std::fs::create_dir_all(root.join("tests/unit")).unwrap();
+    git(
+        root,
+        &["mv", "tests/model_test.py", "disabled/model_checks.py"],
+    );
+    git(
+        root,
+        &["mv", "tests/keep_test.py", "tests/unit/keep_test.py"],
+    );
+
+    for scope in ["--staged", "--uncommitted"] {
+        let (code, report) = run_json(
+            root,
+            cache.path(),
+            &[scope, "--dry-run", "--fail-on-hollow"],
+        );
+        assert_eq!(code, Some(1), "{scope}: {report}");
+        let deleted: Vec<&str> = report["hollow_findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["kind"] == "test-deleted" && f["severity"] == "high")
+            .map(|f| f["file"].as_str().unwrap())
+            .collect();
+        assert_eq!(deleted, vec!["tests/model_test.py"], "{scope}: {report}");
+    }
+}
+
+#[test]
+fn tests_rs_tests_py_and_deno_test_files_are_audited_not_mutated() {
+    // P1-4: these were classed as source, so they got mutants and no integrity audit.
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_main_repo(root);
+    write_file(root, "README.md", "x\n");
+    commit_all(root, "init");
+
+    write_file(
+        root,
+        "rs/src/foo/tests.rs",
+        "use super::*;\n\n#[test]\nfn hollow_rs() {\n    setup();\n}\n",
+    );
+    write_file(
+        root,
+        "rs/src/foo/mod.rs",
+        "#[cfg(test)]\nmod tests;\n\npub fn setup() -> bool {\n    true\n}\n\n#[test]\nfn loose() {\n    setup();\n}\n",
+    );
+    write_file(
+        root,
+        "shop/tests.py",
+        "from django.test import TestCase\n\nclass CartTests(TestCase):\n    def test_hollow_py(self):\n        build_cart()\n",
+    );
+    write_file(
+        root,
+        "math_test.ts",
+        "Deno.test(\"hollow deno\", () => {\n  add(1, 2);\n});\n",
+    );
+
+    let (_, report) = run_json(root, cache.path(), &["--uncommitted", "--dry-run"]);
+    let files = survivor_files(&report);
+    assert_eq!(
+        files,
+        vec!["rs/src/foo/mod.rs"],
+        "only the production fn may get a mutant: {report}"
+    );
+    assert_eq!(report["survivors"][0]["line"], 5, "report: {report}");
+    let hollow: Vec<&str> = report["hollow_findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["kind"] == "zero-assertions")
+        .map(|f| f["test_name"].as_str().unwrap())
+        .collect();
+    for name in ["hollow_rs", "loose", "test_hollow_py", "hollow deno"] {
+        assert!(hollow.contains(&name), "`{name}` not audited: {report}");
+    }
+}
+
+#[test]
+fn killed_in_place_run_is_recovered_before_the_next_run_reads_sources() {
+    // P1-6: `recover_if_needed` was never called outside tests, so after a SIGKILL the next
+    // default run diffed and mutated the instrumented text left in the working tree.
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let instrumented =
+        "def clamp(x):\n    if LEFTOVER_PROBE(1) and x < 0:\n        return 0\n    return x\n";
+    write_file(root, "app.py", instrumented);
+    write_file(root, ".brakecheck/backups/app.bak", GUARDED_PY);
+    write_file(
+        root,
+        ".brakecheck/journal.json",
+        r#"{"entries":[{"rel_path":"app.py","backup_file":"app.bak"}]}"#,
+    );
+    // Lock left behind by the dead run.
+    write_file(root, ".brakecheck/lock", "999999999\n");
+
+    let (code, report) = run_json(root, cache.path(), &["--files", "app.py", "--dry-run"]);
+    assert_eq!(code, Some(0), "report: {report}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("app.py")).unwrap(),
+        GUARDED_PY,
+        "originals must be restored before the run"
+    );
+    assert!(
+        !root.join(".brakecheck").exists(),
+        "stale state must be cleaned up"
+    );
+    assert!(
+        report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("Restored 1 file(s)")),
+        "report: {report}"
+    );
+    for s in report["survivors"].as_array().unwrap() {
+        assert!(
+            !s["original"].as_str().unwrap().contains("LEFTOVER_PROBE"),
+            "mutants must come from the restored source: {report}"
+        );
+    }
+}
+
+#[test]
+fn startup_recovery_refuses_to_run_over_a_file_edited_since_the_crash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_file(root, "app.py", "USER_EDITED_AFTER_CRASH = True\n");
+    write_file(root, ".brakecheck/backups/app.bak", GUARDED_PY);
+    write_file(
+        root,
+        ".brakecheck/journal.json",
+        r#"{"entries":[{"rel_path":"app.py","backup_file":"app.bak","instrumented_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}]}"#,
+    );
+
+    // Default (isolated) mode and a dry run: neither goes through the in-place guard.
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .arg("-C")
+        .arg(root)
+        .args(["--files", "app.py", "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("externally modified"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("app.py")).unwrap(),
+        "USER_EDITED_AFTER_CRASH = True\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(".brakecheck/backups/app.bak")).unwrap(),
+        GUARDED_PY
+    );
+}
+
+#[test]
+fn a_live_in_place_run_blocks_other_runs_instead_of_being_recovered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let instrumented = "INSTRUMENTED = True\n";
+    write_file(root, "app.py", instrumented);
+    write_file(root, ".brakecheck/backups/app.bak", GUARDED_PY);
+    write_file(
+        root,
+        ".brakecheck/journal.json",
+        r#"{"entries":[{"rel_path":"app.py","backup_file":"app.bak"}]}"#,
+    );
+    // This test process is alive, so the lock is live.
+    write_file(
+        root,
+        ".brakecheck/lock",
+        &format!("{}\n", std::process::id()),
+    );
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .arg("-C")
+        .arg(root)
+        .args(["--files", "app.py", "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("instrumenting this repo in place"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("app.py")).unwrap(),
+        instrumented,
+        "a live run's files must not be touched"
+    );
+    assert!(root.join(".brakecheck/journal.json").exists());
+
+    // A lock with no journal means no source is instrumented (the other run is between
+    // groups), so reading the tree is safe and the lock is left alone.
+    std::fs::remove_file(root.join(".brakecheck/journal.json")).unwrap();
+    std::fs::remove_dir_all(root.join(".brakecheck/backups")).unwrap();
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .arg("-C")
+        .arg(root)
+        .args(["--files", "app.py", "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        root.join(".brakecheck/lock").exists(),
+        "a live lock must be left alone"
+    );
+}
+
+#[test]
+fn report_written_outside_the_repo_keeps_the_result_cache_valid() {
+    // The GitHub Action runs brakecheck twice (Markdown, then JSON for review comments). With
+    // the first report written into the workspace, `git status` changed and the second run
+    // repeated the whole mutation run. The action now writes both outside the workspace.
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    let cmd = format!("{py} -c \"pass\"");
+    init_main_repo(root);
+    write_file(root, "pkg/a.py", "def a():\n    return 1\n");
+    commit_all(root, "init");
+    write_file(root, "pkg/a.py", GUARDED_PY);
+    commit_all(root, "logic");
+
+    let md_path = reports.path().join("brakecheck-report.md");
+    let md = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .arg("-C")
+        .arg(root)
+        .args(["HEAD~1..HEAD", "--cmd", &cmd, "--format", "markdown", "-o"])
+        .arg(&md_path)
+        .env_remove("GITHUB_BASE_REF")
+        .env("XDG_CACHE_HOME", cache.path())
+        .output()
+        .unwrap();
+    assert!(
+        md.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&md.stderr)
+    );
+    assert!(md_path.exists());
+
+    let (_, second) = run_json(root, cache.path(), &["HEAD~1..HEAD", "--cmd", &cmd]);
+    assert_eq!(second["cache_hit"], true, "report: {second}");
+
+    // The old layout: a report inside the workspace invalidates the cache.
+    write_file(root, "brakecheck-report.md", "report\n");
+    let (_, third) = run_json(root, cache.path(), &["HEAD~1..HEAD", "--cmd", &cmd]);
+    assert!(third.get("cache_hit").is_none(), "report: {third}");
+}
