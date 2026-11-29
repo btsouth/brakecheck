@@ -1088,8 +1088,6 @@ fn ts_const_truth(node: Node<'_>, source: &str) -> Option<bool> {
     }
 }
 
-/// True when `node` only runs on some executions of its function: under an `if` / ternary /
-/// `switch` whose condition is not a constant truth. `if (true) test.skip()` is unconditional.
 /// Modules whose `expect` is the Jest-style one (`expect(x).toBe(y)`).
 const JEST_STYLE_EXPECT_MODULES: &[&str] = &[
     "@jest/globals",
@@ -1108,7 +1106,7 @@ const JEST_STYLE_EXPECT_MODULES: &[&str] = &[
 fn file_uses_jest_style_expect(root: Node<'_>, source: &str) -> bool {
     fn module_name(node: Node<'_>, source: &str) -> Option<String> {
         let t = node_text(node, source);
-        (t.len() >= 2).then(|| t[1..t.len() - 1].to_string())
+        t.get(1..t.len().saturating_sub(1)).map(str::to_string)
     }
     fn binds_expect(n: Node<'_>, source: &str) -> bool {
         match n.kind() {
@@ -1176,6 +1174,8 @@ fn file_uses_jest_style_expect(root: Node<'_>, source: &str) -> bool {
     !foreign(root, source)
 }
 
+/// True when `node` only runs on some executions of its function: under an `if` / ternary /
+/// `switch` whose condition is not a constant truth. `if (true) test.skip()` is unconditional.
 fn has_enclosing_conditional(node: Node<'_>, source: &str) -> bool {
     let mut child = node;
     let mut case: Option<Node<'_>> = None;
@@ -1932,6 +1932,14 @@ const expect = makeExpect();
 test("local value", () => { expect(ready()); });
 "#,
             r#"
+function expect(value) { if (!value) throw new Error("falsy"); }
+test("local function, one arg", () => { expect(ready()); });
+"#,
+            r#"
+class expect { constructor(v) { if (!v) throw new Error("falsy"); } }
+test("local class", () => { expect(ready()); });
+"#,
+            r#"
 test("two args, no import", () => { expect(sum(1, 2) === 3, "sum"); });
 "#,
         ];
@@ -1948,6 +1956,7 @@ test("two args, no import", () => { expect(sum(1, 2) === 3, "sum"); });
             "import { expect, test } from 'vitest';\ntest('vitest', () => {\n  expect(ready());\n});\n",
             "import { expect } from '@playwright/test';\ntest('pw', async () => {\n  await expect(page).not;\n});\n",
             "const { expect } = require('@jest/globals');\ntest('jest require', () => {\n  expect(total()).toBe;\n});\n",
+            "import { render } from './render';\ntest('other import', () => {\n  expect(render());\n});\n",
             "import expect from 'expect';\ntest('expect pkg', () => {\n  (expect(ready()));\n});\n",
         ];
         for src in sources {
@@ -2139,6 +2148,7 @@ test('true switch, later case', () => {
             ("1 !== 1", Some(false)),
             ("1 != 2", Some(true)),
             ("'a' === 'a'", Some(true)),
+            ("'' === ''", Some(true)),
             ("'a' === 'b'", Some(false)),
             ("'a' !== 'b'", Some(true)),
             ("\"a\" === 'a'", Some(true)),
