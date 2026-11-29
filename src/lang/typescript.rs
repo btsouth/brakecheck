@@ -186,6 +186,29 @@ fn looks_like_narrowing_and(left: Node<'_>, right: Node<'_>, source: &str) -> bo
     false
 }
 
+/// The `||` mirror of `looks_like_narrowing_and`: `!user || !user.active` guards `user`, and
+/// flipping it to `&&` reads `user.active` where `user` is known to be missing, which a
+/// type-checked runner rejects at compile time instead of a test catching it.
+fn looks_like_narrowing_or(left: Node<'_>, right: Node<'_>, source: &str) -> bool {
+    let l = node_text(left, source).trim();
+    let guarded = if let Some(rest) = l.strip_prefix('!') {
+        rest.trim()
+    } else {
+        [" == null", " === null", " === undefined", " == undefined"]
+            .iter()
+            .find_map(|suffix| l.strip_suffix(suffix))
+            .map(str::trim)
+            .unwrap_or("")
+    };
+    if guarded.is_empty() || guarded.starts_with('!') {
+        return false;
+    }
+    let r = node_text(right, source);
+    r.contains(&format!("{guarded}."))
+        || r.contains(&format!("{guarded}["))
+        || r.contains(&format!("{guarded}("))
+}
+
 /// True when `node` is (part of) the condition of an `if`, `while`, `do` or ternary, looking
 /// through parentheses, `!` and enclosing `&&` / `||`.
 fn is_in_condition_position(node: Node<'_>, source: &str) -> bool {
@@ -523,8 +546,9 @@ pub fn collect_mutants(
                             // TS only flips `||` where it is a condition: as a value default
                             // (`a || fallback`) the flip mostly yields type noise, not a logic bug.
                             "||" if !is_ts
-                                || is_in_condition_position(node, source)
-                                || is_boolean_return_or(node, source) =>
+                                || ((is_in_condition_position(node, source)
+                                    || is_boolean_return_or(node, source))
+                                    && !looks_like_narrowing_or(left, right, source)) =>
                             {
                                 Some(("&&", MutantKind::LogicFlip, Impact::High))
                             }
@@ -1624,5 +1648,47 @@ export function nested(a: { name: string }) {
             .map(|m| m.line)
             .collect();
         assert_eq!(or_flips, vec![3, 5], "mutants: {mutants:?}");
+    }
+
+    #[test]
+    fn typescript_does_not_flip_a_narrowing_or() {
+        let src = r#"
+export function check(user?: User, a?: Item, list?: string[]) {
+  if (!user || !user.active) {
+    return 1;
+  }
+  if (a == null || a.count > 2) {
+    return 2;
+  }
+  if (!list || list[0] === 'x') {
+    return 3;
+  }
+  if (!ready || !done) {
+    return 4;
+  }
+  return 0;
+}
+"#;
+        let lines: BTreeSet<usize> = (1..=20).collect();
+        let mutants = collect_mutants("src/check.ts", LanguageId::TypeScript, src, &lines).unwrap();
+        let or_flips: Vec<usize> = mutants
+            .iter()
+            .filter(|m| m.kind == MutantKind::LogicFlip && m.replacement.contains("&&"))
+            .map(|m| m.line)
+            .collect();
+        assert_eq!(
+            or_flips,
+            vec![12],
+            "only the non-narrowing `||` flips: {mutants:?}"
+        );
+        // Plain JS keeps flipping it: the mutant fails at run time there and a test kills it.
+        let js_src = src.replace("user?: User, a?: Item, list?: string[]", "user, a, list");
+        let js = collect_mutants("src/check.js", LanguageId::JavaScript, &js_src, &lines).unwrap();
+        assert_eq!(
+            js.iter()
+                .filter(|m| m.kind == MutantKind::LogicFlip && m.replacement.contains("&&"))
+                .count(),
+            4
+        );
     }
 }
