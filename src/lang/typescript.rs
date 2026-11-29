@@ -685,6 +685,16 @@ fn is_direct_assert_call(fn_txt: &str, imported_bindings: &BTreeSet<String>) -> 
         || fn_txt.contains(".should")
 }
 
+/// A Jest/Vitest matcher or modifier name: `not`, `resolves`, `rejects`, or `to` followed by an
+/// uppercase letter (`toBe`, `toEqual`). Left uncalled at the end of a chain, it checks nothing.
+fn is_jest_chain_word(part: &str) -> bool {
+    matches!(part, "not" | "resolves" | "rejects")
+        || part
+            .strip_prefix("to")
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(|c| c.is_ascii_uppercase())
+}
+
 fn is_weak_matcher(base_matcher: &str, matcher_has_args: bool) -> bool {
     match base_matcher {
         "toBeDefined" | "toBeTruthy" | "toBeFalsy" => true,
@@ -934,25 +944,216 @@ fn is_ts_self_mock_specifier(rel_path: &str, subject_stem: &str, specifier: &str
     false
 }
 
-fn has_enclosing_conditional(node: Node<'_>) -> bool {
+fn ts_number_value(text: &str) -> Option<f64> {
+    let t = text.replace('_', "").to_ascii_lowercase();
+    let t = t.trim_end_matches('n');
+    if let Some(h) = t.strip_prefix("0x") {
+        u128::from_str_radix(h, 16).ok().map(|v| v as f64)
+    } else if let Some(o) = t.strip_prefix("0o") {
+        u128::from_str_radix(o, 8).ok().map(|v| v as f64)
+    } else if let Some(b) = t.strip_prefix("0b") {
+        u128::from_str_radix(b, 2).ok().map(|v| v as f64)
+    } else {
+        t.parse::<f64>().ok()
+    }
+}
+
+/// A literal operand whose value is known without running anything.
+#[derive(Debug, Clone, PartialEq)]
+enum JsLit {
+    Num(f64),
+    Str(String),
+    Bool(bool),
+    Null,
+    Undefined,
+}
+
+fn ts_literal(node: Node<'_>, source: &str) -> Option<JsLit> {
+    match node.kind() {
+        "number" => ts_number_value(node_text(node, source)).map(JsLit::Num),
+        "true" => Some(JsLit::Bool(true)),
+        "false" => Some(JsLit::Bool(false)),
+        "null" => Some(JsLit::Null),
+        "undefined" => Some(JsLit::Undefined),
+        // Plain quoted text only; escapes could spell one value two ways.
+        "string" => {
+            let t = node_text(node, source);
+            (t.len() >= 2 && !t.contains('\\')).then(|| JsLit::Str(t[1..t.len() - 1].to_string()))
+        }
+        "parenthesized_expression" => ts_literal(node.named_child(0)?, source),
+        "unary_expression" => {
+            let op = node_text(node.child_by_field_name("operator")?, source);
+            match (
+                op,
+                ts_literal(node.child_by_field_name("argument")?, source)?,
+            ) {
+                ("-", JsLit::Num(v)) => Some(JsLit::Num(-v)),
+                ("+", JsLit::Num(v)) => Some(JsLit::Num(v)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Truth value of a constant JS expression (`true`, `1`, `!0`, `'x'`, `1 === 1`), or `None`
+/// when it depends on anything at run time.
+fn ts_const_truth(node: Node<'_>, source: &str) -> Option<bool> {
+    match node.kind() {
+        "true" | "object" | "array" | "regex" => Some(true),
+        "false" | "null" | "undefined" => Some(false),
+        "number" => ts_number_value(node_text(node, source)).map(|v| v != 0.0 && !v.is_nan()),
+        "string" => Some(node_text(node, source).len() > 2),
+        "template_string" => {
+            let mut c = node.walk();
+            if node
+                .named_children(&mut c)
+                .any(|n| n.kind() == "template_substitution")
+            {
+                return None;
+            }
+            Some(node_text(node, source).len() > 2)
+        }
+        "parenthesized_expression" => node
+            .named_child(0)
+            .and_then(|inner| ts_const_truth(inner, source)),
+        "unary_expression" => {
+            let op = node_text(node.child_by_field_name("operator")?, source);
+            let arg = node.child_by_field_name("argument")?;
+            match op {
+                "!" => ts_const_truth(arg, source).map(|v| !v),
+                "void" => Some(false),
+                // `-1` is as truthy as `1`.
+                "-" | "+" => match ts_literal(node, source)? {
+                    JsLit::Num(v) => Some(v != 0.0 && !v.is_nan()),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        "binary_expression" => {
+            let left = node.child_by_field_name("left")?;
+            let right = node.child_by_field_name("right")?;
+            let op = node_text(node.child_by_field_name("operator")?, source);
+            match op {
+                "&&" | "||" => {
+                    let l = ts_const_truth(left, source);
+                    match (op, l) {
+                        ("&&", Some(false)) | ("||", Some(true)) => l,
+                        (_, Some(_)) => ts_const_truth(right, source),
+                        _ => None,
+                    }
+                }
+                "===" | "==" | "!==" | "!=" | "<" | "<=" | ">" | ">=" => {
+                    use std::cmp::Ordering;
+                    let (l, r) = (ts_literal(left, source)?, ts_literal(right, source)?);
+                    let ord = match (&l, &r) {
+                        (JsLit::Num(a), JsLit::Num(b)) => a.partial_cmp(b),
+                        (JsLit::Str(a), JsLit::Str(b)) => Some(a.cmp(b)),
+                        (JsLit::Bool(a), JsLit::Bool(b)) => Some(a.cmp(b)),
+                        _ if l == r => Some(Ordering::Equal),
+                        _ => None,
+                    };
+                    match op {
+                        "===" | "==" | "!==" | "!=" => {
+                            // Only literals of one kind are decided (`1 == "1"` is not).
+                            if std::mem::discriminant(&l) != std::mem::discriminant(&r) {
+                                return None;
+                            }
+                            // `NaN` compares unequal to everything.
+                            let equal = ord == Some(Ordering::Equal);
+                            Some(if op.starts_with('!') { !equal } else { equal })
+                        }
+                        _ => {
+                            if !matches!(
+                                (&l, &r),
+                                (JsLit::Num(_), JsLit::Num(_)) | (JsLit::Str(_), JsLit::Str(_))
+                            ) {
+                                return None;
+                            }
+                            let o = ord?;
+                            Some(match op {
+                                "<" => o == Ordering::Less,
+                                "<=" => o != Ordering::Greater,
+                                ">" => o == Ordering::Greater,
+                                _ => o != Ordering::Less,
+                            })
+                        }
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// True when `node` only runs on some executions of its function: under an `if` / ternary /
+/// `switch` whose condition is not a constant truth. `if (true) test.skip()` is unconditional.
+fn has_enclosing_conditional(node: Node<'_>, source: &str) -> bool {
+    let mut child = node;
+    let mut case: Option<Node<'_>> = None;
     let mut cur = node.parent();
     while let Some(p) = cur {
-        if matches!(
-            p.kind(),
-            "if_statement" | "ternary_expression" | "switch_statement"
-        ) {
-            return true;
+        match p.kind() {
+            "if_statement" | "ternary_expression" => {
+                let cond = p.child_by_field_name("condition");
+                let in_cond = cond.is_some_and(|c| c.id() == child.id());
+                let in_consequence = p
+                    .child_by_field_name("consequence")
+                    .is_some_and(|c| c.id() == child.id());
+                let always =
+                    in_consequence && cond.and_then(|c| ts_const_truth(c, source)) == Some(true);
+                if !in_cond && !always {
+                    return true;
+                }
+            }
+            "switch_case" | "switch_default" => case = Some(p),
+            "switch_statement" => {
+                let always = case.is_some_and(|c| ts_switch_case_always_runs(p, c, source));
+                if !always {
+                    return true;
+                }
+            }
+            // Stop walking up once we hit a function boundary (test callback).
+            "arrow_function" | "function_expression" | "function_declaration" => break,
+            _ => {}
         }
-        // Stop walking up once we hit a function boundary (test callback).
-        if matches!(
-            p.kind(),
-            "arrow_function" | "function_expression" | "function_declaration"
-        ) {
-            break;
-        }
+        child = p;
         cur = p.parent();
     }
     false
+}
+
+/// `switch (x) { default: ... }` with no other case, or the first case of `switch (true)` when
+/// it is `case true:`: the case body always runs.
+fn ts_switch_case_always_runs(switch: Node<'_>, case: Node<'_>, source: &str) -> bool {
+    let Some(body) = switch.child_by_field_name("body") else {
+        return false;
+    };
+    let mut c = body.walk();
+    let cases: Vec<Node<'_>> = body
+        .named_children(&mut c)
+        .filter(|n| matches!(n.kind(), "switch_case" | "switch_default"))
+        .collect();
+    if case.kind() == "switch_default" {
+        return cases.iter().all(|n| n.kind() == "switch_default");
+    }
+    let first = cases.first().is_some_and(|f| f.id() == case.id());
+    let value = switch
+        .child_by_field_name("value")
+        .map(|v| {
+            if v.kind() == "parenthesized_expression" {
+                v.named_child(0).unwrap_or(v)
+            } else {
+                v
+            }
+        })
+        .map(|v| node_text(v, source).trim().to_string());
+    let case_value = case
+        .child_by_field_name("value")
+        .map(|v| node_text(v, source).trim().to_string());
+    first && value.is_some() && value == case_value && value.as_deref() == Some("true")
 }
 
 fn is_string_like_arg(node: Node<'_>) -> bool {
@@ -1051,22 +1252,40 @@ pub fn audit_hollow_tests_detailed(
 
                 let mut matcher_parts: Vec<&str> = Vec::new();
                 let mut outer_call: Option<Node<'_>> = None;
+                // Outermost node of the `expect(...).a.b` chain (the call, or its last member).
+                let mut chain_top = node;
                 let mut cur = node.parent();
                 while let Some(p) = cur {
-                    if p.kind() == "member_expression" {
+                    if p.kind() == "member_expression"
+                        && p.child_by_field_name("object")
+                            .is_some_and(|o| o.id() == chain_top.id())
+                    {
                         if let Some(prop) = p.child_by_field_name("property") {
                             matcher_parts.push(node_text(prop, source));
                         }
+                        chain_top = p;
                         if let Some(gp) = p.parent()
                             && gp.kind() == "call_expression"
+                            && gp
+                                .child_by_field_name("function")
+                                .is_some_and(|f| f.id() == p.id())
                         {
                             outer_call = Some(gp);
+                            chain_top = gp;
                         }
                         cur = p.parent();
                     } else {
                         break;
                     }
                 }
+                // A Jest/Vitest matcher chain that is never called (`expect(x).not;`,
+                // `expect(x).toBe;`, `expect(p).resolves;`) checks nothing. Any other property
+                // ending is a Chai-style terminal that asserts on access (`.to.be.true`,
+                // sinon-chai `.calledOnce`, chai-as-promised `.rejected`, `.frozen`).
+                let uncalled_non_terminal = outer_call.is_none()
+                    && matcher_parts
+                        .last()
+                        .is_some_and(|last| is_jest_chain_word(last));
                 let base_matcher = matcher_parts
                     .iter()
                     .copied()
@@ -1086,7 +1305,26 @@ pub fn audit_hollow_tests_detailed(
                     && expect_arg_txt == first_matcher_arg
                     && is_simple_tautology_arg(expect_arg_txt);
 
-                if is_tautology {
+                // `expect(x)` with no matcher or property chain checks nothing. As a bare
+                // statement it does not count at all; when its result is kept (assigned,
+                // returned, passed on) it counts as a weak assertion at most.
+                let is_bare_expect = matcher_parts.is_empty() || uncalled_non_terminal;
+                let mut holder = chain_top.parent();
+                while let Some(h) = holder {
+                    if matches!(h.kind(), "await_expression" | "parenthesized_expression") {
+                        holder = h.parent();
+                    } else {
+                        break;
+                    }
+                }
+                let is_bare_statement =
+                    is_bare_expect && holder.is_some_and(|h| h.kind() == "expression_statement");
+
+                if is_bare_statement {
+                    *expect_count -= 1;
+                } else if is_bare_expect {
+                    // counted above, never strong
+                } else if is_tautology {
                     *tautology_count += 1;
                 } else if base_matcher.contains("toHaveBeenCalled") {
                     *mock_only_count += 1;
@@ -1211,8 +1449,11 @@ pub fn audit_hollow_tests_detailed(
                     // declaring a skipped test (first arg is a string test name) or unconditional 0-arg call.
                     let is_playwright_conditional =
                         matches!(fname, "test.skip" | "test.fixme" | "test.fail")
-                            && (has_enclosing_conditional(node)
-                                || first_arg.is_some_and(|a| !is_string_like_arg(a)));
+                            && (has_enclosing_conditional(node, source)
+                                || first_arg.is_some_and(|a| {
+                                    !is_string_like_arg(a)
+                                        && ts_const_truth(a, source) != Some(true)
+                                }));
 
                     if !is_playwright_conditional {
                         *tests_scanned += 1;
@@ -1473,5 +1714,301 @@ test('resolves weak', async () => { await expect(p).resolves.toBeDefined(); });
                 |f| f.test_name == "resolves weak" && f.kind == FindingKind::WeakAssertionsOnly
             )
         );
+    }
+
+    #[test]
+    fn bare_expect_without_a_matcher_is_not_an_assertion() {
+        let src = r#"
+test('bare statement', async () => {
+  expect(page);
+});
+test('bare awaited', async () => {
+  await expect(page);
+});
+test('real matcher', () => {
+  expect(total()).toBe(3);
+});
+test('chai property', () => {
+  expect(ready()).to.be.true;
+});
+"#;
+        let lines: BTreeSet<usize> = (1..=15).collect();
+        let findings =
+            audit_hollow_tests("ui.test.ts", LanguageId::TypeScript, src, &lines).unwrap();
+        for name in ["bare statement", "bare awaited"] {
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.test_name == name && f.kind == FindingKind::ZeroAssertions),
+                "`{name}` must be zero-assertions: {findings:?}"
+            );
+        }
+        assert_eq!(findings.len(), 2, "findings: {findings:?}");
+    }
+
+    #[test]
+    fn uncalled_matcher_chain_is_not_an_assertion() {
+        let src = r#"
+test('not only', () => {
+  expect(total()).not;
+});
+test('matcher never called', () => {
+  expect(total()).toBe;
+});
+test('resolves never called', async () => {
+  await expect(load()).resolves;
+});
+test('chai ok', () => {
+  expect(ready()).to.be.ok;
+});
+test('chai empty', () => {
+  expect(list()).to.be.empty;
+});
+test('sinon-chai called once', () => {
+  expect(spy).to.have.been.calledOnce;
+});
+test('chai-as-promised rejected', async () => {
+  await expect(load()).to.be.rejected;
+});
+test('chai frozen', () => {
+  expect(config()).to.be.frozen;
+});
+test('negated jest matcher never called', () => {
+  expect(total()).not.toEqual;
+});
+"#;
+        let lines: BTreeSet<usize> = (1..=40).collect();
+        let findings =
+            audit_hollow_tests("ui.test.ts", LanguageId::TypeScript, src, &lines).unwrap();
+        let mut zero: Vec<&str> = findings
+            .iter()
+            .filter(|f| f.kind == FindingKind::ZeroAssertions)
+            .map(|f| f.test_name.as_str())
+            .collect();
+        zero.sort();
+        assert_eq!(
+            zero,
+            vec![
+                "matcher never called",
+                "negated jest matcher never called",
+                "not only",
+                "resolves never called"
+            ],
+            "findings: {findings:?}"
+        );
+        assert_eq!(findings.len(), 4, "findings: {findings:?}");
+    }
+
+    const TS_CONSTANT_SKIPS: &str = r#"
+test('one', () => {
+  test.skip(1);
+});
+test('not zero', () => {
+  test.skip(!0);
+});
+test('not false', () => {
+  test.skip(!false, 'always');
+});
+test('if true', () => {
+  if (true) {
+    test.skip();
+  }
+});
+test('if string', () => {
+  if ('x') test.skip();
+});
+test('switch true', () => {
+  switch (true) {
+    case true:
+      test.skip();
+  }
+});
+test('lone default', () => {
+  switch (mode) {
+    default:
+      test.skip();
+  }
+});
+test('minus one', () => {
+  test.skip(-1);
+});
+test('literal compare', () => {
+  if (2 > 1) test.skip();
+});
+test('strings differ', () => {
+  if ("a" !== "b") test.skip();
+});
+"#;
+
+    const TS_REAL_SKIPS: &str = r#"
+test('ci', () => {
+  test.skip(!isCI, 'local only');
+});
+test('if cond', () => {
+  if (browserName === 'webkit') test.skip();
+});
+test('else branch', () => {
+  if (true) {
+  } else {
+    test.skip();
+  }
+});
+test('case', () => {
+  switch (mode) {
+    case 'slow':
+      test.skip();
+  }
+});
+test('never', () => {
+  test.skip(false);
+});
+test('minus zero', () => {
+  test.skip(-0);
+});
+test('false compare', () => {
+  if (1 > 2 || 'a' === 'b') test.skip();
+});
+test('variable compare', () => {
+  if (retries > 1) test.skip();
+});
+test('template', () => {
+  if (`${name}`) test.skip();
+});
+test('tagged case', () => {
+  switch (x) {
+    case x:
+      test.skip();
+  }
+});
+test('true switch, runtime case', () => {
+  switch (true) {
+    case ready:
+      test.skip();
+  }
+});
+test('true switch, later case', () => {
+  switch (true) {
+    case slow:
+      break;
+    case true:
+      test.skip();
+  }
+});
+"#;
+
+    fn ts_skip_lines(src: &str) -> Vec<usize> {
+        src.lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains("test.skip("))
+            .map(|(i, _)| i + 1)
+            .collect()
+    }
+
+    #[test]
+    fn constant_truthy_skips_are_unconditional() {
+        let lines: BTreeSet<usize> = (1..=60).collect();
+        let res = audit_hollow_tests_detailed(
+            "ui.spec.ts",
+            LanguageId::TypeScript,
+            TS_CONSTANT_SKIPS,
+            &lines,
+            true,
+        )
+        .unwrap();
+        let mut skipped: Vec<usize> = res
+            .findings
+            .iter()
+            .filter(|f| f.kind == FindingKind::TestSkipped)
+            .map(|f| f.line)
+            .collect();
+        skipped.sort();
+        assert_eq!(
+            skipped,
+            ts_skip_lines(TS_CONSTANT_SKIPS),
+            "{:?}",
+            res.findings
+        );
+    }
+
+    #[test]
+    fn real_conditions_still_excuse_a_skip() {
+        let lines: BTreeSet<usize> = (1..=60).collect();
+        let res = audit_hollow_tests_detailed(
+            "ui.spec.ts",
+            LanguageId::TypeScript,
+            TS_REAL_SKIPS,
+            &lines,
+            true,
+        )
+        .unwrap();
+        let skipped: Vec<usize> = res
+            .findings
+            .iter()
+            .filter(|f| f.kind == FindingKind::TestSkipped)
+            .map(|f| f.line)
+            .collect();
+        assert!(skipped.is_empty(), "{:?}", res.findings);
+    }
+
+    #[test]
+    fn constant_truth_of_js_expressions() {
+        let cases: &[(&str, Option<bool>)] = &[
+            ("1 === 1", Some(true)),
+            ("1 === 2", Some(false)),
+            ("1 === 1.0", Some(true)),
+            ("1 !== 1", Some(false)),
+            ("1 != 2", Some(true)),
+            ("'a' === 'a'", Some(true)),
+            ("'a' === 'b'", Some(false)),
+            ("'a' !== 'b'", Some(true)),
+            ("\"a\" === 'a'", Some(true)),
+            ("'a\\x62' === 'ab'", None),
+            ("2 > 1", Some(true)),
+            ("-1 < 0", Some(true)),
+            ("1 >= 1", Some(true)),
+            ("'b' < 'a'", Some(false)),
+            ("x > 1", None),
+            ("true > false", None),
+            ("null === undefined", None),
+            ("'a' !== 'a'", Some(false)),
+            ("true === true", Some(true)),
+            ("true === false", Some(false)),
+            ("null == null", Some(true)),
+            ("1 === '1'", None),
+            ("x === x", None),
+            ("1 === x", None),
+            ("x === 1", None),
+            ("''", Some(false)),
+            ("'x'", Some(true)),
+            ("``", Some(false)),
+            ("`a`", Some(true)),
+            ("`${a}`", None),
+            ("0", Some(false)),
+            ("0x10", Some(true)),
+            ("!0", Some(true)),
+            ("void 0", Some(false)),
+            ("-1", Some(true)),
+            ("-0", Some(false)),
+            ("+2", Some(true)),
+            ("-x", None),
+            ("false && x", Some(false)),
+            ("true || x", Some(true)),
+            ("true && x", None),
+            ("0 || 1", Some(true)),
+            ("x || true", None),
+            ("undefined", Some(false)),
+        ];
+        let mut parser = make_parser(LanguageId::TypeScript).unwrap();
+        for (expr, want) in cases {
+            let src = format!("if ({expr}) {{}}\n");
+            let tree = parser.parse(&src, None).unwrap();
+            let cond = tree
+                .root_node()
+                .named_child(0)
+                .and_then(|n| n.child_by_field_name("condition"))
+                .and_then(|c| c.named_child(0))
+                .unwrap();
+            assert_eq!(ts_const_truth(cond, &src), *want, "{expr}");
+        }
     }
 }
