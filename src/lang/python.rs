@@ -1487,6 +1487,11 @@ def test_is_not():
     if 1 is not 2:
         pytest.skip("i")
     assert run() == 0
+
+def test_same_string():
+    if "a" == "a":
+        pytest.skip("j")
+    assert run() == 0
 "#;
 
     const PY_REAL_GUARDS: &str = r#"
@@ -1580,6 +1585,7 @@ def test_zero_float():
                 "test_is_not",
                 "test_one_eq_one",
                 "test_raise_then_except",
+                "test_same_string",
                 "test_skip_in_condition",
                 "test_try_body",
             ],

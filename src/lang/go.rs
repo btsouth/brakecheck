@@ -345,11 +345,17 @@ fn go_const_truth(node: Node<'_>, source: &str) -> Option<bool> {
                                 | "false"
                         )
                     };
-                    if !literal(left) || !literal(right) || left.kind() != right.kind() {
+                    let class = |n: Node<'_>| match n.kind() {
+                        "true" | "false" => "bool",
+                        k => k,
+                    };
+                    if !literal(left) || !literal(right) || class(left) != class(right) {
                         return None;
                     }
                     let equal = node_text(left, source) == node_text(right, source);
-                    if !equal && left.kind() == "int_literal" {
+                    // Different spellings can still be one value (`1` and `0x1`, `"a"` and
+                    // `"\x61"`), so only booleans prove inequality by text.
+                    if !equal && class(left) != "bool" {
                         return None;
                     }
                     Some(if op == "==" { equal } else { !equal })
@@ -993,6 +999,13 @@ func TestSelectDefault(t *testing.T) {
 	}
 	if Run() != 0 { t.Fatal("x") }
 }
+
+func TestBoolsDiffer(t *testing.T) {
+	if true != false {
+		t.Skip("g")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
 "#;
 
     const GO_REAL_GUARDS: &str = r#"package demo
@@ -1045,6 +1058,28 @@ func TestSameValueSpelledTwoWays(t *testing.T) {
 	}
 	if Run() != 0 { t.Fatal("x") }
 }
+
+func TestStringsSpelledTwoWays(t *testing.T) {
+	if "a" != "\x61" {
+		t.Skip("i")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestOneNotOne(t *testing.T) {
+	if 1 != 1 {
+		t.Skip("g")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestTaggedCaseTrue(t *testing.T) {
+	switch fast {
+	case true:
+		t.Skip("h")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
 "#;
 
     fn go_skip_lines(src: &str) -> Vec<usize> {
@@ -1074,6 +1109,7 @@ func TestSameValueSpelledTwoWays(t *testing.T) {
         assert_eq!(
             skipped,
             vec![
+                "TestBoolsDiffer",
                 "TestCaseTrue",
                 "TestIfTrue",
                 "TestLoneDefault",

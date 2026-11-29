@@ -1083,7 +1083,11 @@ fn ts_const_truth(node: Node<'_>, source: &str) -> Option<bool> {
                             "number" | "string" | "true" | "false" | "null" | "undefined"
                         )
                     };
-                    if !literal(left) || !literal(right) || left.kind() != right.kind() {
+                    let class = |n: Node<'_>| match n.kind() {
+                        "true" | "false" => "bool",
+                        k => k,
+                    };
+                    if !literal(left) || !literal(right) || class(left) != class(right) {
                         return None;
                     }
                     let (lt, rt) = (node_text(left, source), node_text(right, source));
@@ -1971,6 +1975,12 @@ export function stored(a: number) {
   const flag = isA(a) || a > 0;
   return flag;
 }
+export function mixed(a: { name: string }) {
+  return a.name || isA(a);
+}
+export function nested(a: { name: string }) {
+  return (isA(a) && a.name) || isB(a);
+}
 "#;
         let lines: BTreeSet<usize> = (1..=12).collect();
         let mutants = collect_mutants("src/ok.ts", LanguageId::TypeScript, src, &lines).unwrap();
@@ -2039,6 +2049,26 @@ test('never', () => {
 test('template', () => {
   if (`${name}`) test.skip();
 });
+test('tagged case', () => {
+  switch (x) {
+    case x:
+      test.skip();
+  }
+});
+test('true switch, runtime case', () => {
+  switch (true) {
+    case ready:
+      test.skip();
+  }
+});
+test('true switch, later case', () => {
+  switch (true) {
+    case slow:
+      break;
+    case true:
+      test.skip();
+  }
+});
 "#;
 
     fn ts_skip_lines(src: &str) -> Vec<usize> {
@@ -2105,5 +2135,53 @@ test('template', () => {
             .map(|f| f.line)
             .collect();
         assert!(skipped.is_empty(), "{:?}", res.findings);
+    }
+
+    #[test]
+    fn constant_truth_of_js_expressions() {
+        let cases: &[(&str, Option<bool>)] = &[
+            ("1 === 1", Some(true)),
+            ("1 === 2", Some(false)),
+            ("1 !== 1", Some(false)),
+            ("1 != 2", Some(true)),
+            ("'a' === 'a'", Some(true)),
+            ("'a' === 'b'", None),
+            ("'a' !== 'a'", Some(false)),
+            ("true === true", Some(true)),
+            ("true === false", Some(false)),
+            ("null == null", Some(true)),
+            ("1 === '1'", None),
+            ("x === x", None),
+            ("1 === x", None),
+            ("x === 1", None),
+            ("''", Some(false)),
+            ("'x'", Some(true)),
+            ("``", Some(false)),
+            ("`a`", Some(true)),
+            ("`${a}`", None),
+            ("0", Some(false)),
+            ("0x10", Some(true)),
+            ("!0", Some(true)),
+            ("void 0", Some(false)),
+            ("-1", None),
+            ("false && x", Some(false)),
+            ("true || x", Some(true)),
+            ("true && x", None),
+            ("0 || 1", Some(true)),
+            ("x || true", None),
+            ("undefined", Some(false)),
+        ];
+        let mut parser = make_parser(LanguageId::TypeScript).unwrap();
+        for (expr, want) in cases {
+            let src = format!("if ({expr}) {{}}\n");
+            let tree = parser.parse(&src, None).unwrap();
+            let cond = tree
+                .root_node()
+                .named_child(0)
+                .and_then(|n| n.child_by_field_name("condition"))
+                .and_then(|c| c.named_child(0))
+                .unwrap();
+            assert_eq!(ts_const_truth(cond, &src), *want, "{expr}");
+        }
     }
 }

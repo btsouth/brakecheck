@@ -671,7 +671,7 @@ fn select_diff(
     if let Some(range) = config_base.filter(|b| b.contains("..")) {
         validate_git_range(range)?;
         let raw = run_git_diff_checked(repo_dir, &["--end-of-options", range])?;
-        if !raw.trim().is_empty() || !config_range_is_self_scope(repo_dir, range) {
+        if !raw.trim().is_empty() {
             return Ok(SelectedDiff::range(repo_dir, range.to_string(), raw));
         }
         warnings.push(empty_config_base_note(range));
@@ -821,32 +821,9 @@ fn config_base_covers_head(repo_dir: &Path, base: &str) -> bool {
     base_sha == head || merge_base(repo_dir, &base_sha, &head).is_some_and(|mb| mb == head)
 }
 
-/// True when both ends of a configured `a..b` / `a...b` range name the same commit, or the
-/// range's start already contains its end, so the range can never hold a change.
-fn config_range_is_self_scope(repo_dir: &Path, range: &str) -> bool {
-    let (left, right) = range
-        .split_once("...")
-        .or_else(|| range.split_once(".."))
-        .unwrap_or((range, ""));
-    let left = if left.trim().is_empty() {
-        "HEAD"
-    } else {
-        left.trim()
-    };
-    let right = if right.trim().is_empty() {
-        "HEAD"
-    } else {
-        right.trim()
-    };
-    let (Some(l), Some(r)) = (rev_commit(repo_dir, left), rev_commit(repo_dir, right)) else {
-        return false;
-    };
-    l == r || merge_base(repo_dir, &l, &r).is_some_and(|mb| mb == r)
-}
-
 fn empty_config_base_note(base: &str) -> String {
     format!(
-        "`base = \"{base}\"` in `.brakecheck.toml` leaves no commits to check (it is HEAD or already contains it), so it was ignored and the default base was used. Set it to the branch's real base, such as `origin/main`."
+        "`base = \"{base}\"` in `.brakecheck.toml` leaves nothing to check (it is HEAD, contains HEAD, or its range is empty), so it was ignored and the default base was used. Set it to the branch's real base, such as `origin/main`."
     )
 }
 

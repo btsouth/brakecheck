@@ -3872,25 +3872,40 @@ fn branch_config_case(base_files: &[(&str, &str)], change: impl Fn(&Path)) -> se
 fn has_empty_base_note(report: &serde_json::Value) -> bool {
     report["warnings"].as_array().is_some_and(|ws| {
         ws.iter()
-            .any(|w| w.as_str().unwrap().contains("leaves no commits to check"))
+            .any(|w| w.as_str().unwrap().contains("leaves nothing to check"))
     })
 }
 
 #[test]
 fn config_base_with_an_empty_self_range_is_ignored() {
-    for base in ["HEAD..HEAD", "feature", "HEAD~0"] {
+    /// `main` with one commit; `dev` at main; `feature` (checked out) one commit on top with
+    /// `base` set; `ahead` one commit past `feature`.
+    fn case(base: &str) -> serde_json::Value {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
         let root = tmp.path();
         init_main_repo(root);
         write_file(root, "pkg/a.py", "def a():\n    return 1\n");
         commit_all(root, "init");
+        git(root, &["branch", "dev"]);
         git(root, &["checkout", "-q", "-b", "feature"]);
         write_file(root, "pkg/a.py", GUARDED_PY);
         write_file(root, ".brakecheck.toml", &format!("base = \"{base}\"\n"));
         commit_all(root, "work");
-
-        let (_, report) = run_json(root, cache.path(), &["--dry-run"]);
+        git(root, &["checkout", "-q", "-b", "ahead"]);
+        git(root, &["commit", "-q", "--allow-empty", "-m", "ahead"]);
+        git(root, &["checkout", "-q", "feature"]);
+        run_json(root, cache.path(), &["--dry-run"]).1
+    }
+    for base in [
+        "HEAD..HEAD",
+        "feature",
+        "HEAD~0",
+        "HEAD..",
+        "..HEAD",
+        "ahead",
+    ] {
+        let report = case(base);
         assert_eq!(report["diff_range"], "main...HEAD", "{base}: {report}");
         assert!(
             report["total_candidates"].as_u64().unwrap() > 0,
@@ -3898,6 +3913,23 @@ fn config_base_with_an_empty_self_range_is_ignored() {
         );
         assert!(has_empty_base_note(&report), "{base}: {report}");
     }
+    // A real base that is not one of the defaults is used as given.
+    let report = case("dev");
+    assert_eq!(report["diff_range"], "dev...HEAD", "report: {report}");
+    assert!(!has_empty_base_note(&report), "report: {report}");
+
+    // A configured range whose diff is empty is ignored too.
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_main_repo(root);
+    write_file(root, ".brakecheck.toml", "base = \"main..HEAD\"\n");
+    commit_all(root, "init");
+    git(root, &["checkout", "-q", "-b", "feature"]);
+    git(root, &["commit", "-q", "--allow-empty", "-m", "nothing"]);
+    let (_, report) = run_json(root, cache.path(), &["--dry-run"]);
+    assert_eq!(report["diff_range"], "HEAD~1..HEAD", "report: {report}");
+    assert!(has_empty_base_note(&report), "report: {report}");
 
     // A base that does not resolve is an error, not a silent fallback.
     let tmp = tempfile::tempdir().unwrap();
@@ -4217,6 +4249,8 @@ fn generated_header_on_hand_written_code_is_reported_not_silent() {
         &format!("# @generated\n{GUARDED_PY}"),
     );
     write_file(root, "src/fresh.py", &format!("# @generated\n{GUARDED_PY}"));
+    // Not code: no finding.
+    write_file(root, "NOTES.md", "# auto-generated notes\n");
 
     let (code, report) = run_json(
         root,
