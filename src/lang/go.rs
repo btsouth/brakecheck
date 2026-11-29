@@ -305,6 +305,190 @@ pub fn collect_mutants(
     Ok(out)
 }
 
+/// A literal operand whose value is known without running anything.
+#[derive(Debug, Clone, PartialEq)]
+enum GoLit {
+    Int(i128),
+    Float(f64),
+    Str(String),
+    Bool(bool),
+}
+
+fn go_literal(node: Node<'_>, source: &str) -> Option<GoLit> {
+    let text = node_text(node, source);
+    match node.kind() {
+        "int_literal" => {
+            let t = text.replace('_', "").to_ascii_lowercase();
+            let (digits, radix) = if let Some(h) = t.strip_prefix("0x") {
+                (h.to_string(), 16)
+            } else if let Some(b) = t.strip_prefix("0b") {
+                (b.to_string(), 2)
+            } else if let Some(o) = t.strip_prefix("0o") {
+                (o.to_string(), 8)
+            } else if t.len() > 1 && t.starts_with('0') {
+                (t[1..].to_string(), 8)
+            } else {
+                (t, 10)
+            };
+            i128::from_str_radix(&digits, radix).ok().map(GoLit::Int)
+        }
+        "float_literal" if !text.contains(['x', 'X', 'p', 'P']) => {
+            text.replace('_', "").parse::<f64>().ok().map(GoLit::Float)
+        }
+        // Plain quoted text only; escapes could spell one value two ways.
+        "interpreted_string_literal" if text.len() >= 2 && !text.contains('\\') => {
+            Some(GoLit::Str(text[1..text.len() - 1].to_string()))
+        }
+        "raw_string_literal" if text.len() >= 2 && !text.contains('\r') => {
+            Some(GoLit::Str(text[1..text.len() - 1].to_string()))
+        }
+        "true" => Some(GoLit::Bool(true)),
+        "false" => Some(GoLit::Bool(false)),
+        "parenthesized_expression" => go_literal(node.named_child(0)?, source),
+        "unary_expression" => {
+            let op = node_text(node.child_by_field_name("operator")?, source);
+            match (
+                op,
+                go_literal(node.child_by_field_name("operand")?, source)?,
+            ) {
+                ("-", GoLit::Int(v)) => Some(GoLit::Int(-v)),
+                ("-", GoLit::Float(v)) => Some(GoLit::Float(-v)),
+                ("+", v @ (GoLit::Int(_) | GoLit::Float(_))) => Some(v),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Truth value of a constant boolean expression (`true`, `!false`, `1 == 1`), or `None` when it
+/// depends on anything at run time.
+fn go_const_truth(node: Node<'_>, source: &str) -> Option<bool> {
+    match node.kind() {
+        "true" => Some(true),
+        "false" => Some(false),
+        "parenthesized_expression" => node
+            .named_child(0)
+            .and_then(|inner| go_const_truth(inner, source)),
+        "unary_expression" => {
+            let op = node.child_by_field_name("operator")?;
+            if node_text(op, source) != "!" {
+                return None;
+            }
+            go_const_truth(node.child_by_field_name("operand")?, source).map(|v| !v)
+        }
+        "binary_expression" => {
+            let left = node.child_by_field_name("left")?;
+            let right = node.child_by_field_name("right")?;
+            let op = node_text(node.child_by_field_name("operator")?, source);
+            match op {
+                "&&" | "||" => {
+                    let l = go_const_truth(left, source);
+                    match (op, l) {
+                        ("&&", Some(false)) | ("||", Some(true)) => l,
+                        (_, Some(_)) => go_const_truth(right, source),
+                        _ => None,
+                    }
+                }
+                "==" | "!=" | "<" | "<=" | ">" | ">=" => {
+                    use std::cmp::Ordering;
+                    let (l, r) = (go_literal(left, source)?, go_literal(right, source)?);
+                    let ord = match (&l, &r) {
+                        (GoLit::Int(a), GoLit::Int(b)) => Some(a.cmp(b)),
+                        (GoLit::Float(a), GoLit::Float(b)) => a.partial_cmp(b),
+                        (GoLit::Int(a), GoLit::Float(b)) => (*a as f64).partial_cmp(b),
+                        (GoLit::Float(a), GoLit::Int(b)) => a.partial_cmp(&(*b as f64)),
+                        (GoLit::Str(a), GoLit::Str(b)) => Some(a.cmp(b)),
+                        (GoLit::Bool(a), GoLit::Bool(b)) if matches!(op, "==" | "!=") => {
+                            Some(a.cmp(b))
+                        }
+                        _ => None,
+                    }?;
+                    Some(match op {
+                        "==" => ord == Ordering::Equal,
+                        "!=" => ord != Ordering::Equal,
+                        "<" => ord == Ordering::Less,
+                        "<=" => ord != Ordering::Greater,
+                        ">" => ord == Ordering::Greater,
+                        _ => ord != Ordering::Less,
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// True when `child` of `parent` only runs on some executions. A constant-true `if` body
+/// (`if true {`), the first `case true:` of a tagless switch, and a lone `default:` always run,
+/// so a skip there is unconditional.
+fn go_child_guarded(parent: Node<'_>, child: Node<'_>, source: &str) -> bool {
+    let has_sibling_kind = |kinds: &[&str]| {
+        let mut c = parent.walk();
+        parent
+            .named_children(&mut c)
+            .any(|n| kinds.contains(&n.kind()))
+    };
+    match parent.kind() {
+        "if_statement" => {
+            let is_field = |f: &str| {
+                parent
+                    .child_by_field_name(f)
+                    .is_some_and(|n| n.id() == child.id())
+            };
+            if is_field("consequence") {
+                return parent
+                    .child_by_field_name("condition")
+                    .and_then(|c| go_const_truth(c, source))
+                    != Some(true);
+            }
+            is_field("alternative")
+        }
+        "expression_switch_statement" => match child.kind() {
+            "default_case" => has_sibling_kind(&["expression_case"]),
+            "expression_case" => {
+                let tagless = parent.child_by_field_name("value").is_none();
+                let mut prev = child.prev_named_sibling();
+                while let Some(p) = prev {
+                    if p.kind() == "expression_case" {
+                        return true;
+                    }
+                    prev = p.prev_named_sibling();
+                }
+                // A tagless switch is `switch true`; `switch false { case false: }` alike.
+                let tag = if tagless {
+                    Some(true)
+                } else {
+                    parent
+                        .child_by_field_name("value")
+                        .and_then(|v| go_const_truth(v, source))
+                };
+                let always = tag.is_some_and(|tag| {
+                    child.child_by_field_name("value").is_some_and(|list| {
+                        let mut c = list.walk();
+                        list.named_children(&mut c)
+                            .any(|v| go_const_truth(v, source) == Some(tag))
+                    })
+                });
+                !always
+            }
+            _ => false,
+        },
+        "type_switch_statement" => match child.kind() {
+            "default_case" => has_sibling_kind(&["type_case"]),
+            "type_case" => true,
+            _ => false,
+        },
+        "select_statement" => match child.kind() {
+            "default_case" => has_sibling_kind(&["communication_case"]),
+            "communication_case" => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 pub fn audit_hollow_tests(
     rel_path: &str,
     source: &str,
@@ -567,14 +751,7 @@ pub fn audit_hollow_tests_detailed(
             *saw_return = true;
             return false;
         }
-        let now_cond = inside_cond
-            || matches!(
-                node.kind(),
-                "if_statement"
-                    | "expression_switch_statement"
-                    | "type_switch_statement"
-                    | "select_statement"
-            );
+        let now_cond = inside_cond;
         if !now_cond
             && !*saw_return
             && node.kind() == "call_expression"
@@ -589,7 +766,8 @@ pub fn audit_hollow_tests_detailed(
         }
         let mut c = node.walk();
         for ch in node.children(&mut c) {
-            if has_unconditional_go_skip(ch, source, t_names, now_cond, saw_return) {
+            let guarded = now_cond || go_child_guarded(node, ch, source);
+            if has_unconditional_go_skip(ch, source, t_names, guarded, saw_return) {
                 return true;
             }
         }
@@ -759,6 +937,234 @@ func f() error {
             mutants
                 .iter()
                 .any(|m| m.kind == MutantKind::BranchForceFalse)
+        );
+    }
+
+    const GO_CONSTANT_GUARDS: &str = r#"package demo
+
+import "testing"
+
+func TestIfTrue(t *testing.T) {
+	if true {
+		t.Skip("a")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestNotFalse(t *testing.T) {
+	if !false {
+		t.Skip("b")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestOneEqOne(t *testing.T) {
+	if 1 == 1 {
+		t.Skip("c")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestLoneDefault(t *testing.T) {
+	switch {
+	default:
+		t.Skip("d")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestCaseTrue(t *testing.T) {
+	switch {
+	case true:
+		t.Skip("e")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestSelectDefault(t *testing.T) {
+	select {
+	default:
+		t.Skip("f")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestBoolsDiffer(t *testing.T) {
+	if true != false {
+		t.Skip("g")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestSwitchTrue(t *testing.T) {
+	switch true {
+	case true:
+		t.Skip("h")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestLiteralCompare(t *testing.T) {
+	if 2 > 1 {
+		t.Skip("i")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestStringsDiffer(t *testing.T) {
+	if "a" != "b" {
+		t.Skip("j")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestNegativeCompare(t *testing.T) {
+	if -1 < 0 {
+		t.Skip("k")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+"#;
+
+    const GO_REAL_GUARDS: &str = r#"package demo
+
+import "testing"
+
+func TestShort(t *testing.T) {
+	if testing.Short() {
+		t.Skip("a")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestElse(t *testing.T) {
+	if true {
+	} else {
+		t.Skip("b")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestDefaultAfterCase(t *testing.T) {
+	switch os {
+	case "linux":
+	default:
+		t.Skip("c")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestSecondCase(t *testing.T) {
+	switch {
+	case slow:
+	case true:
+		t.Skip("d")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestNotLinux(t *testing.T) {
+	if goos != "linux" {
+		t.Skip("e")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestSameValueSpelledTwoWays(t *testing.T) {
+	if 1 != 0x1 {
+		t.Skip("f")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestStringsSpelledTwoWays(t *testing.T) {
+	if "a" != "\x61" {
+		t.Skip("i")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestOneNotOne(t *testing.T) {
+	if 1 != 1 {
+		t.Skip("g")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestFalseCompare(t *testing.T) {
+	if 1 > 2 || "b" < "a" {
+		t.Skip("j")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestSwitchFalseCaseTrue(t *testing.T) {
+	switch false {
+	case true:
+		t.Skip("k")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestVariableCompare(t *testing.T) {
+	if n > 1 {
+		t.Skip("l")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestTaggedCaseTrue(t *testing.T) {
+	switch fast {
+	case true:
+		t.Skip("h")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+"#;
+
+    #[test]
+    fn constant_guards_do_not_excuse_a_skip() {
+        let lines: BTreeSet<usize> = (1..=120).collect();
+        let res =
+            audit_hollow_tests_detailed("demo_test.go", GO_CONSTANT_GUARDS, &lines, true).unwrap();
+        let mut skipped: Vec<&str> = res
+            .findings
+            .iter()
+            .filter(|f| f.kind == FindingKind::TestSkipped)
+            .map(|f| f.test_name.as_str())
+            .collect();
+        skipped.sort();
+        assert_eq!(
+            skipped,
+            vec![
+                "TestBoolsDiffer",
+                "TestCaseTrue",
+                "TestIfTrue",
+                "TestLiteralCompare",
+                "TestLoneDefault",
+                "TestNegativeCompare",
+                "TestNotFalse",
+                "TestOneEqOne",
+                "TestSelectDefault",
+                "TestStringsDiffer",
+                "TestSwitchTrue",
+            ],
+            "{:?}",
+            res.findings
+        );
+    }
+
+    #[test]
+    fn real_guards_still_excuse_a_skip() {
+        let lines: BTreeSet<usize> = (1..=120).collect();
+        let res =
+            audit_hollow_tests_detailed("demo_test.go", GO_REAL_GUARDS, &lines, true).unwrap();
+        assert!(
+            !res.findings
+                .iter()
+                .any(|f| f.kind == FindingKind::TestSkipped),
+            "{:?}",
+            res.findings
         );
     }
 }
