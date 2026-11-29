@@ -186,6 +186,106 @@ fn looks_like_narrowing_and(left: Node<'_>, right: Node<'_>, source: &str) -> bo
     false
 }
 
+/// The `||` mirror of `looks_like_narrowing_and`: `!user || !user.active` guards `user`, and
+/// flipping it to `&&` reads `user.active` where `user` is known to be missing, which a
+/// type-checked runner rejects at compile time instead of a test catching it.
+fn looks_like_narrowing_or(left: Node<'_>, right: Node<'_>, source: &str) -> bool {
+    let l = node_text(left, source).trim();
+    let guarded = if let Some(rest) = l.strip_prefix('!') {
+        rest.trim()
+    } else {
+        [" == null", " === null", " === undefined", " == undefined"]
+            .iter()
+            .find_map(|suffix| l.strip_suffix(suffix))
+            .map(str::trim)
+            .unwrap_or("")
+    };
+    if guarded.is_empty() || guarded.starts_with('!') {
+        return false;
+    }
+    let r = node_text(right, source);
+    r.contains(&format!("{guarded}."))
+        || r.contains(&format!("{guarded}["))
+        || r.contains(&format!("{guarded}("))
+}
+
+/// True when `node` is (part of) the condition of an `if`, `while`, `do` or ternary, looking
+/// through parentheses, `!` and enclosing `&&` / `||`.
+fn is_in_condition_position(node: Node<'_>, source: &str) -> bool {
+    node.parent().is_some_and(|p| {
+        let operator = p
+            .child_by_field_name("operator")
+            .map(|o| node_text(o, source));
+        match p.kind() {
+            "parenthesized_expression" => is_in_condition_position(p, source),
+            "unary_expression" => operator == Some("!") && is_in_condition_position(p, source),
+            "binary_expression" => {
+                matches!(operator, Some("&&") | Some("||")) && is_in_condition_position(p, source)
+            }
+            "if_statement" | "while_statement" | "do_statement" | "ternary_expression" => p
+                .child_by_field_name("condition")
+                .is_some_and(|c| c.id() == node.id()),
+            _ => false,
+        }
+    })
+}
+
+/// `return a() || b > 0` / `() => a() || b > 0`: a returned `||` whose operands are both
+/// comparisons, calls or negations is a boolean result, so flipping it is a real logic check.
+fn is_boolean_return_or(node: Node<'_>, source: &str) -> bool {
+    fn boolish(n: Node<'_>, source: &str) -> bool {
+        match n.kind() {
+            "parenthesized_expression" => n.named_child(0).is_some_and(|i| boolish(i, source)),
+            "call_expression" | "true" | "false" => true,
+            "unary_expression" => n
+                .child_by_field_name("operator")
+                .is_some_and(|o| node_text(o, source) == "!"),
+            "binary_expression" => {
+                let op = n
+                    .child_by_field_name("operator")
+                    .map(|o| node_text(o, source))
+                    .unwrap_or("");
+                match op {
+                    "===" | "!==" | "==" | "!=" | "<" | ">" | "<=" | ">=" | "instanceof" | "in" => {
+                        true
+                    }
+                    "&&" | "||" => {
+                        n.child_by_field_name("left")
+                            .is_some_and(|l| boolish(l, source))
+                            && n.child_by_field_name("right")
+                                .is_some_and(|r| boolish(r, source))
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+    let operands_boolish = node
+        .child_by_field_name("left")
+        .is_some_and(|l| boolish(l, source))
+        && node
+            .child_by_field_name("right")
+            .is_some_and(|r| boolish(r, source));
+    if !operands_boolish {
+        return false;
+    }
+    let mut cur = node;
+    while let Some(p) = cur.parent() {
+        match p.kind() {
+            "parenthesized_expression" => cur = p,
+            "return_statement" => return true,
+            "arrow_function" => {
+                return p
+                    .child_by_field_name("body")
+                    .is_some_and(|b| b.id() == cur.id());
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 pub fn collect_mutants(
     rel_path: &str,
     lang: LanguageId,
@@ -443,7 +543,15 @@ pub fn collect_mutants(
                             "&&" if !looks_like_narrowing_and(left, right, source) => {
                                 Some(("||", MutantKind::LogicFlip, Impact::High))
                             }
-                            "||" if !is_ts => Some(("&&", MutantKind::LogicFlip, Impact::High)),
+                            // TS only flips `||` where it is a condition: as a value default
+                            // (`a || fallback`) the flip mostly yields type noise, not a logic bug.
+                            "||" if !is_ts
+                                || ((is_in_condition_position(node, source)
+                                    || is_boolean_return_or(node, source))
+                                    && !looks_like_narrowing_or(left, right, source)) =>
+                            {
+                                Some(("&&", MutantKind::LogicFlip, Impact::High))
+                            }
                             "+" if !is_ts && !is_string_like(left) && !is_string_like(right) => {
                                 Some(("-", MutantKind::ArithmeticFlip, Impact::Medium))
                             }
@@ -1816,6 +1924,115 @@ test('resolves weak', async () => { await expect(p).resolves.toBeDefined(); });
             findings.iter().any(
                 |f| f.test_name == "resolves weak" && f.kind == FindingKind::WeakAssertionsOnly
             )
+        );
+    }
+
+    #[test]
+    fn typescript_flips_logical_or_in_conditions_but_not_value_defaults() {
+        let src = r#"
+export function allow(a: boolean, b: boolean, name?: string) {
+  const label = name || 'anon';
+  if (a || b) {
+    return label;
+  }
+  return !(a || b) ? 'x' : 'y';
+}
+export function notConditions(a: any, b: any, c: any) {
+  if (typeof (a || b) === 'string') {
+    return 1;
+  }
+  while ((a || b) === c) {
+    return 2;
+  }
+  run(a || b);
+  const neither = !(a || b);
+  if (-(a || b)) {
+    return 4;
+  }
+  return neither;
+}
+"#;
+        let lines: BTreeSet<usize> = (1..=30).collect();
+        let mutants = collect_mutants("src/allow.ts", LanguageId::TypeScript, src, &lines).unwrap();
+        let or_flips: Vec<usize> = mutants
+            .iter()
+            .filter(|m| m.kind == MutantKind::LogicFlip && m.replacement.contains("&&"))
+            .map(|m| m.line)
+            .collect();
+        assert_eq!(or_flips, vec![4, 7], "mutants: {mutants:?}");
+    }
+
+    #[test]
+    fn typescript_flips_boolean_or_in_return_and_arrow_bodies() {
+        let src = r#"
+export function ok(a: number, b: number) {
+  return isA(a) || b > 0;
+}
+export const both = (x: string) => (isA(x) || !isB(x));
+export function label(name?: string) {
+  return name || 'anon';
+}
+export const pick = (a?: string, b?: string) => a || b;
+export function stored(a: number) {
+  const flag = isA(a) || a > 0;
+  return flag;
+}
+export function mixed(a: { name: string }) {
+  return a.name || isA(a);
+}
+export function nested(a: { name: string }) {
+  return (isA(a) && a.name) || isB(a);
+}
+"#;
+        let lines: BTreeSet<usize> = (1..=30).collect();
+        let mutants = collect_mutants("src/ok.ts", LanguageId::TypeScript, src, &lines).unwrap();
+        let or_flips: Vec<usize> = mutants
+            .iter()
+            .filter(|m| m.kind == MutantKind::LogicFlip && m.replacement.contains("&&"))
+            .map(|m| m.line)
+            .collect();
+        assert_eq!(or_flips, vec![3, 5], "mutants: {mutants:?}");
+    }
+
+    #[test]
+    fn typescript_does_not_flip_a_narrowing_or() {
+        let src = r#"
+export function check(user?: User, a?: Item, list?: string[]) {
+  if (!user || !user.active) {
+    return 1;
+  }
+  if (a == null || a.count > 2) {
+    return 2;
+  }
+  if (!list || list[0] === 'x') {
+    return 3;
+  }
+  if (!ready || !done) {
+    return 4;
+  }
+  return 0;
+}
+"#;
+        let lines: BTreeSet<usize> = (1..=20).collect();
+        let mutants = collect_mutants("src/check.ts", LanguageId::TypeScript, src, &lines).unwrap();
+        let or_flips: Vec<usize> = mutants
+            .iter()
+            .filter(|m| m.kind == MutantKind::LogicFlip && m.replacement.contains("&&"))
+            .map(|m| m.line)
+            .collect();
+        assert_eq!(
+            or_flips,
+            vec![12],
+            "only the non-narrowing `||` flips: {mutants:?}"
+        );
+        // Plain JS keeps flipping it: the mutant fails at run time there and a test kills it.
+        let js_src = src.replace("user?: User, a?: Item, list?: string[]", "user, a, list");
+        let js = collect_mutants("src/check.js", LanguageId::JavaScript, &js_src, &lines).unwrap();
+        assert_eq!(
+            js.iter()
+                .filter(|m| m.kind == MutantKind::LogicFlip && m.replacement.contains("&&"))
+                .count(),
+            4
         );
     }
 
