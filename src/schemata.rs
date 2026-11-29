@@ -168,6 +168,11 @@ impl LockFile {
     }
 
     fn try_acquire(state_dir: &Path) -> Result<LockAttempt> {
+        Self::try_acquire_hooked(state_dir, &mut || {})
+    }
+
+    /// `between` runs after each open and before its lock, so tests can race another holder.
+    fn try_acquire_hooked(state_dir: &Path, between: &mut dyn FnMut()) -> Result<LockAttempt> {
         std::fs::create_dir_all(state_dir).context("create .brakecheck")?;
         ensure_state_dir_ignored(state_dir);
         let lock_path = state_dir.join(LOCK_FILE);
@@ -189,6 +194,7 @@ impl LockFile {
                 }
                 Err(e) => return Err(e).context("open .brakecheck/lock"),
             };
+            between();
             match file.try_lock() {
                 Ok(()) => {}
                 Err(std::fs::TryLockError::WouldBlock) => {
@@ -1268,6 +1274,27 @@ mod tests {
             std::fs::read_to_string(root.join("app.py")).unwrap(),
             "ORIGINAL = 1\n"
         );
+    }
+
+    #[test]
+    fn a_lock_on_a_file_its_holder_already_deleted_is_not_a_second_hold() {
+        // We open the lock file, then its holder releases (deleting it) and a third run takes
+        // a fresh one before we lock. Our lock would land on the deleted file.
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join(STATE_DIR);
+        let mut first = Some(LockFile::acquire(&state).unwrap());
+        let mut third: Option<LockFile> = None;
+        let mut hook = || {
+            if let Some(f) = first.take() {
+                drop(f);
+                third = Some(LockFile::acquire(&state).unwrap());
+            }
+        };
+        match LockFile::try_acquire_hooked(&state, &mut hook).unwrap() {
+            LockAttempt::Busy(_) => {}
+            LockAttempt::Acquired(_) => panic!("two holders of one lock"),
+        }
+        assert!(third.is_some(), "the race happened");
     }
 
     #[test]

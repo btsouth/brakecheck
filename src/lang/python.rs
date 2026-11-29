@@ -907,19 +907,9 @@ fn py_const_truth(node: Node<'_>, source: &str) -> Option<bool> {
                 .filter(|ch| !ch.is_named())
                 .map(|ch| node_text(ch, source))
                 .collect();
-            // `is not` / `not in` arrive as two tokens or one, depending on the grammar.
-            let mut joined: Vec<String> = Vec::new();
-            let mut i = 0;
-            while i < ops.len() {
-                if i + 1 < ops.len() && ops[i] == "is" && ops[i + 1] == "not" {
-                    joined.push("is not".to_string());
-                    i += 2;
-                } else {
-                    joined.push(ops[i].to_string());
-                    i += 1;
-                }
-            }
-            if operands.len() < 2 || joined.len() != operands.len() - 1 {
+            // `is not` / `not in` arrive as one token each.
+            let joined = ops;
+            if joined.len() + 1 != operands.len() {
                 return None;
             }
             let lits: Vec<PyLit> = operands
@@ -1818,6 +1808,16 @@ def test_named_constant():
     if SKIP_SLOW:
         pytest.skip("p")
     assert run() == 0
+
+def test_escaped_string_is_the_same_text():
+    if "a\x61" != "aa":
+        pytest.skip("q")
+    assert run() == 0
+
+def test_bytes_never_equal_text():
+    if b"a" == "a":
+        pytest.skip("r")
+    assert run() == 0
 "#;
 
     fn skip_lines(src: &str) -> Vec<usize> {
@@ -1834,7 +1834,7 @@ def test_named_constant():
         for ln in skip_lines(PY_CONSTANT_GUARDS) {
             assert!(!veto.contains(&ln), "line {ln} is an unconditional skip");
         }
-        let lines: BTreeSet<usize> = (1..=120).collect();
+        let lines: BTreeSet<usize> = (1..=200).collect();
         let res = audit_hollow_tests_detailed("test_guards.py", PY_CONSTANT_GUARDS, &lines, true)
             .unwrap();
         let mut skipped: Vec<&str> = res
@@ -1918,8 +1918,12 @@ def test_named_flag():
 @unittest.skipIf(0, "k")
 def test_skip_if_zero():
     assert run() == 0
+
+@pytest.mark.skipif("True; False", reason="l")
+def test_string_two_statements():
+    assert run() == 0
 "#;
-        let lines: BTreeSet<usize> = (1..=60).collect();
+        let lines: BTreeSet<usize> = (1..=100).collect();
         let res = audit_hollow_tests_detailed("test_skipif.py", src, &lines, true).unwrap();
         let mut skipped: Vec<&str> = res
             .findings
@@ -1959,7 +1963,7 @@ def test_skip_if_zero():
                 "line {ln} is a conditional skip: {veto:?}"
             );
         }
-        let lines: BTreeSet<usize> = (1..=120).collect();
+        let lines: BTreeSet<usize> = (1..=200).collect();
         let res =
             audit_hollow_tests_detailed("test_guards.py", PY_REAL_GUARDS, &lines, true).unwrap();
         assert!(
