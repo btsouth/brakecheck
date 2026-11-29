@@ -93,7 +93,7 @@ fn is_shallow_repository(repo_dir: &Path) -> bool {
 }
 
 fn list_untracked_files(repo_dir: &Path) -> Vec<String> {
-    // `-z` keeps names unquoted, so `café.py` stays `café.py`.
+    // `-z` keeps names unquoted, so `tab\there.py` stays one name.
     git_cmd(
         repo_dir,
         &["ls-files", "-z", "--others", "--exclude-standard"],
@@ -124,10 +124,9 @@ fn validate_git_range(range: &str) -> Result<()> {
 }
 
 fn run_git_diff_checked(repo_dir: &Path, extra_args: &[&str]) -> Result<String> {
+    // `git_cmd` sets `core.quotePath=false`, so non-ASCII names arrive as-is; names with `"`,
+    // `\`, tabs or newlines are still C-quoted, which the header parser decodes.
     let mut args = vec![
-        // Keep non-ASCII paths as-is in `+++ b/...` headers instead of C-quoting them.
-        "-c",
-        "core.quotePath=false",
         "diff",
         "--no-ext-diff",
         "--no-color",
@@ -569,27 +568,17 @@ fn is_gate_relevant_path(rel: &str) -> bool {
 /// True when the working tree holds uncommitted changes to code or test/gate config. Notes,
 /// lockfiles and other unrelated files do not count, so they cannot change which diff is checked.
 fn has_relevant_uncommitted_changes(repo_dir: &Path) -> bool {
-    // Unquoted, NUL-separated names, so `café.py` is not read as `"caf\303\251.py"`.
-    let tracked = git_cmd(
-        repo_dir,
-        &[
-            "-c",
-            "core.quotePath=false",
-            "diff",
-            "--name-only",
-            "-z",
-            "HEAD",
-        ],
-    )
-    .ok()
-    .filter(|o| o.status.success())
-    .map(|o| {
-        String::from_utf8_lossy(&o.stdout)
-            .split('\0')
-            .any(|l| !l.is_empty() && is_gate_relevant_path(l))
-    })
-    // If git cannot tell, assume there is work to check.
-    .unwrap_or(true);
+    // NUL-separated names are never quoted, so `say "hi".py` is not read as `"say \"hi\".py"`.
+    let tracked = git_cmd(repo_dir, &["diff", "--name-only", "-z", "HEAD"])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .split('\0')
+                .any(|l| !l.is_empty() && is_gate_relevant_path(l))
+        })
+        // If git cannot tell, assume there is work to check.
+        .unwrap_or(true);
     tracked
         || list_untracked_files(repo_dir)
             .iter()
@@ -1299,12 +1288,69 @@ struct ParsedDiff {
     touched: BTreeSet<String>,
 }
 
+/// Decode a C-style quoted path as git writes it (`"tab\there\303\251.py"`). `quoted` starts
+/// at the opening quote. Returns `None` when the quoting is malformed.
+fn decode_git_quoted(quoted: &str) -> Option<String> {
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut it = quoted.strip_prefix('"')?.bytes().peekable();
+    while let Some(b) = it.next() {
+        match b {
+            b'"' => return Some(String::from_utf8_lossy(&bytes).into_owned()),
+            b'\\' => {
+                let esc = it.next()?;
+                let decoded = match esc {
+                    b'a' => 0x07,
+                    b'b' => 0x08,
+                    b't' => b'\t',
+                    b'n' => b'\n',
+                    b'v' => 0x0b,
+                    b'f' => 0x0c,
+                    b'r' => b'\r',
+                    b'"' => b'"',
+                    b'\\' => b'\\',
+                    b'0'..=b'7' => {
+                        let mut v = u32::from(esc - b'0');
+                        for _ in 0..2 {
+                            match it.peek() {
+                                Some(d @ b'0'..=b'7') => {
+                                    v = v * 8 + u32::from(d - b'0');
+                                    it.next();
+                                }
+                                _ => break,
+                            }
+                        }
+                        u8::try_from(v).ok()?
+                    }
+                    _ => return None,
+                };
+                bytes.push(decoded);
+            }
+            other => bytes.push(other),
+        }
+    }
+    None
+}
+
+/// A path from a `rename from` / `rename to` header line, decoding git's quoting.
 fn unquote_git_path(raw: &str) -> String {
-    let t = raw.trim();
-    t.strip_prefix('"')
-        .and_then(|r| r.strip_suffix('"'))
-        .unwrap_or(t)
-        .to_string()
+    let t = raw.trim_end_matches(['\r', '\n']);
+    if t.starts_with('"')
+        && let Some(decoded) = decode_git_quoted(t)
+    {
+        return decoded;
+    }
+    t.trim().to_string()
+}
+
+/// The path in a `--- a/x` or `+++ b/x` header (`rest` is what follows `--- `), with `side`
+/// being `a/` or `b/`. Quoted names (`+++ "b/we\"ird.py"`) are decoded.
+fn diff_header_path(rest: &str, side: &str) -> Option<String> {
+    if rest.starts_with('"') {
+        return decode_git_quoted(rest)?
+            .strip_prefix(side)
+            .map(str::to_string);
+    }
+    rest.strip_prefix(side).map(|p| p.trim().to_string())
 }
 
 fn parse_unified_diff_full(raw: &str, repo_dir: Option<&Path>, new_side: &NewSide) -> ParsedDiff {
@@ -1518,8 +1564,10 @@ fn parse_unified_diff_full(raw: &str, repo_dir: Option<&Path>, new_side: &NewSid
                     });
                 }
                 continue;
-            } else if let Some(old_path) = line.strip_prefix("--- a/") {
-                let old = old_path.trim().to_string();
+            } else if let Some(old) = line
+                .strip_prefix("--- ")
+                .and_then(|r| diff_header_path(r, "a/"))
+            {
                 touched.insert(old.clone());
                 cur_old_file = Some(old);
                 continue;
@@ -1527,8 +1575,10 @@ fn parse_unified_diff_full(raw: &str, repo_dir: Option<&Path>, new_side: &NewSid
                 cur_old_file = None;
                 cur_is_new_file = true;
                 continue;
-            } else if let Some(path) = line.strip_prefix("+++ b/") {
-                let p = path.trim().to_string();
+            } else if let Some(p) = line
+                .strip_prefix("+++ ")
+                .and_then(|r| diff_header_path(r, "b/"))
+            {
                 touched.insert(p.clone());
                 files.entry(p.clone()).or_default();
                 cur_file = Some(p);

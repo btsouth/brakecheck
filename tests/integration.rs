@@ -4205,28 +4205,83 @@ fn branch_plus_working_tree_reads_gate_config_from_the_merge_base() {
     assert_eq!(local["total_candidates"], 0, "report: {local}");
 }
 
+/// Names git C-quotes even with `core.quotePath=false`. Not valid file names on Windows.
+#[cfg(unix)]
+const QUOTED_PY: &str = "pkg/say \"hi\"\\back.py";
+#[cfg(unix)]
+const TAB_PY: &str = "pkg/tab\there.py";
+
+#[cfg(unix)]
 #[test]
-fn non_ascii_dirty_file_still_counts_as_uncommitted_work() {
+fn dirty_and_untracked_files_with_quoted_names_count_as_uncommitted_work() {
+    // Each listing (`diff --name-only`, `ls-files --others`) must use `-z`: in its line form
+    // git quotes these names, and the quoted text is not a `.py` path.
+    for (dirty, untracked) in [(true, false), (false, true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        init_main_repo(root);
+        write_file(root, QUOTED_PY, "def a():\n    return 1\n");
+        commit_all(root, "init");
+        git(root, &["checkout", "-q", "-b", "feature"]);
+        write_file(root, "pkg/a.py", GUARDED_PY);
+        commit_all(root, "work");
+        let mut expect = vec!["pkg/a.py"];
+        if dirty {
+            write_file(root, QUOTED_PY, GUARDED_PY);
+            expect.push(QUOTED_PY);
+        }
+        if untracked {
+            write_file(root, TAB_PY, GUARDED_PY);
+            expect.push(TAB_PY);
+        }
+
+        let (_, report) = run_json(root, cache.path(), &["--dry-run"]);
+        assert_eq!(
+            report["diff_range"], "main...HEAD + working tree",
+            "report: {report}"
+        );
+        let files = survivor_files(&report);
+        for name in expect {
+            assert!(files.contains(&name.to_string()), "{name:?}: {report}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn files_with_quoted_names_are_mutated_and_audited() {
     let tmp = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let root = tmp.path();
+    let quoted_test = "tests/test_\"q\".py";
     init_main_repo(root);
-    write_file(root, "pkg/café.py", "def a():\n    return 1\n");
+    write_file(root, "pkg/a.py", "def a():\n    return 1\n");
+    write_file(root, quoted_test, "def test_a():\n    assert a() == 1\n");
     commit_all(root, "init");
     git(root, &["checkout", "-q", "-b", "feature"]);
-    write_file(root, "pkg/a.py", GUARDED_PY);
+    write_file(root, QUOTED_PY, GUARDED_PY);
+    write_file(
+        root,
+        quoted_test,
+        "import pytest\n\n@pytest.mark.skip(reason=\"later\")\ndef test_a():\n    assert a() == 1\n",
+    );
     commit_all(root, "work");
-    write_file(root, "pkg/café.py", GUARDED_PY);
 
     let (_, report) = run_json(root, cache.path(), &["--dry-run"]);
-    assert_eq!(
-        report["diff_range"], "main...HEAD + working tree",
-        "report: {report}"
-    );
+    assert_eq!(report["diff_range"], "main...HEAD", "report: {report}");
     assert!(
-        survivor_files(&report).contains(&"pkg/café.py".to_string()),
+        survivor_files(&report).contains(&QUOTED_PY.to_string()),
         "report: {report}"
     );
+    let skipped_in_quoted = report["hollow_findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| {
+            f["file"].as_str() == Some(quoted_test) && f["kind"].as_str() == Some("test-skipped")
+        });
+    assert!(skipped_in_quoted, "report: {report}");
 }
 
 fn has_base_config_note(report: &serde_json::Value) -> bool {
