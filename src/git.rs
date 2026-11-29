@@ -1366,6 +1366,8 @@ diff --git a/src/doc.ts b/src/doc.ts
 +@pytest.mark.skipif(2 > 1, reason="later")
 +@pytest.mark.skipif(sys.platform == "win32", reason="posix only")
 +@unittest.skipUnless(HAS_GPU, "gpu")
++@pytest.mark.skipif(True,
++@unittest.skipIf(True,
 "#;
         let (_files, findings) = parse_unified_diff(sample);
         let mut lines: Vec<usize> = findings
@@ -1374,6 +1376,7 @@ diff --git a/src/doc.ts b/src/doc.ts
             .map(|f| f.line)
             .collect();
         lines.sort();
-        assert_eq!(lines, vec![2, 3], "{findings:?}");
+        // The last two are decorators whose arguments continue on the next line.
+        assert_eq!(lines, vec![2, 3, 6, 7], "{findings:?}");
     }
 }

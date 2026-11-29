@@ -1721,6 +1721,10 @@ def test_skip_if_zero():
 @pytest.mark.skipif("True; False", reason="l")
 def test_string_two_statements():
     assert run() == 0
+
+@pytest.mark.skipif(False, reason="True")
+def test_reason_is_not_a_condition():
+    assert run() == 0
 "#;
         let lines: BTreeSet<usize> = (1..=100).collect();
         let res = audit_hollow_tests_detailed("test_skipif.py", src, &lines, true).unwrap();
