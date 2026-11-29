@@ -1012,7 +1012,7 @@ fn py_int_value(text: &str) -> Option<i128> {
 }
 
 /// True when `child` of `parent` only runs on some executions. A constant-true `if` body
-/// (`if True:`), a `try` body, and a lone `case _:` always run, so a skip there is unconditional.
+/// (`if True:`) and a lone `case _:` always run, so a skip there is unconditional.
 fn py_child_guarded(parent: Node<'_>, child: Node<'_>, source: &str) -> bool {
     if child.kind() == "case_clause" {
         return !py_is_catch_all_first_case(child, source);
@@ -1032,10 +1032,8 @@ fn py_child_guarded(parent: Node<'_>, child: Node<'_>, source: &str) -> bool {
             // `elif` / `else`
             child.is_named()
         }
-        "try_statement" => {
-            matches!(child.kind(), "except_clause" | "except_group_clause")
-                && !py_try_body_always_raises(parent)
-        }
+        // Any part of a `try` may be skipped by an earlier raise, so all of it is guarded.
+        "try_statement" => true,
         _ => false,
     }
 }
@@ -1066,14 +1064,6 @@ fn py_is_catch_all_first_case(case: Node<'_>, source: &str) -> bool {
             && chars.all(|c| c == '_' || c.is_alphanumeric())
             && !matches!(t, "None" | "True" | "False")
     }
-}
-
-/// `try:` whose body starts with `raise`, so its `except` handlers always run.
-fn py_try_body_always_raises(try_node: Node<'_>) -> bool {
-    try_node
-        .child_by_field_name("body")
-        .and_then(|b| b.named_child(0))
-        .is_some_and(|first| first.kind() == "raise_statement")
 }
 
 pub fn audit_hollow_tests(
@@ -1473,24 +1463,10 @@ def test_one_eq_one():
         pytest.skip("d")
     assert run() == 0
 
-def test_try_body():
-    try:
-        pytest.skip("e")
-    finally:
-        cleanup()
-    assert run() == 0
-
 def test_catch_all_case():
     match mode:
         case _:
             pytest.skip("f")
-    assert run() == 0
-
-def test_raise_then_except():
-    try:
-        raise ValueError()
-    except ValueError:
-        pytest.skip("g")
     assert run() == 0
 
 def test_skip_in_condition():
@@ -1629,6 +1605,23 @@ def test_bytes_never_equal_text():
     if b"a" == "a":
         pytest.skip("r")
     assert run() == 0
+
+def test_skip_after_a_call_that_may_raise():
+    try:
+        subprocess.check_call(["docker", "info"])
+        pytest.skip("docker present")
+    except FileNotFoundError:
+        docker = None
+    assert run() == 0
+
+def test_skip_in_try_else():
+    try:
+        import tomllib
+    except ImportError:
+        tomllib = None
+    else:
+        pytest.skip("tomllib present")
+    assert run() == 0
 "#;
 
     #[test]
@@ -1655,11 +1648,9 @@ def test_bytes_never_equal_text():
                 "test_is_not",
                 "test_one_eq_one",
                 "test_ordered_chain",
-                "test_raise_then_except",
                 "test_same_string",
                 "test_skip_in_condition",
                 "test_strings_differ",
-                "test_try_body",
                 "test_two_gt_one",
             ],
             "{:?}",
