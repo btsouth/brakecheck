@@ -2,6 +2,17 @@
 
 All notable changes to `brakecheck` are documented here.
 
+## [0.5.0] - 2026-11-29
+
+### Fixes and new checks
+- **In-place runs use an OS file lock:** the kernel drops the lock when a run exits or is killed, so a leftover `.brakecheck/lock` never blocks the next run and a reused pid no longer matters. On a filesystem without file locks brakecheck warns and uses a pid file, `.brakecheck/lock.pid`, which `brakecheck recover` clears. Building from source now needs Rust 1.89.
+- **A killed run is recovered before the next one reads the diff:** an in-place run killed with SIGKILL used to leave instrumented files that the next run read as source, and it could panic on them. Every run, `audit` included, now restores them first. If you edited such a file since, the run stops and says how to restore the backup or keep your edit.
+- **Constant skips in Go and Python:** a skip behind a guard that is always true, such as `if true { t.Skip() }`, `if True: pytest.skip()` or `@unittest.skipIf(True, ...)`, is reported as an unconditional skip.
+- **TypeScript assertions and skips:** `expect(x)` with no matcher, and an uncalled chain such as `expect(x).toBe;` on its own line, no longer count as assertions. A skip whose condition is a constant, such as `test.fixme(true, ...)`, is reported. An `expect` defined in the file or imported from a library that is not Jest style is left alone.
+- **TypeScript `||` flips:** the `||` to `&&` flip is applied in conditions and boolean returns but not to value defaults (`name || 'anon'`) or narrowing checks (`!user || !user.active`).
+- **Quoted file names:** paths that git quotes in a diff (non ASCII names, tabs, quotes) are decoded, so those files are mutated and checked.
+- **Moving the config away:** renaming the root `.brakecheck.toml` is reported as a weakened config.
+
 ## [0.4.1] - 2026-11-28
 
 ### Real-World Audit Accuracy & Helper Resolution
