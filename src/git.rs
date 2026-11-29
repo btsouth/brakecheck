@@ -53,6 +53,32 @@ pub fn is_test_file(rel_path: &str) -> bool {
         .any(|suffix| lower.ends_with(suffix))
 }
 
+/// Whether the default test runner for the file's language collects it by name: pytest
+/// `test_*.py` / `*_test.py` (and Django `tests.py`), Go `*_test.go`, Jest/Vitest `.test.` /
+/// `.spec.` / `__tests__/`. `None` for languages whose runner does not select files by name.
+fn matches_runner_file_pattern(rel_path: &str) -> Option<bool> {
+    use crate::mutant::LanguageId;
+    let lower = rel_path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    match LanguageId::from_path(rel_path)? {
+        LanguageId::Python => Some(
+            (name.starts_with("test_") && name.ends_with(".py"))
+                || name.ends_with("_test.py")
+                || name == "tests.py",
+        ),
+        LanguageId::Go => Some(name.ends_with("_test.go")),
+        LanguageId::Rust => None,
+        _ => Some(
+            name.contains(".test.")
+                || name.contains(".spec.")
+                // Deno `foo_test.ts`
+                || name.contains("_test.")
+                || lower.starts_with("__tests__/")
+                || lower.contains("/__tests__/"),
+        ),
+    }
+}
+
 fn git_cmd(repo_dir: &Path, args: &[&str]) -> Result<std::process::Output> {
     Command::new("git")
         .arg("-c")
@@ -1528,6 +1554,12 @@ fn parse_unified_diff_full(raw: &str, repo_dir: Option<&Path>, new_side: &NewSid
                         // `tests/test_model.py` -> `tests/test_model.py.off`: still under the
                         // test path, but no runner reads the new name as code.
                         Some("whose extension no test runner reads as the same language")
+                    } else if matches_runner_file_pattern(old) == Some(true)
+                        && matches_runner_file_pattern(&new) == Some(false)
+                    {
+                        // `tests/test_model.py` -> `tests/model.py`: pytest only collects
+                        // `test_*.py` / `*_test.py`, so the tests silently stop running.
+                        Some("whose name the test runner's file pattern no longer matches")
                     } else {
                         None
                     };
@@ -2086,6 +2118,92 @@ rename to tests/b.test.tsx
             vec!["tests/test_model.py", "tests/test_io.py"],
             "{findings:?}"
         );
+    }
+
+    #[test]
+    fn test_file_renamed_out_of_the_runner_file_pattern_is_flagged() {
+        fn rename(from: &str, to: &str) -> String {
+            format!(
+                "diff --git a/{from} b/{to}\nsimilarity index 100%\nrename from {from}\nrename to {to}\n"
+            )
+        }
+        let flagged = [
+            ("tests/test_model.py", "tests/model.py"),
+            ("tests/model_test.py", "tests/model.py"),
+            ("app/tests.py", "app/checks.py"),
+            ("pkg/store_test.go", "pkg/tests/store.go"),
+            ("test/store_test.go", "test/store.go"),
+            ("tests/a.test.ts", "tests/a.ts"),
+            ("test/b.spec.js", "test/b.js"),
+            ("src/__tests__/c.ts", "src/tests/c.ts"),
+        ];
+        let honest = [
+            ("tests/test_model.py", "tests/unit/test_model.py"),
+            ("tests/test_model.py", "tests/test_models.py"),
+            ("tests/model_test.py", "tests/test_model.py"),
+            ("pkg/store_test.go", "internal/store/store_test.go"),
+            ("tests/a.test.ts", "tests/unit/a.spec.ts"),
+            ("src/__tests__/c.ts", "src/__tests__/unit/c.ts"),
+            ("src/__tests__/c.ts", "src/c.test.ts"),
+            // Helpers that the runner never collected by name may move freely.
+            ("tests/helpers.py", "tests/support/helpers.py"),
+            ("tests/fixtures.ts", "tests/support/fixtures.ts"),
+            ("tests/common/mod.rs", "tests/support/mod.rs"),
+        ];
+        for (from, to) in flagged {
+            let (_files, findings) = parse_unified_diff(&rename(from, to));
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.kind == FindingKind::TestDeleted && f.file == from),
+                "{from} -> {to} must be flagged: {findings:?}"
+            );
+        }
+        for (from, to) in honest {
+            let (_files, findings) = parse_unified_diff(&rename(from, to));
+            assert!(findings.is_empty(), "{from} -> {to}: {findings:?}");
+        }
+    }
+
+    #[test]
+    fn c_quoted_paths_in_diff_headers_are_decoded() {
+        let sample = r#"diff --git "a/tests/test_\"q\".py" "b/tests/test_\"q\".py"
+--- "a/tests/test_\"q\".py"
++++ "b/tests/test_\"q\".py"
+@@ -1,0 +2,1 @@
++@pytest.mark.skip(reason="later")
+diff --git "a/src/caf\303\251\tx\\y.py" "b/src/caf\303\251\tx\\y.py"
+new file mode 100644
+--- /dev/null
++++ "b/src/caf\303\251\tx\\y.py"
+@@ -0,0 +1,2 @@
++def f():
++    return 1
+diff --git "a/tests/new\nline_test.py" "b/tests/moved.py"
+similarity index 100%
+rename from "tests/new\nline_test.py"
+rename to "tests/moved.py"
+"#;
+        let (files, findings) = parse_unified_diff(sample);
+        assert_eq!(
+            files.get("src/caf\u{e9}\tx\\y.py"),
+            Some(&BTreeSet::from([1, 2])),
+            "{files:?}"
+        );
+        assert!(
+            findings.iter().any(|f| f.kind == FindingKind::TestSkipped
+                && f.file == "tests/test_\"q\".py"
+                && f.line == 2),
+            "{findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.kind == FindingKind::TestDeleted && f.file == "tests/new\nline_test.py"),
+            "{findings:?}"
+        );
+        assert_eq!(decode_git_quoted(r#""\101\x""#), None, "unknown escape");
+        assert_eq!(decode_git_quoted(r#""open"#), None, "no closing quote");
     }
 
     #[test]
