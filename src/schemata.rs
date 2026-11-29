@@ -12,6 +12,9 @@ pub const PROBE_ENV_VAR: &str = "__BC_PROBE";
 const STATE_DIR: &str = ".brakecheck";
 const JOURNAL_FILE: &str = "journal.json";
 const LOCK_FILE: &str = "lock";
+/// Lock used instead of `LOCK_FILE` on filesystems without file locks: whoever creates it holds
+/// it, and one whose process is gone is stale.
+const PID_LOCK_FILE: &str = "lock.pid";
 
 /// Active run state shared with the process-wide SIGINT/SIGTERM/SIGHUP handler.
 /// Updated per run so MCP mode restores cleanly across multiple tool calls!
@@ -131,7 +134,7 @@ fn ensure_state_dir_ignored(state_dir: &Path) {
 fn cleanup_state_dir_if_idle(state_dir: &Path) {
     let has_journal = state_dir.join(JOURNAL_FILE).exists();
     let has_backups = state_dir.join("backups").exists();
-    let has_lock = state_dir.join(LOCK_FILE).exists();
+    let has_lock = state_dir.join(LOCK_FILE).exists() || state_dir.join(PID_LOCK_FILE).exists();
     if !has_journal && !has_backups && !has_lock {
         let _ = std::fs::remove_file(state_dir.join(".gitignore"));
         let _ = std::fs::remove_dir(state_dir);
@@ -172,6 +175,16 @@ impl LockFile {
 
     /// `between` runs after each open and before its lock, so tests can race another holder.
     fn try_acquire_hooked(state_dir: &Path, between: &mut dyn FnMut()) -> Result<LockAttempt> {
+        Self::try_acquire_with(state_dir, between, &|f: &std::fs::File| f.try_lock())
+    }
+
+    /// `try_lock` stands in for `File::try_lock`, so tests can act as a filesystem without
+    /// file locks.
+    fn try_acquire_with(
+        state_dir: &Path,
+        between: &mut dyn FnMut(),
+        try_lock: &dyn Fn(&std::fs::File) -> Result<(), std::fs::TryLockError>,
+    ) -> Result<LockAttempt> {
         let lock_path = state_dir.join(LOCK_FILE);
         // A releasing holder deletes the file (and maybe the empty directory) just before it
         // lets go. If we opened the file before that, our lock is on a file nobody else can
@@ -189,14 +202,10 @@ impl LockFile {
                 Ok(f) => f,
                 // The directory went away between creating and opening it.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                // Windows refuses to open a file whose deletion is still pending.
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    return Ok(LockAttempt::Busy(read_lock_holder(&lock_path)));
-                }
-                Err(e) => return Err(e).context("open .brakecheck/lock"),
+                Err(e) => return open_error(e, &lock_path),
             };
             between();
-            match file.try_lock() {
+            match try_lock(&file) {
                 Ok(()) => {}
                 Err(std::fs::TryLockError::WouldBlock) => {
                     return Ok(LockAttempt::Busy(read_lock_holder(&lock_path)));
@@ -204,8 +213,10 @@ impl LockFile {
                 Err(std::fs::TryLockError::Error(e)) if file_locks_unsupported(&e) => {
                     drop(file);
                     eprintln!(
-                        "brakecheck: warning: this filesystem does not support file locks ({e}); using a pid file for .brakecheck/lock instead"
+                        "brakecheck: warning: this filesystem does not support file locks ({e}); using the pid file .brakecheck/{PID_LOCK_FILE} instead"
                     );
+                    // The file opened above only probed for lock support; it locks nothing here.
+                    let _ = std::fs::remove_file(&lock_path);
                     return Self::acquire_pid_file(state_dir);
                 }
                 Err(std::fs::TryLockError::Error(e)) => {
@@ -238,7 +249,7 @@ impl LockFile {
     /// The pid-file lock for filesystems without file locks: `create_new`, and a file whose
     /// process is gone is stale.
     fn acquire_pid_file(state_dir: &Path) -> Result<LockAttempt> {
-        let lock_path = state_dir.join(LOCK_FILE);
+        let lock_path = state_dir.join(PID_LOCK_FILE);
         let create = || {
             std::fs::OpenOptions::new()
                 .write(true)
@@ -256,7 +267,7 @@ impl LockFile {
                 let _ = std::fs::remove_file(&lock_path);
                 create().context("re-acquire stale brakecheck lock")?
             }
-            Err(e) => return Err(e).context("create .brakecheck/lock"),
+            Err(e) => return Err(e).context("create .brakecheck/lock.pid"),
         };
         ensure_state_dir_ignored(state_dir);
         let _ = writeln!(f, "{}", std::process::id());
@@ -265,6 +276,16 @@ impl LockFile {
             file: None,
         }))
     }
+}
+
+/// An error opening the lock file. Windows refuses to open a file whose deletion is still
+/// pending, which means another run is just letting go; anywhere else (a read-only checkout,
+/// a lock file owned by another user) the real error is reported.
+fn open_error(e: std::io::Error, lock_path: &Path) -> Result<LockAttempt> {
+    if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied {
+        return Ok(LockAttempt::Busy(read_lock_holder(lock_path)));
+    }
+    Err(e).context("create .brakecheck/lock")
 }
 
 /// True for the errors a filesystem without file-lock support returns (`ENOLCK`,
@@ -373,6 +394,21 @@ pub fn recover_explicit(repo_dir: &Path, force: bool) -> Result<RecoverReport> {
     let state_dir = repo_dir.join(STATE_DIR);
     let lock_path = state_dir.join(LOCK_FILE);
     let mut cleared_lock = false;
+
+    // The pid-file lock (filesystems without file locks) is cleared as it always was: when its
+    // process is gone, or with `--force`.
+    let pid_path = state_dir.join(PID_LOCK_FILE);
+    if pid_path.exists() {
+        let pid_str = read_lock_holder(&pid_path);
+        let alive = pid_str.parse::<u32>().is_ok_and(process_alive);
+        if alive && !force {
+            anyhow::bail!(
+                "brakecheck process (pid {pid_str}) appears to still be running; wait for it to finish or pass `brakecheck recover --force`"
+            );
+        }
+        let _ = std::fs::remove_file(&pid_path);
+        cleared_lock = true;
+    }
 
     // Hold the lock while restoring. A lock file nobody holds is what a killed run leaves.
     let mut lock: Option<LockFile> = None;
@@ -521,6 +557,7 @@ fn ensure_signal_handler() {
                 let _ = recover_with_mode(&st.repo_dir, false);
                 let state_dir = st.repo_dir.join(STATE_DIR);
                 let _ = std::fs::remove_file(state_dir.join(LOCK_FILE));
+                let _ = std::fs::remove_file(state_dir.join(PID_LOCK_FILE));
                 cleanup_state_dir_if_idle(&state_dir);
                 st.restored = true;
             }
@@ -1406,24 +1443,84 @@ mod tests {
         assert!(!file_locks_unsupported(&std::io::Error::from_raw_os_error(
             nix::errno::Errno::EACCES as i32
         )));
+    }
 
+    #[test]
+    fn without_file_locks_the_pid_file_really_takes_the_lock() {
+        // A filesystem without file locks (NFS without lockd, some SMB mounts).
+        let unsupported = |_: &std::fs::File| -> Result<(), std::fs::TryLockError> {
+            Err(std::fs::TryLockError::Error(std::io::Error::from(
+                std::io::ErrorKind::Unsupported,
+            )))
+        };
+        let attempt =
+            |state: &Path| LockFile::try_acquire_with(state, &mut || {}, &unsupported).unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let state = tmp.path().join(STATE_DIR);
+
+        let first = match attempt(&state) {
+            LockAttempt::Acquired(lock) => lock,
+            LockAttempt::Busy(pid) => panic!("first run must get the lock, not busy ({pid})"),
+        };
+        assert_eq!(
+            std::fs::read_to_string(state.join(PID_LOCK_FILE))
+                .unwrap()
+                .trim(),
+            std::process::id().to_string()
+        );
+        assert!(!state.join(LOCK_FILE).exists(), "probe file removed");
+        assert!(state.join(".gitignore").exists(), "state dir is ignored");
+        match attempt(&state) {
+            LockAttempt::Busy(pid) => assert_eq!(pid, std::process::id().to_string()),
+            LockAttempt::Acquired(_) => panic!("two holders of one lock"),
+        }
+        drop(first);
+        assert!(!state.exists(), "release leaves nothing behind");
+
+        // A pid file whose process is gone is taken over.
         std::fs::create_dir_all(&state).unwrap();
-        // A live pid holds the fallback lock; a dead one is stale.
-        std::fs::write(state.join(LOCK_FILE), format!("{}\n", std::process::id())).unwrap();
-        assert!(matches!(
-            LockFile::acquire_pid_file(&state).unwrap(),
-            LockAttempt::Busy(_)
-        ));
-        std::fs::write(state.join(LOCK_FILE), "999999999\n").unwrap();
-        match LockFile::acquire_pid_file(&state).unwrap() {
-            LockAttempt::Acquired(lock) => {
-                assert!(state.join(".gitignore").exists(), "state dir is ignored");
-                drop(lock);
-            }
+        std::fs::write(state.join(PID_LOCK_FILE), "999999999\n").unwrap();
+        match attempt(&state) {
+            LockAttempt::Acquired(lock) => drop(lock),
             LockAttempt::Busy(pid) => panic!("stale pid {pid} must be taken over"),
         }
         assert!(!state.exists());
+
+        // `recover` refuses a live one and `recover --force` clears it, as before.
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join(PID_LOCK_FILE),
+            format!("{}\n", std::process::id()),
+        )
+        .unwrap();
+        let err = recover_explicit(tmp.path(), false).unwrap_err().to_string();
+        assert!(err.contains("appears to still be running"), "{err}");
+        let rep = recover_explicit(tmp.path(), true).unwrap();
+        assert!(rep.cleared_lock, "{rep:?}");
+        assert!(!state.exists(), "forced recover clears the pid file");
+    }
+
+    #[test]
+    fn a_permission_error_on_the_lock_file_is_reported_as_such() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(LOCK_FILE);
+        let res = open_error(
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            &path,
+        );
+        if cfg!(windows) {
+            // Windows: a file whose deletion is still pending, so another run is letting go.
+            assert!(matches!(res, Ok(LockAttempt::Busy(_))));
+        } else {
+            let err = format!("{:#}", res.err().expect("must be an error"));
+            assert!(err.contains("create .brakecheck/lock"), "{err}");
+            assert!(err.to_lowercase().contains("permission denied"), "{err}");
+            assert!(!err.contains("another brakecheck process"), "{err}");
+        }
+        // Other errors are reported everywhere.
+        let err = open_error(std::io::Error::other("disk on fire"), &path)
+            .err()
+            .expect("must be an error");
+        assert!(format!("{err:#}").contains("disk on fire"));
     }
 }
