@@ -1163,6 +1163,7 @@ fn zero_matching_tests_short_circuits_only_for_builtin_plans() {
             root.to_str().unwrap(),
             "--files",
             "app.py",
+            "--no-cache",
             "--format",
             "json",
         ])
