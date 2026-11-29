@@ -142,6 +142,15 @@ struct LockFile {
 
 impl LockFile {
     fn acquire(state_dir: &Path) -> Result<Self> {
+        Self::acquire_or(state_dir, |pid| {
+            format!(
+                "another brakecheck process (pid {pid}) appears to be running in this repo; wait for it to finish (or if it crashed, run `brakecheck recover`)"
+            )
+        })
+    }
+
+    /// Like `acquire`, with the error text for a live holder built by `busy` from its pid.
+    fn acquire_or(state_dir: &Path, busy: impl Fn(&str) -> String) -> Result<Self> {
         std::fs::create_dir_all(state_dir).context("create .brakecheck")?;
         ensure_state_dir_ignored(state_dir);
         let lock_path = state_dir.join(LOCK_FILE);
@@ -162,7 +171,11 @@ impl LockFile {
                     .ok()
                     .map(|pid| !process_alive(pid))
                     .unwrap_or(false);
-                if is_stale {
+                // Only break the lock if it still names the same dead process, so a run that
+                // just replaced it is left alone.
+                let unchanged =
+                    || std::fs::read_to_string(&lock_path).is_ok_and(|now| now.trim() == pid_str);
+                if is_stale && unchanged() {
                     let _ = std::fs::remove_file(&lock_path);
                     let mut f = std::fs::OpenOptions::new()
                         .write(true)
@@ -172,10 +185,7 @@ impl LockFile {
                     let _ = writeln!(f, "{}", std::process::id());
                     Ok(Self { path: lock_path })
                 } else {
-                    anyhow::bail!(
-                        "another brakecheck process (pid {}) appears to be running in this repo; wait for it to finish (or if it crashed, run `brakecheck recover`)",
-                        pid_str
-                    );
+                    anyhow::bail!(busy(pid_str));
                 }
             }
             Err(e) => Err(e).context("create .brakecheck/lock"),
@@ -244,21 +254,14 @@ pub fn recover_stale_run(repo_dir: &Path) -> Result<usize> {
     if !state_dir.join(JOURNAL_FILE).exists() {
         return Ok(0);
     }
-    let lock_path = state_dir.join(LOCK_FILE);
-    if lock_path.exists() {
-        let holder = std::fs::read_to_string(&lock_path).unwrap_or_default();
-        let pid_str = holder.trim();
-        let stale = pid_str
-            .parse::<u32>()
-            .ok()
-            .map(|pid| !process_alive(pid))
-            .unwrap_or(false);
-        if !stale {
-            anyhow::bail!(
-                "another brakecheck process (pid {pid_str}) is instrumenting this repo in place; wait for it to finish (or if it crashed, run `brakecheck recover`)"
-            );
-        }
-    }
+    // Take the run lock for the whole recovery, so a run starting at the same moment cannot
+    // instrument files while we restore them. `acquire` refuses a live holder and breaks a lock
+    // whose process is gone; dropping it releases the lock.
+    let _lock = LockFile::acquire_or(&state_dir, |pid| {
+        format!(
+            "another brakecheck process (pid {pid}) is instrumenting this repo in place; wait for it to finish (or if it crashed, run `brakecheck recover`)"
+        )
+    })?;
     let rep = recover_with_mode(repo_dir, false)?;
     if !rep.skipped.is_empty() {
         anyhow::bail!(
@@ -266,9 +269,6 @@ pub fn recover_stale_run(repo_dir: &Path) -> Result<usize> {
             rep.skipped.join(", ")
         );
     }
-    // The run that held this lock is gone and its files are restored.
-    let _ = std::fs::remove_file(&lock_path);
-    cleanup_state_dir_if_idle(&state_dir);
     Ok(rep.restored)
 }
 
@@ -1201,5 +1201,58 @@ mod tests {
             "pristine file must not block future runs: {rep:?}"
         );
         assert!(!root.join(".brakecheck/journal.json").exists());
+    }
+
+    fn write_crashed_run(root: &Path) {
+        let inst = "INSTRUMENTED = 1\n";
+        std::fs::write(root.join("app.py"), inst).unwrap();
+        std::fs::create_dir_all(root.join(".brakecheck/backups")).unwrap();
+        std::fs::write(root.join(".brakecheck/backups/app.bak"), "ORIGINAL = 1\n").unwrap();
+        std::fs::write(
+            root.join(".brakecheck/journal.json"),
+            format!(
+                r#"{{"entries":[{{"rel_path":"app.py","backup_file":"app.bak","instrumented_sha256":"{}"}}]}}"#,
+                sha256_hex(inst.as_bytes())
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn startup_recovery_refuses_while_a_live_run_holds_the_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_crashed_run(root);
+        let held = LockFile::acquire(&root.join(STATE_DIR)).unwrap();
+        let err = recover_stale_run(root).unwrap_err().to_string();
+        assert!(err.contains("another brakecheck process"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("app.py")).unwrap(),
+            "INSTRUMENTED = 1\n",
+            "files of a live run must not be touched"
+        );
+        assert!(root.join(".brakecheck/lock").exists(), "live lock kept");
+        drop(held);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_recovery_takes_the_lock_and_releases_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_crashed_run(root);
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+        std::fs::write(root.join(".brakecheck/lock"), format!("{dead_pid}\n")).unwrap();
+
+        assert_eq!(recover_stale_run(root).unwrap(), 1);
+        assert_eq!(
+            std::fs::read_to_string(root.join("app.py")).unwrap(),
+            "ORIGINAL = 1\n"
+        );
+        assert!(!root.join(".brakecheck/lock").exists(), "lock released");
+        // The lock is free again for the next run.
+        drop(LockFile::acquire(&root.join(STATE_DIR)).unwrap());
     }
 }

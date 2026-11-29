@@ -305,9 +305,126 @@ pub fn collect_mutants(
     Ok(out)
 }
 
+/// Truth value of a constant boolean expression (`true`, `!false`, `1 == 1`), or `None` when it
+/// depends on anything at run time.
+fn go_const_truth(node: Node<'_>, source: &str) -> Option<bool> {
+    match node.kind() {
+        "true" => Some(true),
+        "false" => Some(false),
+        "parenthesized_expression" => node
+            .named_child(0)
+            .and_then(|inner| go_const_truth(inner, source)),
+        "unary_expression" => {
+            let op = node.child_by_field_name("operator")?;
+            if node_text(op, source) != "!" {
+                return None;
+            }
+            go_const_truth(node.child_by_field_name("operand")?, source).map(|v| !v)
+        }
+        "binary_expression" => {
+            let left = node.child_by_field_name("left")?;
+            let right = node.child_by_field_name("right")?;
+            let op = node_text(node.child_by_field_name("operator")?, source);
+            match op {
+                "&&" | "||" => {
+                    let l = go_const_truth(left, source);
+                    match (op, l) {
+                        ("&&", Some(false)) | ("||", Some(true)) => l,
+                        (_, Some(_)) => go_const_truth(right, source),
+                        _ => None,
+                    }
+                }
+                "==" | "!=" => {
+                    let literal = |n: Node<'_>| {
+                        matches!(
+                            n.kind(),
+                            "int_literal"
+                                | "interpreted_string_literal"
+                                | "raw_string_literal"
+                                | "true"
+                                | "false"
+                        )
+                    };
+                    if !literal(left) || !literal(right) || left.kind() != right.kind() {
+                        return None;
+                    }
+                    let equal = node_text(left, source) == node_text(right, source);
+                    if !equal && left.kind() == "int_literal" {
+                        return None;
+                    }
+                    Some(if op == "==" { equal } else { !equal })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// True when `child` of `parent` only runs on some executions. A constant-true `if` body
+/// (`if true {`), the first `case true:` of a tagless switch, and a lone `default:` always run,
+/// so a skip there is unconditional.
+fn go_child_guarded(parent: Node<'_>, child: Node<'_>, source: &str) -> bool {
+    let has_sibling_kind = |kinds: &[&str]| {
+        let mut c = parent.walk();
+        parent
+            .named_children(&mut c)
+            .any(|n| kinds.contains(&n.kind()))
+    };
+    match parent.kind() {
+        "if_statement" => {
+            let is_field = |f: &str| {
+                parent
+                    .child_by_field_name(f)
+                    .is_some_and(|n| n.id() == child.id())
+            };
+            if is_field("consequence") {
+                return parent
+                    .child_by_field_name("condition")
+                    .and_then(|c| go_const_truth(c, source))
+                    != Some(true);
+            }
+            is_field("alternative")
+        }
+        "expression_switch_statement" => match child.kind() {
+            "default_case" => has_sibling_kind(&["expression_case"]),
+            "expression_case" => {
+                let tagless = parent.child_by_field_name("value").is_none();
+                let mut prev = child.prev_named_sibling();
+                while let Some(p) = prev {
+                    if p.kind() == "expression_case" {
+                        return true;
+                    }
+                    prev = p.prev_named_sibling();
+                }
+                let always = tagless
+                    && child.child_by_field_name("value").is_some_and(|list| {
+                        let mut c = list.walk();
+                        list.named_children(&mut c)
+                            .any(|v| go_const_truth(v, source) == Some(true))
+                    });
+                !always
+            }
+            _ => false,
+        },
+        "type_switch_statement" => match child.kind() {
+            "default_case" => has_sibling_kind(&["type_case"]),
+            "type_case" => true,
+            _ => false,
+        },
+        "select_statement" => match child.kind() {
+            "default_case" => has_sibling_kind(&["communication_case"]),
+            "communication_case" => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// Lines the diff-mode skip check must not flag: comment/string text and `Skip` calls guarded by
-/// an `if` / `switch` / `select` inside their function (`if testing.Short() { t.Skip("slow") }`).
-/// `None` when the file does not parse cleanly.
+/// a real `if` / `switch` / `select` condition inside their function
+/// (`if testing.Short() { t.Skip("slow") }`). A constant guard such as `if true {` does not
+/// count. `None` when the file does not parse cleanly.
 pub fn skip_veto_lines(source: &str) -> Option<BTreeSet<usize>> {
     let mut parser = make_parser().ok()?;
     let tree = parser.parse(source, None)?;
@@ -321,10 +438,6 @@ pub fn skip_veto_lines(source: &str) -> Option<BTreeSet<usize>> {
         // A closure (subtest body) starts a fresh scope: a skip there is judged on its own.
         let inside_cond = match node.kind() {
             "func_literal" | "function_declaration" | "method_declaration" => false,
-            "if_statement"
-            | "expression_switch_statement"
-            | "type_switch_statement"
-            | "select_statement" => true,
             _ => inside_cond,
         };
         if inside_cond
@@ -338,7 +451,8 @@ pub fn skip_veto_lines(source: &str) -> Option<BTreeSet<usize>> {
         }
         let mut c = node.walk();
         for ch in node.children(&mut c) {
-            walk(ch, source, inside_cond, out);
+            let guarded = inside_cond || go_child_guarded(node, ch, source);
+            walk(ch, source, guarded, out);
         }
     }
     walk(root, source, false, &mut out);
@@ -607,14 +721,7 @@ pub fn audit_hollow_tests_detailed(
             *saw_return = true;
             return false;
         }
-        let now_cond = inside_cond
-            || matches!(
-                node.kind(),
-                "if_statement"
-                    | "expression_switch_statement"
-                    | "type_switch_statement"
-                    | "select_statement"
-            );
+        let now_cond = inside_cond;
         if !now_cond
             && !*saw_return
             && node.kind() == "call_expression"
@@ -629,7 +736,8 @@ pub fn audit_hollow_tests_detailed(
         }
         let mut c = node.walk();
         for ch in node.children(&mut c) {
-            if has_unconditional_go_skip(ch, source, t_names, now_cond, saw_return) {
+            let guarded = now_cond || go_child_guarded(node, ch, source);
+            if has_unconditional_go_skip(ch, source, t_names, guarded, saw_return) {
                 return true;
             }
         }
@@ -834,6 +942,154 @@ func TestSub(t *testing.T) {
         assert!(
             skip_veto_lines("package demo\nfunc TestX(t *testing.T) { if a { t.Skip() ").is_none(),
             "a file that does not parse must fall back to the textual check"
+        );
+    }
+
+    const GO_CONSTANT_GUARDS: &str = r#"package demo
+
+import "testing"
+
+func TestIfTrue(t *testing.T) {
+	if true {
+		t.Skip("a")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestNotFalse(t *testing.T) {
+	if !false {
+		t.Skip("b")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestOneEqOne(t *testing.T) {
+	if 1 == 1 {
+		t.Skip("c")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestLoneDefault(t *testing.T) {
+	switch {
+	default:
+		t.Skip("d")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestCaseTrue(t *testing.T) {
+	switch {
+	case true:
+		t.Skip("e")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestSelectDefault(t *testing.T) {
+	select {
+	default:
+		t.Skip("f")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+"#;
+
+    const GO_REAL_GUARDS: &str = r#"package demo
+
+import "testing"
+
+func TestShort(t *testing.T) {
+	if testing.Short() {
+		t.Skip("a")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestElse(t *testing.T) {
+	if true {
+	} else {
+		t.Skip("b")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestDefaultAfterCase(t *testing.T) {
+	switch os {
+	case "linux":
+	default:
+		t.Skip("c")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
+func TestSecondCase(t *testing.T) {
+	switch {
+	case slow:
+	case true:
+		t.Skip("d")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+"#;
+
+    fn go_skip_lines(src: &str) -> Vec<usize> {
+        src.lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains("t.Skip("))
+            .map(|(i, _)| i + 1)
+            .collect()
+    }
+
+    #[test]
+    fn constant_guards_do_not_excuse_a_skip() {
+        let veto = skip_veto_lines(GO_CONSTANT_GUARDS).unwrap();
+        for ln in go_skip_lines(GO_CONSTANT_GUARDS) {
+            assert!(!veto.contains(&ln), "line {ln} is an unconditional skip");
+        }
+        let lines: BTreeSet<usize> = (1..=80).collect();
+        let res =
+            audit_hollow_tests_detailed("demo_test.go", GO_CONSTANT_GUARDS, &lines, true).unwrap();
+        let mut skipped: Vec<&str> = res
+            .findings
+            .iter()
+            .filter(|f| f.kind == FindingKind::TestSkipped)
+            .map(|f| f.test_name.as_str())
+            .collect();
+        skipped.sort();
+        assert_eq!(
+            skipped,
+            vec![
+                "TestCaseTrue",
+                "TestIfTrue",
+                "TestLoneDefault",
+                "TestNotFalse",
+                "TestOneEqOne",
+                "TestSelectDefault",
+            ],
+            "{:?}",
+            res.findings
+        );
+    }
+
+    #[test]
+    fn real_guards_still_excuse_a_skip() {
+        let veto = skip_veto_lines(GO_REAL_GUARDS).unwrap();
+        for ln in go_skip_lines(GO_REAL_GUARDS) {
+            assert!(
+                veto.contains(&ln),
+                "line {ln} is a conditional skip: {veto:?}"
+            );
+        }
+        let lines: BTreeSet<usize> = (1..=80).collect();
+        let res =
+            audit_hollow_tests_detailed("demo_test.go", GO_REAL_GUARDS, &lines, true).unwrap();
+        assert!(
+            !res.findings
+                .iter()
+                .any(|f| f.kind == FindingKind::TestSkipped),
+            "{:?}",
+            res.findings
         );
     }
 }

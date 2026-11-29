@@ -195,6 +195,7 @@ fn scope_from_explicit_files(repo_dir: &Path, files: &[String]) -> Result<DiffSc
         changed_lines,
         tampering_findings: Vec::new(),
         config_base_rev: None,
+        warnings: Vec::new(),
     })
 }
 
@@ -1105,6 +1106,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             opts.config_base.as_deref(),
         )?
     };
+    pre_warnings.extend(scope.warnings.iter().cloned());
 
     // A branch or PR diff that edits `.brakecheck.toml` must not pick its own gate: read the
     // verdict-relevant settings from the base revision. Command-line flags still apply on top.

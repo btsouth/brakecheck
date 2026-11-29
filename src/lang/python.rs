@@ -746,9 +746,166 @@ fn py_decorator_skip_severity(dec_node: Node<'_>, source: &str) -> Option<Findin
     None
 }
 
+/// Truth value of a constant expression (`True`, `1`, `"x"`, `not False`, `1 == 1`), or `None`
+/// when it depends on anything at run time.
+fn py_const_truth(node: Node<'_>, source: &str) -> Option<bool> {
+    match node.kind() {
+        "true" => Some(true),
+        "false" | "none" => Some(false),
+        "integer" => py_int_value(node_text(node, source)).map(|v| v != 0),
+        "float" => {
+            let t = node_text(node, source)
+                .replace('_', "")
+                .to_ascii_lowercase();
+            if let Some(imag) = t.strip_suffix('j') {
+                return imag.parse::<f64>().ok().map(|v| v != 0.0);
+            }
+            t.parse::<f64>().ok().map(|v| v != 0.0)
+        }
+        "string" => {
+            let mut c = node.walk();
+            let mut has_text = false;
+            for ch in node.named_children(&mut c) {
+                match ch.kind() {
+                    "interpolation" => return None,
+                    "string_content" | "escape_sequence" if ch.end_byte() > ch.start_byte() => {
+                        has_text = true;
+                    }
+                    _ => {}
+                }
+            }
+            Some(has_text)
+        }
+        "parenthesized_expression" => node
+            .named_child(0)
+            .and_then(|inner| py_const_truth(inner, source)),
+        "not_operator" => node
+            .child_by_field_name("argument")
+            .and_then(|a| py_const_truth(a, source))
+            .map(|v| !v),
+        "boolean_operator" => {
+            let l = py_const_truth(node.child_by_field_name("left")?, source);
+            let r = py_const_truth(node.child_by_field_name("right")?, source);
+            let op = node_text(node.child_by_field_name("operator")?, source);
+            match (op, l, r) {
+                ("and", Some(false), _) | ("or", Some(true), _) => l,
+                ("and" | "or", Some(_), r) => r,
+                _ => None,
+            }
+        }
+        "comparison_operator" => {
+            if node.named_child_count() != 2 {
+                return None;
+            }
+            let (a, b) = (node.named_child(0)?, node.named_child(1)?);
+            let literal = |n: Node<'_>| {
+                matches!(
+                    n.kind(),
+                    "integer" | "string" | "true" | "false" | "none" | "float"
+                )
+            };
+            if !literal(a) || !literal(b) {
+                return None;
+            }
+            let mut op = String::new();
+            let mut c = node.walk();
+            for ch in node.children(&mut c) {
+                if !ch.is_named() {
+                    op.push_str(node_text(ch, source));
+                    op.push(' ');
+                }
+            }
+            let (at, bt) = (node_text(a, source), node_text(b, source));
+            let equal = match (py_int_value(at), py_int_value(bt)) {
+                (Some(x), Some(y)) if a.kind() == "integer" && b.kind() == "integer" => x == y,
+                _ if at == bt => true,
+                _ => return None,
+            };
+            match op.trim() {
+                "==" | "is" => Some(equal),
+                "!=" | "is not" => Some(!equal),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn py_int_value(text: &str) -> Option<i128> {
+    let t = text.replace('_', "").to_ascii_lowercase();
+    let (digits, radix) = if let Some(h) = t.strip_prefix("0x") {
+        (h, 16)
+    } else if let Some(o) = t.strip_prefix("0o") {
+        (o, 8)
+    } else if let Some(b) = t.strip_prefix("0b") {
+        (b, 2)
+    } else {
+        (t.as_str(), 10)
+    };
+    i128::from_str_radix(digits, radix).ok()
+}
+
+/// True when `child` of `parent` only runs on some executions. A constant-true `if` body
+/// (`if True:`), a `try` body, and a lone `case _:` always run, so a skip there is unconditional.
+fn py_child_guarded(parent: Node<'_>, child: Node<'_>, source: &str) -> bool {
+    if child.kind() == "case_clause" {
+        return !py_is_catch_all_first_case(child, source);
+    }
+    match parent.kind() {
+        "if_statement" => {
+            let cond = parent.child_by_field_name("condition");
+            if cond.is_some_and(|c| c.id() == child.id()) {
+                return false;
+            }
+            if parent
+                .child_by_field_name("consequence")
+                .is_some_and(|c| c.id() == child.id())
+            {
+                return cond.and_then(|c| py_const_truth(c, source)) != Some(true);
+            }
+            // `elif` / `else`
+            child.is_named()
+        }
+        "try_statement" => {
+            matches!(child.kind(), "except_clause" | "except_group_clause")
+                && !py_try_body_always_raises(parent)
+        }
+        _ => false,
+    }
+}
+
+/// `case _:` (no guard) as the first case of its `match`: it always runs.
+fn py_is_catch_all_first_case(case: Node<'_>, source: &str) -> bool {
+    if case.child_by_field_name("guard").is_some() {
+        return false;
+    }
+    let mut prev = case.prev_named_sibling();
+    while let Some(p) = prev {
+        if p.kind() == "case_clause" {
+            return false;
+        }
+        prev = p.prev_named_sibling();
+    }
+    let mut c = case.walk();
+    let patterns: Vec<Node<'_>> = case
+        .named_children(&mut c)
+        .filter(|n| n.kind() == "case_pattern")
+        .collect();
+    patterns.len() == 1 && node_text(patterns[0], source).trim() == "_"
+}
+
+/// `try:` whose body starts with `raise`, so its `except` handlers always run.
+fn py_try_body_always_raises(try_node: Node<'_>) -> bool {
+    try_node
+        .child_by_field_name("body")
+        .and_then(|b| b.named_child(0))
+        .is_some_and(|first| first.kind() == "raise_statement")
+}
+
 /// Lines the diff-mode skip check must not flag: comment/string text and runtime skips guarded
-/// by an `if` / `try` / `match` (`if sys.platform == "win32": pytest.skip(...)`).
-/// `None` when the file does not parse cleanly.
+/// by a real condition (`if sys.platform == "win32": pytest.skip(...)`, an `except` handler,
+/// a `case`). A constant guard such as `if True:` does not count. `None` when the file does not
+/// parse cleanly.
 pub fn skip_veto_lines(source: &str) -> Option<BTreeSet<usize>> {
     let mut parser = make_parser().ok()?;
     let tree = parser.parse(source, None)?;
@@ -762,7 +919,6 @@ pub fn skip_veto_lines(source: &str) -> Option<BTreeSet<usize>> {
         // A nested function or class starts a fresh scope: a skip there is judged on its own.
         let inside_cond = match node.kind() {
             "function_definition" | "class_definition" | "lambda" => false,
-            "if_statement" | "try_statement" | "match_statement" => true,
             _ => inside_cond,
         };
         if inside_cond
@@ -779,7 +935,8 @@ pub fn skip_veto_lines(source: &str) -> Option<BTreeSet<usize>> {
         }
         let mut c = node.walk();
         for ch in node.children(&mut c) {
-            walk(ch, source, inside_cond, out);
+            let guarded = inside_cond || py_child_guarded(node, ch, source);
+            walk(ch, source, guarded, out);
         }
     }
     walk(root, source, false, &mut out);
@@ -826,11 +983,7 @@ pub fn audit_hollow_tests_detailed(
         self_mocks: &mut Vec<(usize, String)>,
         skip_sev: &mut Option<FindingSeverity>,
     ) {
-        let now_cond = inside_cond
-            || matches!(
-                node.kind(),
-                "if_statement" | "try_statement" | "match_statement"
-            );
+        let now_cond = inside_cond;
         match node.kind() {
             "assert_statement" => {
                 *asserts += 1;
@@ -907,7 +1060,7 @@ pub fn audit_hollow_tests_detailed(
                 file_module_stem,
                 test_subject_lower,
                 audit_skips,
-                now_cond,
+                now_cond || py_child_guarded(node, ch, source),
                 asserts,
                 strong,
                 tautologies,
@@ -1289,6 +1442,145 @@ pytest.skip("inside a string")
         assert!(
             skip_veto_lines("def test_x(:\n    if a:\n        pytest.skip('x')\n").is_none(),
             "a file that does not parse must fall back to the textual check"
+        );
+    }
+
+    const PY_CONSTANT_GUARDS: &str = r#"
+def test_if_true():
+    if True:
+        pytest.skip("a")
+    assert run() == 0
+
+def test_if_one():
+    if 1:
+        pytest.skip("b")
+    assert run() == 0
+
+def test_if_not_false():
+    if not False:
+        pytest.skip("c")
+    assert run() == 0
+
+def test_one_eq_one():
+    if 1 == 1:
+        pytest.skip("d")
+    assert run() == 0
+
+def test_try_body():
+    try:
+        pytest.skip("e")
+    finally:
+        cleanup()
+    assert run() == 0
+
+def test_catch_all_case():
+    match mode:
+        case _:
+            pytest.skip("f")
+    assert run() == 0
+
+def test_raise_then_except():
+    try:
+        raise ValueError()
+    except ValueError:
+        pytest.skip("g")
+    assert run() == 0
+"#;
+
+    const PY_REAL_GUARDS: &str = r#"
+def test_platform():
+    if sys.platform == "win32":
+        pytest.skip("a")
+    assert run() == 0
+
+def test_missing_dep():
+    try:
+        import numpy
+    except ImportError:
+        pytest.skip("b")
+    assert run() == 0
+
+def test_if_false_else():
+    if 0:
+        pass
+    else:
+        pytest.skip("c")
+    assert run() == 0
+
+def test_case():
+    match mode:
+        case "slow":
+            pytest.skip("d")
+        case _:
+            pytest.skip("e")
+    assert run() == 0
+
+def test_if_true_elif():
+    if flag:
+        pass
+    elif True:
+        pytest.skip("f")
+    assert run() == 0
+"#;
+
+    fn skip_lines(src: &str) -> Vec<usize> {
+        src.lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains("pytest.skip("))
+            .map(|(i, _)| i + 1)
+            .collect()
+    }
+
+    #[test]
+    fn constant_guards_do_not_excuse_a_skip() {
+        let veto = skip_veto_lines(PY_CONSTANT_GUARDS).unwrap();
+        for ln in skip_lines(PY_CONSTANT_GUARDS) {
+            assert!(!veto.contains(&ln), "line {ln} is an unconditional skip");
+        }
+        let lines: BTreeSet<usize> = (1..=60).collect();
+        let res = audit_hollow_tests_detailed("test_guards.py", PY_CONSTANT_GUARDS, &lines, true)
+            .unwrap();
+        let mut skipped: Vec<&str> = res
+            .findings
+            .iter()
+            .filter(|f| f.kind == FindingKind::TestSkipped)
+            .map(|f| f.test_name.as_str())
+            .collect();
+        skipped.sort();
+        assert_eq!(
+            skipped,
+            vec![
+                "test_catch_all_case",
+                "test_if_not_false",
+                "test_if_one",
+                "test_if_true",
+                "test_one_eq_one",
+                "test_raise_then_except",
+                "test_try_body",
+            ],
+            "{:?}",
+            res.findings
+        );
+    }
+
+    #[test]
+    fn real_guards_still_excuse_a_skip() {
+        let veto = skip_veto_lines(PY_REAL_GUARDS).unwrap();
+        for ln in skip_lines(PY_REAL_GUARDS) {
+            assert!(
+                veto.contains(&ln),
+                "line {ln} is a conditional skip: {veto:?}"
+            );
+        }
+        let lines: BTreeSet<usize> = (1..=60).collect();
+        let res =
+            audit_hollow_tests_detailed("test_guards.py", PY_REAL_GUARDS, &lines, true).unwrap();
+        assert!(
+            !res.findings
+                .iter()
+                .any(|f| f.kind == FindingKind::TestSkipped),
+            "{:?}",
+            res.findings
         );
     }
 }

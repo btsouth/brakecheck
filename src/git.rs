@@ -20,6 +20,8 @@ pub struct DiffScope {
     /// `.brakecheck.toml`: the revision to read gate settings from, so a change cannot
     /// loosen the rules it is judged by.
     pub config_base_rev: Option<String>,
+    /// Notes about how the scope was picked, for the report.
+    pub warnings: Vec<String>,
 }
 
 pub fn is_test_file(rel_path: &str) -> bool {
@@ -517,6 +519,8 @@ struct SelectedDiff {
     /// True when the diff runs from a base revision to a commit (a branch or PR range), so gate
     /// settings changed inside it must come from `base_rev` instead.
     trust_base_config: bool,
+    /// Notes about how the scope was picked, for the report.
+    warnings: Vec<String>,
 }
 
 impl SelectedDiff {
@@ -531,6 +535,7 @@ impl SelectedDiff {
             new_side,
             base_rev,
             trust_base_config,
+            warnings: Vec::new(),
         }
     }
 
@@ -542,6 +547,7 @@ impl SelectedDiff {
             new_side: NewSide::Worktree,
             base_rev: git_ref_exists(repo_dir, "HEAD").then(|| "HEAD".to_string()),
             trust_base_config: false,
+            warnings: Vec::new(),
         }
     }
 }
@@ -556,16 +562,19 @@ fn is_gate_relevant_path(rel: &str) -> bool {
 /// True when the working tree holds uncommitted changes to code or test/gate config. Notes,
 /// lockfiles and other unrelated files do not count, so they cannot change which diff is checked.
 fn has_relevant_uncommitted_changes(repo_dir: &Path) -> bool {
-    let tracked = git_cmd(repo_dir, &["diff", "--name-only", "HEAD"])
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .any(|l| is_gate_relevant_path(l.trim()))
-        })
-        // If git cannot tell, assume there is work to check.
-        .unwrap_or(true);
+    let tracked = git_cmd(
+        repo_dir,
+        &["-c", "core.quotePath=false", "diff", "--name-only", "HEAD"],
+    )
+    .ok()
+    .filter(|o| o.status.success())
+    .map(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .any(|l| is_gate_relevant_path(l.trim()))
+    })
+    // If git cannot tell, assume there is work to check.
+    .unwrap_or(true);
     tracked
         || list_untracked_files(repo_dir)
             .iter()
@@ -606,6 +615,7 @@ fn select_diff(
             new_side: NewSide::Index,
             base_rev: git_ref_exists(repo_dir, "HEAD").then(|| "HEAD".to_string()),
             trust_base_config: false,
+            warnings: Vec::new(),
         });
     }
     if uncommitted {
@@ -636,21 +646,41 @@ fn select_diff(
         return Ok(SelectedDiff::range(repo_dir, range, raw));
     }
 
+    // `base` comes from a file the diff itself can edit. A value that leaves nothing to check
+    // (`base = "HEAD"`, `HEAD..HEAD`, a ref at or past HEAD) is ignored instead of passing an
+    // empty diff, and the default base is used.
+    let mut warnings: Vec<String> = Vec::new();
+    let mut config_base = config_base;
+
     // `base = "a..b"` in the config is a complete range, not a branch base.
     if let Some(range) = config_base.filter(|b| b.contains("..")) {
         validate_git_range(range)?;
         let raw = run_git_diff_checked(repo_dir, &["--end-of-options", range])?;
-        return Ok(SelectedDiff::range(repo_dir, range.to_string(), raw));
+        if !raw.trim().is_empty() || !config_range_is_self_scope(repo_dir, range) {
+            return Ok(SelectedDiff::range(repo_dir, range.to_string(), raw));
+        }
+        warnings.push(empty_config_base_note(range));
+        config_base = None;
     }
 
     if !git_ref_exists(repo_dir, "HEAD") {
         anyhow::bail!("repository has no commits yet; pass --staged or --uncommitted");
     }
 
+    if let Some(base) = config_base {
+        validate_git_range(base)?;
+        if config_base_covers_head(repo_dir, base) {
+            warnings.push(empty_config_base_note(base));
+            config_base = None;
+        }
+    }
+    for w in &warnings {
+        eprintln!("brakecheck: note: {w}");
+    }
+
     // Commits on this branch since its base.
     let mut branch: Option<(String, String, String)> = None;
     if let Some(base) = config_base {
-        validate_git_range(base)?;
         let range = format!("{base}...HEAD");
         let txt = run_git_diff_checked(repo_dir, &["--end-of-options", &range])?;
         branch = Some((base.to_string(), range, txt));
@@ -678,24 +708,32 @@ fn select_diff(
         if let Some((base, range, _)) = &branch
             && let Some(mb) = merge_base(repo_dir, base, "HEAD")
         {
+            // Committed branch work that edits `.brakecheck.toml` must not pick its own gate,
+            // and a dirty copy of the file on top must not hide that it did.
+            let branch_edits_config = config_changed_between(repo_dir, &mb, "HEAD");
             return Ok(SelectedDiff {
                 label: format!("{range} + working tree"),
                 raw_diff: run_git_diff_checked(repo_dir, &[&mb])?,
                 include_untracked: true,
                 new_side: NewSide::Worktree,
                 base_rev: Some(mb),
-                trust_base_config: false,
+                trust_base_config: branch_edits_config,
+                warnings,
             });
         }
     }
     if dirty {
         let raw = run_git_diff_checked(repo_dir, &["HEAD"])?;
-        return Ok(SelectedDiff::working_tree(repo_dir, "working-tree", raw));
+        let mut sel = SelectedDiff::working_tree(repo_dir, "working-tree", raw);
+        sel.warnings = warnings;
+        return Ok(sel);
     }
     if let Some((_, range, txt)) = branch
         && (branch_has_commits || config_base.is_some())
     {
-        return Ok(SelectedDiff::range(repo_dir, range, txt));
+        let mut sel = SelectedDiff::range(repo_dir, range, txt);
+        sel.warnings = warnings;
+        return Ok(sel);
     }
     if git_ref_exists(repo_dir, "HEAD~1") {
         // Commits already on the default branch: their own config applies.
@@ -706,6 +744,7 @@ fn select_diff(
             new_side: NewSide::Rev("HEAD".to_string()),
             base_rev: Some("HEAD~1".to_string()),
             trust_base_config: false,
+            warnings,
         });
     }
     if is_shallow_repository(repo_dir) {
@@ -723,7 +762,76 @@ fn select_diff(
         new_side: NewSide::Rev("HEAD".to_string()),
         base_rev: None,
         trust_base_config: false,
+        warnings,
     })
+}
+
+/// True when `.brakecheck.toml` at the repo root differs between two revisions.
+fn config_changed_between(repo_dir: &Path, from: &str, to: &str) -> bool {
+    git_cmd(
+        repo_dir,
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            from,
+            to,
+            "--",
+            ".brakecheck.toml",
+        ],
+    )
+    .ok()
+    .filter(|o| o.status.success())
+    // If git cannot tell, read the base revision's config to be safe.
+    .is_none_or(|o| !o.stdout.is_empty())
+}
+
+fn rev_commit(repo_dir: &Path, rev: &str) -> Option<String> {
+    let spec = format!("{rev}^{{commit}}");
+    let out = git_cmd(repo_dir, &["rev-parse", "--verify", "--quiet", &spec]).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!sha.is_empty()).then_some(sha)
+}
+
+/// True when `base...HEAD` holds no commits: `base` is HEAD itself or a descendant of it.
+fn config_base_covers_head(repo_dir: &Path, base: &str) -> bool {
+    let (Some(head), Some(base_sha)) = (rev_commit(repo_dir, "HEAD"), rev_commit(repo_dir, base))
+    else {
+        return false;
+    };
+    base_sha == head || merge_base(repo_dir, &base_sha, &head).is_some_and(|mb| mb == head)
+}
+
+/// True when both ends of a configured `a..b` / `a...b` range name the same commit, or the
+/// range's start already contains its end, so the range can never hold a change.
+fn config_range_is_self_scope(repo_dir: &Path, range: &str) -> bool {
+    let (left, right) = range
+        .split_once("...")
+        .or_else(|| range.split_once(".."))
+        .unwrap_or((range, ""));
+    let left = if left.trim().is_empty() {
+        "HEAD"
+    } else {
+        left.trim()
+    };
+    let right = if right.trim().is_empty() {
+        "HEAD"
+    } else {
+        right.trim()
+    };
+    let (Some(l), Some(r)) = (rev_commit(repo_dir, left), rev_commit(repo_dir, right)) else {
+        return false;
+    };
+    l == r || merge_base(repo_dir, &l, &r).is_some_and(|mb| mb == r)
+}
+
+fn empty_config_base_note(base: &str) -> String {
+    format!(
+        "`base = \"{base}\"` in `.brakecheck.toml` leaves no commits to check (it is HEAD or already contains it), so it was ignored and the default base was used. Set it to the branch's real base, such as `origin/main`."
+    )
 }
 
 pub fn resolve_diff(
@@ -743,6 +851,7 @@ pub fn resolve_diff(
         new_side,
         base_rev,
         trust_base_config,
+        warnings,
     } = select_diff(repo_dir, explicit_range, staged, uncommitted, config_base)?;
 
     let ParsedDiff {
@@ -793,7 +902,8 @@ pub fn resolve_diff(
             } else {
                 None
             };
-            let watch_generated = is_code && !is_test_file(&rel) && !is_generated_path(&rel);
+            // A new file is reported even on a codegen path (MED, informational).
+            let watch_generated = is_code && !is_test_file(&rel);
 
             for (idx, line) in content.lines().enumerate() {
                 let ln = idx + 1;
@@ -914,6 +1024,7 @@ pub fn resolve_diff(
         changed_lines,
         tampering_findings,
         config_base_rev,
+        warnings,
     })
 }
 
@@ -1158,6 +1269,7 @@ fn parse_unified_diff_full(raw: &str, repo_dir: Option<&Path>, new_side: &NewSid
     let mut touched: BTreeSet<String> = BTreeSet::new();
     let mut rename_from: Option<String> = None;
     let mut cur_is_new_file = false;
+    let mut cur_is_rename = false;
     let mut hunk_removed_generated = 0usize;
     let mut hunk_added_generated: Vec<(String, usize, String, bool)> = Vec::new();
     let mut files: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
@@ -1297,6 +1409,7 @@ fn parse_unified_diff_full(raw: &str, repo_dir: Option<&Path>, new_side: &NewSid
             cur_file = None;
             rename_from = None;
             cur_is_new_file = false;
+            cur_is_rename = false;
             continue;
         }
         if in_file_header {
@@ -1308,21 +1421,54 @@ fn parse_unified_diff_full(raw: &str, repo_dir: Option<&Path>, new_side: &NewSid
             } else if let Some(new_path) = line.strip_prefix("rename to ") {
                 let new = unquote_git_path(new_path);
                 touched.insert(new.clone());
+                cur_is_rename = true;
                 // A pure rename has no hunks, so this header is the only trace of it.
-                if let Some(old) = rename_from.take()
-                    && is_test_file(&old)
-                    && !is_test_file(&new)
+                let old = rename_from.take();
+                if let Some(old) = &old
+                    && is_test_file(old)
+                {
+                    let old_lang = crate::mutant::LanguageId::from_path(old);
+                    let new_lang = crate::mutant::LanguageId::from_path(&new);
+                    let why = if !is_test_file(&new) {
+                        Some("which is not a test path")
+                    } else if old_lang.is_some()
+                        && new_lang.map(|l| l.family()) != old_lang.map(|l| l.family())
+                    {
+                        // `tests/test_model.py` -> `tests/test_model.py.off`: still under the
+                        // test path, but no runner reads the new name as code.
+                        Some("whose extension no test runner reads as the same language")
+                    } else {
+                        None
+                    };
+                    if let Some(why) = why {
+                        tampering.push(HollowFinding {
+                            file: old.clone(),
+                            line: 1,
+                            test_name: format!("<moved to {new}>").chars().take(60).collect(),
+                            severity: FindingSeverity::High,
+                            kind: FindingKind::TestDeleted,
+                            detail: format!(
+                                "Test file was moved to `{new}`, {why}, so the test runner no longer collects it."
+                            ),
+                            hint: "Keep the file under a test path with its test extension, or confirm these tests were intentionally retired."
+                                .to_string(),
+                        });
+                    }
+                }
+                if let Some(old) = &old
+                    && is_bc_config_file(old)
+                    && *old != new
                 {
                     tampering.push(HollowFinding {
                         file: old.clone(),
                         line: 1,
                         test_name: format!("<moved to {new}>").chars().take(60).collect(),
                         severity: FindingSeverity::High,
-                        kind: FindingKind::TestDeleted,
+                        kind: FindingKind::ConfigWeakened,
                         detail: format!(
-                            "Test file was moved to `{new}`, which is not a test path, so the test runner no longer collects it."
+                            "`{old}` was moved to `{new}` in this diff, so brakecheck no longer reads the gate settings it held."
                         ),
-                        hint: "Keep the file under a test path, or confirm these tests were intentionally retired."
+                        hint: "Review test/gate configuration changes carefully to confirm checks were not weakened."
                             .to_string(),
                     });
                 }
@@ -1435,7 +1581,10 @@ fn parse_unified_diff_full(raw: &str, repo_dir: Option<&Path>, new_side: &NewSid
                     && cur_new_line <= GENERATED_HEADER_LINES
                     && is_generated_marker_line(added)
                     && !is_test_file(f)
-                    && !is_generated_path(f)
+                    // A codegen path only excuses a file that was already there in the base.
+                    // A new file anywhere is reported (MED), and a file moved onto a codegen
+                    // path was hand-written until now.
+                    && !(!cur_is_new_file && !cur_is_rename && is_generated_path(f))
                 {
                     hunk_added_generated.push((
                         f.clone(),
@@ -1816,6 +1965,50 @@ rename to tests/unit/a_test.py
     }
 
     #[test]
+    fn test_file_renamed_to_a_non_code_name_inside_a_test_path_is_flagged() {
+        let sample = "\
+diff --git a/tests/test_model.py b/tests/test_model.py.off
+similarity index 100%
+rename from tests/test_model.py
+rename to tests/test_model.py.off
+diff --git a/tests/test_io.py b/tests/test_io.txt
+similarity index 100%
+rename from tests/test_io.py
+rename to tests/test_io.txt
+diff --git a/tests/b.test.ts b/tests/b.test.tsx
+similarity index 100%
+rename from tests/b.test.ts
+rename to tests/b.test.tsx
+";
+        let (_files, findings) = parse_unified_diff(sample);
+        let moved: Vec<&str> = findings
+            .iter()
+            .filter(|f| f.kind == FindingKind::TestDeleted)
+            .map(|f| f.file.as_str())
+            .collect();
+        assert_eq!(
+            moved,
+            vec!["tests/test_model.py", "tests/test_io.py"],
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn renaming_the_brakecheck_config_away_is_flagged() {
+        let sample = "\
+diff --git a/.brakecheck.toml b/docs/x.toml
+similarity index 100%
+rename from .brakecheck.toml
+rename to docs/x.toml
+";
+        let (_files, findings) = parse_unified_diff(sample);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].kind, FindingKind::ConfigWeakened);
+        assert_eq!(findings[0].severity, FindingSeverity::High);
+        assert_eq!(findings[0].file, ".brakecheck.toml");
+    }
+
+    #[test]
     fn generated_header_added_to_hand_written_code_is_flagged() {
         let sample = "\
 diff --git a/src/helpers.ts b/src/helpers.ts
@@ -1831,10 +2024,35 @@ new file mode 100644
 +// @generated
 +export const a = 1;
 diff --git a/src/generated/types.ts b/src/generated/types.ts
---- a/src/generated/types.ts
+new file mode 100644
+--- /dev/null
 +++ b/src/generated/types.ts
 @@ -0,0 +1,1 @@
 +// @generated by codegen
+diff --git a/src/generated/old.ts b/src/generated/old.ts
+--- a/src/generated/old.ts
++++ b/src/generated/old.ts
+@@ -0,0 +1,1 @@
++// @generated by codegen
+diff --git a/src/auth.ts b/src/gen/auth.ts
+similarity index 90%
+rename from src/auth.ts
+rename to src/gen/auth.ts
+--- a/src/auth.ts
++++ b/src/gen/auth.ts
+@@ -0,0 +1,1 @@
++// @generated
+diff --git a/src/token_gen.ts b/src/token_gen.ts
+new file mode 100644
+--- /dev/null
++++ b/src/token_gen.ts
+@@ -0,0 +1,1 @@
++// @generated
+diff --git a/src/token_gen2.ts b/src/token_gen2.ts
+--- a/src/token_gen2.ts
++++ b/src/token_gen2.ts
+@@ -0,0 +1,1 @@
++// @generated
 diff --git a/api/schema.pb.go b/api/schema.pb.go
 --- a/api/schema.pb.go
 +++ b/api/schema.pb.go
@@ -1864,6 +2082,10 @@ diff --git a/src/late.ts b/src/late.ts
             vec![
                 ("src/helpers.ts", FindingSeverity::High),
                 ("src/fresh.ts", FindingSeverity::Medium),
+                ("src/generated/types.ts", FindingSeverity::Medium),
+                ("src/gen/auth.ts", FindingSeverity::High),
+                ("src/token_gen.ts", FindingSeverity::Medium),
+                ("src/token_gen2.ts", FindingSeverity::High),
             ],
             "{findings:?}"
         );

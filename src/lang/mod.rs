@@ -66,7 +66,8 @@ pub fn is_generated_source(source: &str) -> bool {
         .any(is_generated_marker_line)
 }
 
-/// True for paths that conventionally hold generated code, where a generated header is expected.
+/// True for paths that conventionally hold generated code, where a generated header is expected
+/// on a newly added file. Only clear codegen names count: `token_gen.ts` is an ordinary name.
 pub fn is_generated_path(rel_path: &str) -> bool {
     let low = rel_path.to_ascii_lowercase();
     let name = low.rsplit('/').next().unwrap_or(&low);
@@ -78,11 +79,9 @@ pub fn is_generated_path(rel_path: &str) -> bool {
     }) || name.contains(".generated.")
         || name.contains("_generated.")
         || name.contains(".gen.")
-        || name.contains("_gen.")
         || name.contains(".pb.")
         || name.contains("_pb2")
         || name.contains("_pb.")
-        || name.contains(".g.")
 }
 
 /// Lines whose whole text sits inside a comment or string literal.
@@ -358,6 +357,27 @@ pub fn has_ancestor_kind(node: Node<'_>, kinds: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_path_matches_codegen_names_only() {
+        for p in [
+            "src/generated/types.ts",
+            "api/schema.pb.go",
+            "py/model_pb2.py",
+            "web/client.gen.ts",
+            "gen/x.go",
+        ] {
+            assert!(is_generated_path(p), "{p}");
+        }
+        for p in [
+            "src/token_gen.ts",
+            "src/keygen.py",
+            "src/a.g.ts",
+            "src/region.go",
+        ] {
+            assert!(!is_generated_path(p), "{p}");
+        }
+    }
 
     #[test]
     fn generated_marker_needs_both_halves_of_the_go_convention() {

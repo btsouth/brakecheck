@@ -143,6 +143,8 @@ runs:
         if [ -n "$BC_CMD" ]; then
           COMMON_ARGS+=(--cmd "$BC_CMD")
         fi
+        # Reports left by an earlier step or run must never be posted as this run's result.
+        rm -f brakecheck-report.md brakecheck-report.json
         # Write reports outside the workspace while brakecheck runs. A report file in the
         # workspace changes `git status`, which is part of the result cache key, so the
         # second (JSON) run would repeat the whole mutation run instead of reusing the first.

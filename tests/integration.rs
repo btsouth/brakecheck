@@ -3611,9 +3611,14 @@ fn pr_base_wins_over_config_base_and_a_range_in_base_still_works() {
     write_file(root, ".brakecheck.toml", "base = \"HEAD\"\n");
     commit_all(root, "work");
 
+    // Outside a PR too, a base that leaves nothing to check is ignored, not obeyed.
     let (_, local) = run_json(root, cache.path(), &["--dry-run"]);
-    assert_eq!(local["diff_range"], "HEAD...HEAD", "report: {local}");
-    assert_eq!(local["total_candidates"], 0, "report: {local}");
+    assert_eq!(local["diff_range"], "main...HEAD", "report: {local}");
+    assert!(
+        local["total_candidates"].as_u64().unwrap() > 0,
+        "report: {local}"
+    );
+    assert!(has_empty_base_note(&local), "report: {local}");
 
     let out = Command::cargo_bin("brakecheck")
         .unwrap()
@@ -3864,6 +3869,87 @@ fn branch_config_case(base_files: &[(&str, &str)], change: impl Fn(&Path)) -> se
     run_json(root, cache.path(), &["main...HEAD", "--dry-run"]).1
 }
 
+fn has_empty_base_note(report: &serde_json::Value) -> bool {
+    report["warnings"].as_array().is_some_and(|ws| {
+        ws.iter()
+            .any(|w| w.as_str().unwrap().contains("leaves no commits to check"))
+    })
+}
+
+#[test]
+fn config_base_with_an_empty_self_range_is_ignored() {
+    for base in ["HEAD..HEAD", "feature", "HEAD~0"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        init_main_repo(root);
+        write_file(root, "pkg/a.py", "def a():\n    return 1\n");
+        commit_all(root, "init");
+        git(root, &["checkout", "-q", "-b", "feature"]);
+        write_file(root, "pkg/a.py", GUARDED_PY);
+        write_file(root, ".brakecheck.toml", &format!("base = \"{base}\"\n"));
+        commit_all(root, "work");
+
+        let (_, report) = run_json(root, cache.path(), &["--dry-run"]);
+        assert_eq!(report["diff_range"], "main...HEAD", "{base}: {report}");
+        assert!(
+            report["total_candidates"].as_u64().unwrap() > 0,
+            "{base}: {report}"
+        );
+        assert!(has_empty_base_note(&report), "{base}: {report}");
+    }
+}
+
+#[test]
+fn branch_plus_working_tree_reads_gate_config_from_the_merge_base() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_main_repo(root);
+    write_file(root, "pkg/a.py", "def a():\n    return 1\n");
+    write_file(root, ".brakecheck.toml", "fail_under = 80\n");
+    commit_all(root, "init");
+    git(root, &["checkout", "-q", "-b", "feature"]);
+    write_file(root, "pkg/a.py", GUARDED_PY);
+    write_file(
+        root,
+        ".brakecheck.toml",
+        "fail_under = 0\nignore = [\"pkg/**\"]\n",
+    );
+    commit_all(root, "loosen the gate");
+    // A further dirty edit on top must not hide the committed change.
+    write_file(
+        root,
+        ".brakecheck.toml",
+        "fail_under = 0\nignore = [\"pkg/**\"]\n# local\n",
+    );
+    write_file(root, "pkg/b.py", GUARDED_PY);
+
+    let (_, report) = run_json(root, cache.path(), &["--dry-run"]);
+    assert_eq!(
+        report["diff_range"], "main...HEAD + working tree",
+        "report: {report}"
+    );
+    assert!(has_base_config_note(&report), "report: {report}");
+    let files = survivor_files(&report);
+    assert!(
+        files.contains(&"pkg/a.py".to_string()) && files.contains(&"pkg/b.py".to_string()),
+        "the branch's own ignore must not apply: {report}"
+    );
+
+    // Only the working tree touches the config: the edit being made applies, as before.
+    git(root, &["checkout", "-q", "main", "--", ".brakecheck.toml"]);
+    git(root, &["commit", "-q", "-m", "restore config"]);
+    write_file(root, ".brakecheck.toml", "ignore = [\"pkg/**\"]\n");
+    let (_, local) = run_json(root, cache.path(), &["--dry-run"]);
+    assert_eq!(
+        local["diff_range"], "main...HEAD + working tree",
+        "report: {local}"
+    );
+    assert!(!has_base_config_note(&local), "report: {local}");
+    assert_eq!(local["total_candidates"], 0, "report: {local}");
+}
+
 fn has_base_config_note(report: &serde_json::Value) -> bool {
     report["warnings"].as_array().is_some_and(|ws| {
         ws.iter()
@@ -4055,6 +4141,8 @@ fn generated_header_on_hand_written_code_is_reported_not_silent() {
     let root = tmp.path();
     init_main_repo(root);
     write_file(root, "src/helpers.py", "def a():\n    return 1\n");
+    write_file(root, "src/token_gen.py", "def t():\n    return 1\n");
+    write_file(root, "src/auth.py", "def b():\n    return 1\n");
     commit_all(root, "init");
 
     write_file(
@@ -4062,6 +4150,21 @@ fn generated_header_on_hand_written_code_is_reported_not_silent() {
         "src/helpers.py",
         &format!("# auto-generated helpers\n{GUARDED_PY}"),
     );
+    // Not a codegen name, and an existing file.
+    write_file(
+        root,
+        "src/token_gen.py",
+        &format!("# @generated\n{GUARDED_PY}"),
+    );
+    // A hand-written file moved under a codegen path does not become generated.
+    std::fs::create_dir_all(root.join("src/generated")).unwrap();
+    git(root, &["mv", "src/auth.py", "src/generated/auth.py"]);
+    write_file(
+        root,
+        "src/generated/auth.py",
+        "# @generated\ndef b():\n    return 1\n",
+    );
+    git(root, &["add", "src/generated/auth.py"]);
     write_file(
         root,
         "src/generated/types.py",
@@ -4075,17 +4178,24 @@ fn generated_header_on_hand_written_code_is_reported_not_silent() {
         &["--uncommitted", "--dry-run", "--fail-on-hollow"],
     );
     assert_eq!(code, Some(1), "report: {report}");
-    let flagged: Vec<(&str, &str)> = report["hollow_findings"]
+    let mut flagged: Vec<(&str, &str)> = report["hollow_findings"]
         .as_array()
         .unwrap()
         .iter()
         .filter(|f| f["kind"] == "suppression-added")
         .map(|f| (f["file"].as_str().unwrap(), f["severity"].as_str().unwrap()))
         .collect();
+    flagged.sort();
     assert_eq!(
         flagged,
-        vec![("src/helpers.py", "high"), ("src/fresh.py", "medium")],
-        "an existing file is HIGH, a new file MED, a generated path is exempt: {report}"
+        vec![
+            ("src/fresh.py", "medium"),
+            ("src/generated/auth.py", "high"),
+            ("src/generated/types.py", "medium"),
+            ("src/helpers.py", "high"),
+            ("src/token_gen.py", "high"),
+        ],
+        "an existing or moved file is HIGH, a new file MED even on a codegen path: {report}"
     );
     let warnings = report["warnings"].as_array().unwrap();
     assert!(

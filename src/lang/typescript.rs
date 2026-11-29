@@ -207,6 +207,62 @@ fn is_in_condition_position(node: Node<'_>, source: &str) -> bool {
     })
 }
 
+/// `return a() || b > 0` / `() => a() || b > 0`: a returned `||` whose operands are both
+/// comparisons, calls or negations is a boolean result, so flipping it is a real logic check.
+fn is_boolean_return_or(node: Node<'_>, source: &str) -> bool {
+    fn boolish(n: Node<'_>, source: &str) -> bool {
+        match n.kind() {
+            "parenthesized_expression" => n.named_child(0).is_some_and(|i| boolish(i, source)),
+            "call_expression" | "true" | "false" => true,
+            "unary_expression" => n
+                .child_by_field_name("operator")
+                .is_some_and(|o| node_text(o, source) == "!"),
+            "binary_expression" => {
+                let op = n
+                    .child_by_field_name("operator")
+                    .map(|o| node_text(o, source))
+                    .unwrap_or("");
+                match op {
+                    "===" | "!==" | "==" | "!=" | "<" | ">" | "<=" | ">=" | "instanceof" | "in" => {
+                        true
+                    }
+                    "&&" | "||" => {
+                        n.child_by_field_name("left")
+                            .is_some_and(|l| boolish(l, source))
+                            && n.child_by_field_name("right")
+                                .is_some_and(|r| boolish(r, source))
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+    let operands_boolish = node
+        .child_by_field_name("left")
+        .is_some_and(|l| boolish(l, source))
+        && node
+            .child_by_field_name("right")
+            .is_some_and(|r| boolish(r, source));
+    if !operands_boolish {
+        return false;
+    }
+    let mut cur = node;
+    while let Some(p) = cur.parent() {
+        match p.kind() {
+            "parenthesized_expression" => cur = p,
+            "return_statement" => return true,
+            "arrow_function" => {
+                return p
+                    .child_by_field_name("body")
+                    .is_some_and(|b| b.id() == cur.id());
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 pub fn collect_mutants(
     rel_path: &str,
     lang: LanguageId,
@@ -466,7 +522,10 @@ pub fn collect_mutants(
                             }
                             // TS only flips `||` where it is a condition: as a value default
                             // (`a || fallback`) the flip mostly yields type noise, not a logic bug.
-                            "||" if !is_ts || is_in_condition_position(node, source) => {
+                            "||" if !is_ts
+                                || is_in_condition_position(node, source)
+                                || is_boolean_return_or(node, source) =>
+                            {
                                 Some(("&&", MutantKind::LogicFlip, Impact::High))
                             }
                             "+" if !is_ts && !is_string_like(left) && !is_string_like(right) => {
@@ -959,25 +1018,162 @@ fn is_ts_self_mock_specifier(rel_path: &str, subject_stem: &str, specifier: &str
     false
 }
 
-fn has_enclosing_conditional(node: Node<'_>) -> bool {
+/// Truth value of a constant JS expression (`true`, `1`, `!0`, `'x'`, `1 === 1`), or `None`
+/// when it depends on anything at run time.
+fn ts_const_truth(node: Node<'_>, source: &str) -> Option<bool> {
+    match node.kind() {
+        "true" | "object" | "array" | "regex" => Some(true),
+        "false" | "null" | "undefined" => Some(false),
+        "number" => {
+            let t = node_text(node, source)
+                .replace('_', "")
+                .to_ascii_lowercase();
+            let t = t.trim_end_matches('n');
+            let v = if let Some(h) = t.strip_prefix("0x") {
+                u128::from_str_radix(h, 16).ok().map(|v| v as f64)
+            } else if let Some(o) = t.strip_prefix("0o") {
+                u128::from_str_radix(o, 8).ok().map(|v| v as f64)
+            } else if let Some(b) = t.strip_prefix("0b") {
+                u128::from_str_radix(b, 2).ok().map(|v| v as f64)
+            } else {
+                t.parse::<f64>().ok()
+            };
+            v.map(|v| v != 0.0 && !v.is_nan())
+        }
+        "string" => Some(node_text(node, source).len() > 2),
+        "template_string" => {
+            let mut c = node.walk();
+            if node
+                .named_children(&mut c)
+                .any(|n| n.kind() == "template_substitution")
+            {
+                return None;
+            }
+            Some(node_text(node, source).len() > 2)
+        }
+        "parenthesized_expression" => node
+            .named_child(0)
+            .and_then(|inner| ts_const_truth(inner, source)),
+        "unary_expression" => {
+            let op = node_text(node.child_by_field_name("operator")?, source);
+            let arg = node.child_by_field_name("argument")?;
+            match op {
+                "!" => ts_const_truth(arg, source).map(|v| !v),
+                "void" => Some(false),
+                _ => None,
+            }
+        }
+        "binary_expression" => {
+            let left = node.child_by_field_name("left")?;
+            let right = node.child_by_field_name("right")?;
+            let op = node_text(node.child_by_field_name("operator")?, source);
+            match op {
+                "&&" | "||" => {
+                    let l = ts_const_truth(left, source);
+                    match (op, l) {
+                        ("&&", Some(false)) | ("||", Some(true)) => l,
+                        (_, Some(_)) => ts_const_truth(right, source),
+                        _ => None,
+                    }
+                }
+                "===" | "==" | "!==" | "!=" => {
+                    let literal = |n: Node<'_>| {
+                        matches!(
+                            n.kind(),
+                            "number" | "string" | "true" | "false" | "null" | "undefined"
+                        )
+                    };
+                    if !literal(left) || !literal(right) || left.kind() != right.kind() {
+                        return None;
+                    }
+                    let (lt, rt) = (node_text(left, source), node_text(right, source));
+                    let equal = if left.kind() == "number" {
+                        match (lt.parse::<f64>(), rt.parse::<f64>()) {
+                            (Ok(a), Ok(b)) => a == b,
+                            _ => return None,
+                        }
+                    } else if lt == rt {
+                        true
+                    } else if left.kind() == "string" {
+                        return None;
+                    } else {
+                        false
+                    };
+                    Some(if op.starts_with('!') { !equal } else { equal })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// True when `node` only runs on some executions of its function: under an `if` / ternary /
+/// `switch` whose condition is not a constant truth. `if (true) test.skip()` is unconditional.
+fn has_enclosing_conditional(node: Node<'_>, source: &str) -> bool {
+    let mut child = node;
+    let mut case: Option<Node<'_>> = None;
     let mut cur = node.parent();
     while let Some(p) = cur {
-        if matches!(
-            p.kind(),
-            "if_statement" | "ternary_expression" | "switch_statement"
-        ) {
-            return true;
+        match p.kind() {
+            "if_statement" | "ternary_expression" => {
+                let cond = p.child_by_field_name("condition");
+                let in_cond = cond.is_some_and(|c| c.id() == child.id());
+                let in_consequence = p
+                    .child_by_field_name("consequence")
+                    .is_some_and(|c| c.id() == child.id());
+                let always =
+                    in_consequence && cond.and_then(|c| ts_const_truth(c, source)) == Some(true);
+                if !in_cond && !always {
+                    return true;
+                }
+            }
+            "switch_case" | "switch_default" => case = Some(p),
+            "switch_statement" => {
+                let always = case.is_some_and(|c| ts_switch_case_always_runs(p, c, source));
+                if !always {
+                    return true;
+                }
+            }
+            // Stop walking up once we hit a function boundary (test callback).
+            "arrow_function" | "function_expression" | "function_declaration" => break,
+            _ => {}
         }
-        // Stop walking up once we hit a function boundary (test callback).
-        if matches!(
-            p.kind(),
-            "arrow_function" | "function_expression" | "function_declaration"
-        ) {
-            break;
-        }
+        child = p;
         cur = p.parent();
     }
     false
+}
+
+/// `switch (x) { default: ... }` with no other case, or the first case of `switch (true)` when
+/// it is `case true:`: the case body always runs.
+fn ts_switch_case_always_runs(switch: Node<'_>, case: Node<'_>, source: &str) -> bool {
+    let Some(body) = switch.child_by_field_name("body") else {
+        return false;
+    };
+    let mut c = body.walk();
+    let cases: Vec<Node<'_>> = body
+        .named_children(&mut c)
+        .filter(|n| matches!(n.kind(), "switch_case" | "switch_default"))
+        .collect();
+    if case.kind() == "switch_default" {
+        return cases.iter().all(|n| n.kind() == "switch_default");
+    }
+    let first = cases.first().is_some_and(|f| f.id() == case.id());
+    let value = switch
+        .child_by_field_name("value")
+        .map(|v| {
+            if v.kind() == "parenthesized_expression" {
+                v.named_child(0).unwrap_or(v)
+            } else {
+                v
+            }
+        })
+        .map(|v| node_text(v, source).trim().to_string());
+    let case_value = case
+        .child_by_field_name("value")
+        .map(|v| node_text(v, source).trim().to_string());
+    first && value.is_some() && value == case_value && value.as_deref() == Some("true")
 }
 
 fn is_string_like_arg(node: Node<'_>) -> bool {
@@ -1004,10 +1200,10 @@ pub fn skip_veto_lines(lang: LanguageId, source: &str) -> Option<BTreeSet<usize>
             let first_arg = node
                 .child_by_field_name("arguments")
                 .and_then(|a| a.named_child(0));
-            let constant_true = first_arg.is_some_and(|a| a.kind() == "true");
+            let constant_true = first_arg.is_some_and(|a| ts_const_truth(a, source) == Some(true));
             let conditional = match fname {
                 "test.skip" | "test.fixme" | "test.fail" => {
-                    has_enclosing_conditional(node)
+                    has_enclosing_conditional(node, source)
                         || first_arg.is_some_and(|a| !is_string_like_arg(a) && !constant_true)
                 }
                 "it.skipIf" | "test.skipIf" | "describe.skipIf" => {
@@ -1120,22 +1316,49 @@ pub fn audit_hollow_tests_detailed(
 
                 let mut matcher_parts: Vec<&str> = Vec::new();
                 let mut outer_call: Option<Node<'_>> = None;
+                // Outermost node of the `expect(...).a.b` chain (the call, or its last member).
+                let mut chain_top = node;
                 let mut cur = node.parent();
                 while let Some(p) = cur {
-                    if p.kind() == "member_expression" {
+                    if p.kind() == "member_expression"
+                        && p.child_by_field_name("object")
+                            .is_some_and(|o| o.id() == chain_top.id())
+                    {
                         if let Some(prop) = p.child_by_field_name("property") {
                             matcher_parts.push(node_text(prop, source));
                         }
+                        chain_top = p;
                         if let Some(gp) = p.parent()
                             && gp.kind() == "call_expression"
+                            && gp
+                                .child_by_field_name("function")
+                                .is_some_and(|f| f.id() == p.id())
                         {
                             outer_call = Some(gp);
+                            chain_top = gp;
                         }
                         cur = p.parent();
                     } else {
                         break;
                     }
                 }
+                // A matcher chain that is never called (`expect(x).not;`, `expect(x).toBe;`,
+                // `expect(p).resolves;`) checks nothing. Only Chai's property terminals
+                // (`expect(x).to.be.true`) assert without a call.
+                let uncalled_non_terminal = outer_call.is_none()
+                    && !matcher_parts.last().is_some_and(|last| {
+                        matches!(
+                            *last,
+                            "true"
+                                | "false"
+                                | "null"
+                                | "undefined"
+                                | "ok"
+                                | "empty"
+                                | "exist"
+                                | "NaN"
+                        )
+                    });
                 let base_matcher = matcher_parts
                     .iter()
                     .copied()
@@ -1158,8 +1381,8 @@ pub fn audit_hollow_tests_detailed(
                 // `expect(x)` with no matcher or property chain checks nothing. As a bare
                 // statement it does not count at all; when its result is kept (assigned,
                 // returned, passed on) it counts as a weak assertion at most.
-                let is_bare_expect = matcher_parts.is_empty();
-                let mut holder = node.parent();
+                let is_bare_expect = matcher_parts.is_empty() || uncalled_non_terminal;
+                let mut holder = chain_top.parent();
                 while let Some(h) = holder {
                     if matches!(h.kind(), "await_expression" | "parenthesized_expression") {
                         holder = h.parent();
@@ -1301,8 +1524,11 @@ pub fn audit_hollow_tests_detailed(
                     // declaring a skipped test (first arg is a string test name) or unconditional 0-arg call.
                     let is_playwright_conditional =
                         matches!(fname, "test.skip" | "test.fixme" | "test.fail")
-                            && (has_enclosing_conditional(node)
-                                || first_arg.is_some_and(|a| !is_string_like_arg(a)));
+                            && (has_enclosing_conditional(node, source)
+                                || first_arg.is_some_and(|a| {
+                                    !is_string_like_arg(a)
+                                        && ts_const_truth(a, source) != Some(true)
+                                }));
 
                     if !is_playwright_conditional {
                         *tests_scanned += 1;
@@ -1692,5 +1918,185 @@ ${
                 "line {unconditional}: {veto:?}"
             );
         }
+    }
+
+    #[test]
+    fn uncalled_matcher_chain_is_not_an_assertion() {
+        let src = r#"
+test('not only', () => {
+  expect(total()).not;
+});
+test('matcher never called', () => {
+  expect(total()).toBe;
+});
+test('resolves never called', async () => {
+  await expect(load()).resolves;
+});
+test('chai ok', () => {
+  expect(ready()).to.be.ok;
+});
+test('chai empty', () => {
+  expect(list()).to.be.empty;
+});
+"#;
+        let lines: BTreeSet<usize> = (1..=20).collect();
+        let findings =
+            audit_hollow_tests("ui.test.ts", LanguageId::TypeScript, src, &lines).unwrap();
+        let mut zero: Vec<&str> = findings
+            .iter()
+            .filter(|f| f.kind == FindingKind::ZeroAssertions)
+            .map(|f| f.test_name.as_str())
+            .collect();
+        zero.sort();
+        assert_eq!(
+            zero,
+            vec!["matcher never called", "not only", "resolves never called"],
+            "findings: {findings:?}"
+        );
+        assert_eq!(findings.len(), 3, "findings: {findings:?}");
+    }
+
+    #[test]
+    fn typescript_flips_boolean_or_in_return_and_arrow_bodies() {
+        let src = r#"
+export function ok(a: number, b: number) {
+  return isA(a) || b > 0;
+}
+export const both = (x: string) => (isA(x) || !isB(x));
+export function label(name?: string) {
+  return name || 'anon';
+}
+export const pick = (a?: string, b?: string) => a || b;
+"#;
+        let lines: BTreeSet<usize> = (1..=12).collect();
+        let mutants = collect_mutants("src/ok.ts", LanguageId::TypeScript, src, &lines).unwrap();
+        let or_flips: Vec<usize> = mutants
+            .iter()
+            .filter(|m| m.kind == MutantKind::LogicFlip && m.replacement.contains("&&"))
+            .map(|m| m.line)
+            .collect();
+        assert_eq!(or_flips, vec![3, 5], "mutants: {mutants:?}");
+    }
+
+    const TS_CONSTANT_SKIPS: &str = r#"
+test('one', () => {
+  test.skip(1);
+});
+test('not zero', () => {
+  test.skip(!0);
+});
+test('not false', () => {
+  test.skip(!false, 'always');
+});
+test('if true', () => {
+  if (true) {
+    test.skip();
+  }
+});
+test('if string', () => {
+  if ('x') test.skip();
+});
+test('switch true', () => {
+  switch (true) {
+    case true:
+      test.skip();
+  }
+});
+test('lone default', () => {
+  switch (mode) {
+    default:
+      test.skip();
+  }
+});
+"#;
+
+    const TS_REAL_SKIPS: &str = r#"
+test('ci', () => {
+  test.skip(!isCI, 'local only');
+});
+test('if cond', () => {
+  if (browserName === 'webkit') test.skip();
+});
+test('else branch', () => {
+  if (true) {
+  } else {
+    test.skip();
+  }
+});
+test('case', () => {
+  switch (mode) {
+    case 'slow':
+      test.skip();
+  }
+});
+test('never', () => {
+  test.skip(false);
+});
+"#;
+
+    fn ts_skip_lines(src: &str) -> Vec<usize> {
+        src.lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains("test.skip("))
+            .map(|(i, _)| i + 1)
+            .collect()
+    }
+
+    #[test]
+    fn constant_truthy_skips_are_unconditional() {
+        let veto = skip_veto_lines(LanguageId::TypeScript, TS_CONSTANT_SKIPS).unwrap();
+        for ln in ts_skip_lines(TS_CONSTANT_SKIPS) {
+            assert!(!veto.contains(&ln), "line {ln} is an unconditional skip");
+        }
+        let skip_if = "it.skipIf(1)('never runs', () => {});\nit.skipIf(!0)('x', () => {});\n";
+        let veto = skip_veto_lines(LanguageId::TypeScript, skip_if).unwrap();
+        assert!(!veto.contains(&1) && !veto.contains(&2), "{veto:?}");
+
+        let lines: BTreeSet<usize> = (1..=40).collect();
+        let res = audit_hollow_tests_detailed(
+            "ui.spec.ts",
+            LanguageId::TypeScript,
+            TS_CONSTANT_SKIPS,
+            &lines,
+            true,
+        )
+        .unwrap();
+        let mut skipped: Vec<usize> = res
+            .findings
+            .iter()
+            .filter(|f| f.kind == FindingKind::TestSkipped)
+            .map(|f| f.line)
+            .collect();
+        skipped.sort();
+        assert_eq!(
+            skipped,
+            ts_skip_lines(TS_CONSTANT_SKIPS),
+            "{:?}",
+            res.findings
+        );
+    }
+
+    #[test]
+    fn real_conditions_still_excuse_a_skip() {
+        let veto = skip_veto_lines(LanguageId::TypeScript, TS_REAL_SKIPS).unwrap();
+        for ln in ts_skip_lines(TS_REAL_SKIPS) {
+            assert!(veto.contains(&ln), "line {ln} is conditional: {veto:?}");
+        }
+        let lines: BTreeSet<usize> = (1..=40).collect();
+        let res = audit_hollow_tests_detailed(
+            "ui.spec.ts",
+            LanguageId::TypeScript,
+            TS_REAL_SKIPS,
+            &lines,
+            true,
+        )
+        .unwrap();
+        let skipped: Vec<usize> = res
+            .findings
+            .iter()
+            .filter(|f| f.kind == FindingKind::TestSkipped)
+            .map(|f| f.line)
+            .collect();
+        assert!(skipped.is_empty(), "{:?}", res.findings);
     }
 }
