@@ -71,17 +71,21 @@ fn is_shallow_repository(repo_dir: &Path) -> bool {
 }
 
 fn list_untracked_files(repo_dir: &Path) -> Vec<String> {
-    git_cmd(repo_dir, &["ls-files", "--others", "--exclude-standard"])
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
+    // `-z` keeps names unquoted, so `tab\there.py` or `say "hi".py` stays one usable name.
+    git_cmd(
+        repo_dir,
+        &["ls-files", "-z", "--others", "--exclude-standard"],
+    )
+    .ok()
+    .filter(|o| o.status.success())
+    .map(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .split('\0')
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 fn validate_git_range(range: &str) -> Result<()> {
@@ -861,6 +865,71 @@ pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<
     parse_unified_diff_with_root(raw, None)
 }
 
+/// Decode a C-style quoted path as git writes it (`"tab\there\303\251.py"`). `quoted` starts
+/// at the opening quote. Returns `None` when the quoting is malformed.
+fn decode_git_quoted(quoted: &str) -> Option<String> {
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut it = quoted.strip_prefix('"')?.bytes().peekable();
+    while let Some(b) = it.next() {
+        match b {
+            b'"' => return Some(String::from_utf8_lossy(&bytes).into_owned()),
+            b'\\' => {
+                let esc = it.next()?;
+                let decoded = match esc {
+                    b'a' => 0x07,
+                    b'b' => 0x08,
+                    b't' => b'\t',
+                    b'n' => b'\n',
+                    b'v' => 0x0b,
+                    b'f' => 0x0c,
+                    b'r' => b'\r',
+                    b'"' => b'"',
+                    b'\\' => b'\\',
+                    b'0'..=b'7' => {
+                        let mut v = u32::from(esc - b'0');
+                        for _ in 0..2 {
+                            match it.peek() {
+                                Some(d @ b'0'..=b'7') => {
+                                    v = v * 8 + u32::from(d - b'0');
+                                    it.next();
+                                }
+                                _ => break,
+                            }
+                        }
+                        u8::try_from(v).ok()?
+                    }
+                    _ => return None,
+                };
+                bytes.push(decoded);
+            }
+            other => bytes.push(other),
+        }
+    }
+    None
+}
+
+/// A path from a `rename from` / `rename to` header line, decoding git's quoting.
+fn unquote_git_path(raw: &str) -> String {
+    let t = raw.trim_end_matches(['\r', '\n']);
+    if t.starts_with('"')
+        && let Some(decoded) = decode_git_quoted(t)
+    {
+        return decoded;
+    }
+    t.trim().to_string()
+}
+
+/// The path in a `--- a/x` or `+++ b/x` header (`rest` is what follows `--- `), with `side`
+/// being `a/` or `b/`. Quoted names (`+++ "b/we\"ird.py"`) are decoded.
+fn diff_header_path(rest: &str, side: &str) -> Option<String> {
+    if rest.starts_with('"') {
+        return decode_git_quoted(rest)?
+            .strip_prefix(side)
+            .map(str::to_string);
+    }
+    rest.strip_prefix(side).map(|p| p.trim().to_string())
+}
+
 fn parse_unified_diff_with_root(
     raw: &str,
     repo_dir: Option<&Path>,
@@ -872,6 +941,7 @@ fn parse_unified_diff_with_root(
     let mut cur_file: Option<String> = None;
     let mut cur_new_line: usize = 0;
     let mut in_file_header = true;
+    let mut rename_from: Option<String> = None;
 
     // Per-hunk tracking so editing an ALREADY-skipped or ALREADY-suppressed line is NOT flagged as new!
     let mut hunk_removed_skips = 0usize;
@@ -991,17 +1061,49 @@ fn parse_unified_diff_with_root(
             in_file_header = true;
             cur_old_file = None;
             cur_file = None;
+            rename_from = None;
             continue;
         }
         if in_file_header {
-            if let Some(old_path) = line.strip_prefix("--- a/") {
-                cur_old_file = Some(old_path.trim().to_string());
+            if let Some(old_path) = line.strip_prefix("rename from ") {
+                rename_from = Some(unquote_git_path(old_path));
+                continue;
+            } else if let Some(new_path) = line.strip_prefix("rename to ") {
+                let new = unquote_git_path(new_path);
+                // A pure rename has no hunks, so this header is the only trace of it.
+                if let Some(old) = rename_from.take()
+                    // Only the config at the repo root is read, so a nested one moving with its
+                    // directory changes nothing.
+                    && old == ".brakecheck.toml"
+                    && old != new
+                {
+                    tampering.push(HollowFinding {
+                        file: old.clone(),
+                        line: 1,
+                        test_name: format!("<moved to {new}>").chars().take(60).collect(),
+                        severity: FindingSeverity::High,
+                        kind: FindingKind::ConfigWeakened,
+                        detail: format!(
+                            "`{old}` was moved to `{new}` in this diff, so brakecheck no longer reads the gate settings it held."
+                        ),
+                        hint: "Review test/gate configuration changes carefully to confirm checks were not weakened."
+                            .to_string(),
+                    });
+                }
+                continue;
+            } else if let Some(old) = line
+                .strip_prefix("--- ")
+                .and_then(|r| diff_header_path(r, "a/"))
+            {
+                cur_old_file = Some(old);
                 continue;
             } else if line.starts_with("--- /dev/null") {
                 cur_old_file = None;
                 continue;
-            } else if let Some(path) = line.strip_prefix("+++ b/") {
-                let p = path.trim().to_string();
+            } else if let Some(p) = line
+                .strip_prefix("+++ ")
+                .and_then(|r| diff_header_path(r, "b/"))
+            {
                 files.entry(p.clone()).or_default();
                 cur_file = Some(p);
                 continue;
@@ -1354,6 +1456,87 @@ diff --git a/src/doc.ts b/src/doc.ts
         let (files, _) = parse_unified_diff(sample);
         assert!(files.contains_key("src/doc.ts"));
         assert!(!files.contains_key("fake.ts"));
+    }
+
+    #[test]
+    fn c_quoted_paths_in_diff_headers_are_decoded() {
+        let sample = r#"diff --git "a/tests/test_\"q\".py" "b/tests/test_\"q\".py"
+--- "a/tests/test_\"q\".py"
++++ "b/tests/test_\"q\".py"
+@@ -1,0 +2,1 @@
++@pytest.mark.skip(reason="later")
+diff --git "a/src/caf\303\251\tx\\y.py" "b/src/caf\303\251\tx\\y.py"
+new file mode 100644
+--- /dev/null
++++ "b/src/caf\303\251\tx\\y.py"
+@@ -0,0 +1,2 @@
++def f():
++    return 1
+diff --git "a/.brakecheck.toml" "b/docs/\tx.toml"
+similarity index 100%
+rename from .brakecheck.toml
+rename to "docs/\tx.toml"
+"#;
+        let (files, findings) = parse_unified_diff(sample);
+        assert_eq!(
+            files.get("src/caf\u{e9}\tx\\y.py"),
+            Some(&BTreeSet::from([1, 2])),
+            "{files:?}"
+        );
+        assert!(
+            findings.iter().any(|f| f.kind == FindingKind::TestSkipped
+                && f.file == "tests/test_\"q\".py"
+                && f.line == 2),
+            "{findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.kind == FindingKind::ConfigWeakened
+                    && f.test_name == "<moved to docs/\tx.toml>"),
+            "{findings:?}"
+        );
+        assert_eq!(decode_git_quoted(r#""\101\x""#), None, "unknown escape");
+        assert_eq!(decode_git_quoted(r#""open"#), None, "no closing quote");
+    }
+
+    #[test]
+    fn only_moving_the_root_brakecheck_config_is_flagged() {
+        fn rename(from: &str, to: &str) -> String {
+            format!(
+                "diff --git a/{from} b/{to}\nsimilarity index 100%\nrename from {from}\nrename to {to}\n"
+            )
+        }
+        for to in ["docs.toml", "cfg/.brakecheck.toml"] {
+            let (_files, findings) = parse_unified_diff(&rename(".brakecheck.toml", to));
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.kind == FindingKind::ConfigWeakened && f.file == ".brakecheck.toml"),
+                "{to}: {findings:?}"
+            );
+        }
+        // `git mv apps/web apps/site`: the nested config is never read, so nothing weakens.
+        let (_files, findings) = parse_unified_diff(&rename(
+            "apps/web/.brakecheck.toml",
+            "apps/site/.brakecheck.toml",
+        ));
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn renaming_the_brakecheck_config_away_is_flagged() {
+        let sample = "\
+diff --git a/.brakecheck.toml b/docs/x.toml
+similarity index 100%
+rename from .brakecheck.toml
+rename to docs/x.toml
+";
+        let (_files, findings) = parse_unified_diff(sample);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].kind, FindingKind::ConfigWeakened);
+        assert_eq!(findings[0].severity, FindingSeverity::High);
+        assert_eq!(findings[0].file, ".brakecheck.toml");
     }
 
     #[test]

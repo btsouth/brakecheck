@@ -3495,3 +3495,83 @@ mod unix_tests {
         "diff mode MUST flag skipif(True) and xfail(strict=True) as HIGH! {df:?}"
     );
 }
+
+/// Names git C-quotes even with `core.quotePath=false`. Not valid file names on Windows.
+#[cfg(unix)]
+#[test]
+fn files_with_quoted_names_are_mutated_and_audited() {
+    fn write(root: &Path, rel: &str, content: &str) {
+        let full = root.join(rel);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, content).unwrap();
+    }
+    fn dry_run(root: &Path, cache: &Path, extra: &[&str]) -> serde_json::Value {
+        let out = Command::cargo_bin("brakecheck")
+            .unwrap()
+            .arg("-C")
+            .arg(root)
+            .args(extra)
+            .args(["--dry-run", "--format", "json"])
+            .env_remove("GITHUB_BASE_REF")
+            .env("XDG_CACHE_HOME", cache)
+            .output()
+            .unwrap();
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "no JSON report ({e}): {}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
+    }
+    fn survivor_files(report: &serde_json::Value) -> Vec<String> {
+        report["survivors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["file"].as_str().unwrap().to_string())
+            .collect()
+    }
+    let guarded = "def clamp(x):\n    if x < 0:\n        return 0\n    return x\n";
+    let quoted_py = "pkg/say \"hi\"\\back.py";
+    let quoted_test = "tests/test_\"q\".py";
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    write(root, "pkg/a.py", "def a():\n    return 1\n");
+    write(root, quoted_test, "def test_a():\n    assert a() == 1\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    git(root, &["checkout", "-q", "-b", "feature"]);
+    write(root, quoted_py, guarded);
+    write(
+        root,
+        quoted_test,
+        "import pytest\n\n@pytest.mark.skip(reason=\"later\")\ndef test_a():\n    assert a() == 1\n",
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "work"]);
+
+    let report = dry_run(root, cache.path(), &["main...HEAD"]);
+    assert!(
+        survivor_files(&report).contains(&quoted_py.to_string()),
+        "report: {report}"
+    );
+    let skipped = report["hollow_findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| {
+            f["file"].as_str() == Some(quoted_test) && f["kind"].as_str() == Some("test-skipped")
+        });
+    assert!(skipped, "report: {report}");
+
+    // An untracked file whose name git quotes is still read as new code.
+    let tab_py = "pkg/tab\there.py";
+    write(root, tab_py, guarded);
+    let report = dry_run(root, cache.path(), &["--uncommitted"]);
+    assert!(
+        survivor_files(&report).contains(&tab_py.to_string()),
+        "report: {report}"
+    );
+}
