@@ -1402,6 +1402,10 @@ mod tests {
         assert!(!file_locks_unsupported(&std::io::Error::from(
             std::io::ErrorKind::PermissionDenied
         )));
+        #[cfg(unix)]
+        assert!(!file_locks_unsupported(&std::io::Error::from_raw_os_error(
+            nix::errno::Errno::EACCES as i32
+        )));
 
         let tmp = tempfile::tempdir().unwrap();
         let state = tmp.path().join(STATE_DIR);
@@ -1414,7 +1418,10 @@ mod tests {
         ));
         std::fs::write(state.join(LOCK_FILE), "999999999\n").unwrap();
         match LockFile::acquire_pid_file(&state).unwrap() {
-            LockAttempt::Acquired(lock) => drop(lock),
+            LockAttempt::Acquired(lock) => {
+                assert!(state.join(".gitignore").exists(), "state dir is ignored");
+                drop(lock);
+            }
             LockAttempt::Busy(pid) => panic!("stale pid {pid} must be taken over"),
         }
         assert!(!state.exists());
