@@ -3601,3 +3601,45 @@ fn diff_run_recovers_killed_run_before_reading_diff() {
         .unwrap();
     assert_recovered_run(&out, root, REAL_APP_PY);
 }
+
+fn killed_run_repo() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("app.py"), "def f(x):\n    return x\n").unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    write_killed_in_place_run(root, REAL_APP_PY);
+    tmp
+}
+
+#[test]
+fn static_audit_recovers_killed_run_first() {
+    let tmp = killed_run_repo();
+    let root = tmp.path();
+    brakecheck::run_static_audit_only(root, None).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("app.py")).unwrap(),
+        REAL_APP_PY
+    );
+    assert!(!root.join(".brakecheck").exists());
+}
+
+#[test]
+fn whole_repo_audit_recovers_killed_run_first() {
+    let tmp = killed_run_repo();
+    let root = tmp.path();
+    brakecheck::run_whole_repo_audit(&brakecheck::WholeRepoAuditOptions {
+        dir: root.to_path_buf(),
+        paths: Vec::new(),
+        fail_on_hollow: false,
+        fail_under: None,
+        include_suppressions: false,
+    })
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("app.py")).unwrap(),
+        REAL_APP_PY
+    );
+    assert!(!root.join(".brakecheck").exists());
+}

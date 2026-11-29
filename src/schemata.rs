@@ -1261,4 +1261,16 @@ mod tests {
         assert_eq!(recover_before_run(tmp.path()).unwrap(), 0);
         assert!(!tmp.path().join(".brakecheck").exists());
     }
+
+    #[test]
+    fn recover_before_run_ignores_live_lock_without_journal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".brakecheck")).unwrap();
+        let lock = root.join(".brakecheck").join(LOCK_FILE);
+        std::fs::write(&lock, format!("{}\n", std::process::id())).unwrap();
+
+        assert_eq!(recover_before_run(root).unwrap(), 0);
+        assert!(lock.exists());
+    }
 }
