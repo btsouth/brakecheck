@@ -1018,6 +1018,13 @@ func TestStringsDiffer(t *testing.T) {
 	if Run() != 0 { t.Fatal("x") }
 }
 
+func TestOctalCompare(t *testing.T) {
+	if 010 == 8 && 3 >= 2 && 1 <= 1 {
+		t.Skip("m")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
 func TestNegativeCompare(t *testing.T) {
 	if -1 < 0 {
 		t.Skip("k")
@@ -1106,6 +1113,13 @@ func TestSwitchFalseCaseTrue(t *testing.T) {
 	if Run() != 0 { t.Fatal("x") }
 }
 
+func TestOrderedFalse(t *testing.T) {
+	if 2 >= 3 || 2 <= 1 || 010 == 10 {
+		t.Skip("n")
+	}
+	if Run() != 0 { t.Fatal("x") }
+}
+
 func TestVariableCompare(t *testing.T) {
 	if n > 1 {
 		t.Skip("l")
@@ -1144,6 +1158,7 @@ func TestTaggedCaseTrue(t *testing.T) {
                 "TestLoneDefault",
                 "TestNegativeCompare",
                 "TestNotFalse",
+                "TestOctalCompare",
                 "TestOneEqOne",
                 "TestSelectDefault",
                 "TestStringsDiffer",
