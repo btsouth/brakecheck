@@ -4481,12 +4481,14 @@ fn a_live_in_place_run_blocks_other_runs_instead_of_being_recovered() {
         ".brakecheck/journal.json",
         r#"{"entries":[{"rel_path":"app.py","backup_file":"app.bak"}]}"#,
     );
-    // This test process is alive, so the lock is live.
-    write_file(
-        root,
-        ".brakecheck/lock",
-        &format!("{}\n", std::process::id()),
-    );
+    // This test process holds the OS lock, as a live run would.
+    write_file(root, ".brakecheck/lock", "12345\n");
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join(".brakecheck/lock"))
+        .unwrap();
+    held.try_lock().unwrap();
 
     let out = Command::cargo_bin("brakecheck")
         .unwrap()
@@ -4529,6 +4531,7 @@ fn a_live_in_place_run_blocks_other_runs_instead_of_being_recovered() {
         root.join(".brakecheck/lock").exists(),
         "a live lock must be left alone"
     );
+    drop(held);
 }
 
 #[test]
