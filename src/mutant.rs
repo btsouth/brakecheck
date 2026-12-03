@@ -55,6 +55,7 @@ pub enum Impact {
     Critical = 1,
     High = 2,
     Medium = 3,
+    Low = 4,
 }
 
 impl Impact {
@@ -63,6 +64,7 @@ impl Impact {
             Self::Critical => "CRIT",
             Self::High => "HIGH",
             Self::Medium => "MED",
+            Self::Low => "LOW",
         }
     }
 }
@@ -337,6 +339,16 @@ pub fn assign_stable_keys(candidates: &mut [Mutant]) {
     }
 }
 
+/// Ordering rank used while picking mutants: `Low` sorts with `Critical`, its rank before it was
+/// demoted, so overlap resolution and ids match runs without the `Low` rank.
+fn order_rank(impact: Impact) -> Impact {
+    if impact == Impact::Low {
+        Impact::Critical
+    } else {
+        impact
+    }
+}
+
 pub fn select_mutants_filtered(
     candidates: Vec<Mutant>,
     max_mutants: usize,
@@ -349,7 +361,10 @@ pub fn select_mutants_filtered(
         by_file.entry(m.file.clone()).or_default().push(m);
     }
 
-    let mut compatible_by_file: Vec<Vec<Mutant>> = Vec::new();
+    // `seq` is each kept mutant's place in the pre-`Low` order; it breaks ties in the final id
+    // order so a `Low` mutant sharing a span with another gets the same id as before.
+    let mut compatible_by_file: Vec<Vec<(usize, Mutant)>> = Vec::new();
+    let mut seq = 0usize;
     for (_file, mut list) in by_file {
         // Assign stable content+occurrence keys in deterministic source order before filtering
         list.sort_by_key(|m| {
@@ -372,8 +387,10 @@ pub fn select_mutants_filtered(
                 m.key = m.compute_key_with_occurrence(idx);
             }
         }
-        // Prefer narrower spans first when impact and start_byte tie
-        list.sort_by_key(|m| (m.impact, m.start_byte, m.end_byte));
+        // Prefer narrower spans first when impact and start_byte tie. `Low` only ever demotes a
+        // former `Critical` mutant, so overlaps resolve in the old order and ranking never changes
+        // which mutants can run together.
+        list.sort_by_key(|m| (order_rank(m.impact), m.start_byte, m.end_byte));
         let mut kept: Vec<Mutant> = Vec::new();
         for cand in list {
             // Avoid exact duplicate (same span + same replacement)
@@ -389,9 +406,16 @@ pub fn select_mutants_filtered(
                 kept.push(cand);
             }
         }
-        kept.sort_by_key(|m| (m.impact, m.line, m.start_byte, m.end_byte));
+        kept.sort_by_key(|m| (order_rank(m.impact), m.line, m.start_byte, m.end_byte));
         if !kept.is_empty() {
-            compatible_by_file.push(kept);
+            compatible_by_file.push(
+                kept.into_iter()
+                    .map(|m| {
+                        seq += 1;
+                        (seq, m)
+                    })
+                    .collect(),
+            );
         }
     }
 
@@ -408,12 +432,12 @@ pub fn select_mutants_filtered(
         max_mutants
     };
 
-    for target_impact in [Impact::Critical, Impact::High, Impact::Medium] {
-        let mut queues: Vec<VecDeque<Mutant>> = compatible_by_file
+    for target_impact in [Impact::Critical, Impact::High, Impact::Medium, Impact::Low] {
+        let mut queues: Vec<VecDeque<(usize, Mutant)>> = compatible_by_file
             .iter()
             .map(|list| {
                 list.iter()
-                    .filter(|m| m.impact == target_impact)
+                    .filter(|(_, m)| m.impact == target_impact)
                     .cloned()
                     .collect()
             })
@@ -439,13 +463,15 @@ pub fn select_mutants_filtered(
         }
     }
 
-    chosen.sort_by(|a, b| {
+    chosen.sort_by(|(sa, a), (sb, b)| {
         a.file
             .cmp(&b.file)
             .then(a.line.cmp(&b.line))
             .then(a.start_byte.cmp(&b.start_byte))
             .then(a.end_byte.cmp(&b.end_byte))
+            .then(sa.cmp(sb))
     });
+    let mut chosen: Vec<Mutant> = chosen.into_iter().map(|(_, m)| m).collect();
     for (idx, m) in chosen.iter_mut().enumerate() {
         m.id = idx + 1;
     }
@@ -505,5 +531,64 @@ mod tests {
         assert_eq!(total, 3);
         assert_eq!(selected.len(), 3, "all nested Expr mutants must coexist");
         assert!(selected.iter().all(|m| m.key.len() == 8));
+    }
+
+    #[test]
+    fn max_mutants_cap_picks_critical_and_high_before_low() {
+        let mut all = Vec::new();
+        for i in 0..6 {
+            let mut m = mk_expr(i * 20, i * 20 + 5, MutantKind::CallDelete, "");
+            m.wrap_mode = WrapMode::StmtSkip;
+            m.original = format!("time.sleep({i})");
+            m.impact = Impact::Low;
+            m.line = i + 1;
+            all.push(m);
+        }
+        let mut crit = mk_expr(200, 210, MutantKind::CallDelete, "");
+        crit.wrap_mode = WrapMode::StmtSkip;
+        crit.original = "db.save(x)".into();
+        crit.impact = Impact::Critical;
+        crit.line = 20;
+        let mut high = mk_expr(220, 226, MutantKind::BoundaryFlip, "(a > b)");
+        high.line = 21;
+        all.push(crit);
+        all.push(high);
+        let (selected, total) = select_mutants(all, 3);
+        assert_eq!(total, 8);
+        assert_eq!(selected.len(), 3);
+        let impacts: Vec<Impact> = selected.iter().map(|m| m.impact).collect();
+        assert!(impacts.contains(&Impact::Critical), "{impacts:?}");
+        assert!(impacts.contains(&Impact::High), "{impacts:?}");
+        assert_eq!(
+            impacts.iter().filter(|i| **i == Impact::Low).count(),
+            1,
+            "only the leftover slot goes to a low mutant: {impacts:?}"
+        );
+        assert_eq!(serde_json::to_string(&Impact::Low).unwrap(), "\"low\"");
+        assert_eq!(Impact::Low.label(), "LOW");
+    }
+
+    /// Demoting a call-delete to `Low` must not change which of two overlapping mutants is kept.
+    #[test]
+    fn low_rank_does_not_change_which_overlapping_mutant_is_kept() {
+        let build = |impact: Impact| {
+            let mut outer = mk_expr(0, 40, MutantKind::CallDelete, "");
+            outer.language = LanguageId::Python;
+            outer.wrap_mode = WrapMode::StmtSkip;
+            outer.original = "time.sleep(a > b)".into();
+            outer.impact = impact;
+            let mut inner = mk_expr(11, 30, MutantKind::BoundaryFlip, "(a >= b)");
+            inner.language = LanguageId::Python;
+            inner.original = "a >\n b".into();
+            vec![outer, inner]
+        };
+        let keys = |impact| {
+            let (sel, total) = select_mutants(build(impact), 0);
+            assert_eq!(total, 2);
+            sel.iter().map(|m| m.key.clone()).collect::<Vec<_>>()
+        };
+        let before = keys(Impact::Critical);
+        assert_eq!(before.len(), 1, "the two mutants must conflict");
+        assert_eq!(keys(Impact::Low), before);
     }
 }

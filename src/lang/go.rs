@@ -1,7 +1,7 @@
 use crate::hollow::{FileAuditResult, FindingKind, FindingSeverity, HollowFinding};
 use crate::lang::{
-    has_ancestor_kind, node_col, node_line, node_text, starts_on_changed_line,
-    touches_changed_lines,
+    call_node_delete_impact, has_ancestor_kind, in_cleanup_block, node_col, node_line, node_text,
+    starts_on_changed_line, touches_changed_lines,
 };
 use crate::mutant::{Impact, LanguageId, Mutant, MutantKind, WrapMode, clean_snippet};
 use anyhow::{Context, Result};
@@ -232,7 +232,15 @@ pub fn collect_mutants(
                             start_byte: node.start_byte(),
                             end_byte: node.end_byte(),
                             kind: MutantKind::CallDelete,
-                            impact: Impact::Critical,
+                            impact: call_node_delete_impact(
+                                expr,
+                                source,
+                                in_cleanup_block(
+                                    node,
+                                    &["defer_statement"],
+                                    &["function_declaration", "method_declaration"],
+                                ),
+                            ),
                             wrap_mode: WrapMode::StmtSkip,
                             original: clean_snippet(orig, 110),
                             replacement: String::new(),
@@ -879,6 +887,43 @@ pub fn audit_hollow_tests_detailed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn go_housekeeping_calls_rank_low_look_alikes_and_plain_close_stay_critical() {
+        let src = r#"package demo
+
+func Work(db *DB, rows *Rows, zw *gzip.Writer, names []string) {
+	defer func() {
+		rows.Close()
+	}()
+	time.Sleep(time.Second)
+	zw.Close()
+	go func() {
+		db.Close()
+	}()
+	s.metrics.Inc()
+	s.logger.Infof("saved %d", len(names))
+	closeAccount(db)
+	db.Save(names)
+}
+"#;
+        let lines: BTreeSet<usize> = (1..=20).collect();
+        let m = collect_mutants("demo.go", src, &lines).unwrap();
+        let imp = |needle: &str| {
+            m.iter()
+                .find(|x| x.kind == MutantKind::CallDelete && x.original.contains(needle))
+                .unwrap_or_else(|| panic!("no call-delete for {needle}"))
+                .impact
+        };
+        assert_eq!(imp("time.Sleep"), Impact::Low);
+        assert_eq!(imp("rows.Close()"), Impact::Low, "close inside a defer");
+        assert_eq!(imp("zw.Close()"), Impact::Critical, "close outside a defer");
+        assert_eq!(imp("db.Close()"), Impact::Critical, "close in a goroutine");
+        assert_eq!(imp("s.metrics.Inc()"), Impact::Low);
+        assert_eq!(imp("s.logger.Infof"), Impact::Low);
+        assert_eq!(imp("closeAccount(db)"), Impact::Critical);
+        assert_eq!(imp("db.Save(names)"), Impact::Critical);
+    }
 
     #[test]
     fn err_error_is_flagged_while_subtest_gomega_helper_and_suite_pass() {

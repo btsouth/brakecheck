@@ -815,6 +815,109 @@ fn cache_dir() -> PathBuf {
     std::env::temp_dir().join("brakecheck-cache-v3")
 }
 
+/// Words of a `--cmd` that plausibly name code it runs, so editing that script invalidates cached
+/// verdicts even when it lives outside the repo or is ignored by git: the first word of each
+/// command, a word right after an interpreter (`bash run.sh`, `python3 check.py`), or a word with
+/// a script extension. Output files are never included: no word after a redirect operator, and
+/// no argument of `tee`.
+fn cmd_script_words(cmd: &str) -> Vec<String> {
+    const INTERPRETERS: &[&str] = &[
+        "sh",
+        "bash",
+        "zsh",
+        "python",
+        "python3",
+        "node",
+        "deno",
+        "bun",
+        "ruby",
+        "pwsh",
+        "powershell",
+    ];
+    const SCRIPT_EXTS: &[&str] = &[
+        "sh", "bash", "py", "js", "mjs", "cjs", "ts", "rb", "ps1", "cmd", "bat",
+    ];
+    let is_op = |c: char| matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>' | '`');
+    let mut out = Vec::new();
+    let mut at_cmd_start = true;
+    let mut after_interpreter = false;
+    let mut after_redirect = false;
+    let mut in_tee = false;
+    for word in runner::split_simple_shell_tokens(cmd) {
+        let mut rest = word.as_str();
+        while !rest.is_empty() {
+            let op_len: usize = rest
+                .chars()
+                .take_while(|c| is_op(*c))
+                .map(char::len_utf8)
+                .sum();
+            if op_len > 0 {
+                let op = &rest[..op_len];
+                if op.contains(['<', '>']) {
+                    after_redirect = true;
+                } else {
+                    at_cmd_start = true;
+                    in_tee = false;
+                    after_redirect = false;
+                }
+                after_interpreter = false;
+                rest = &rest[op_len..];
+                continue;
+            }
+            let word_len = rest.find(is_op).unwrap_or(rest.len());
+            let tok = &rest[..word_len];
+            rest = &rest[word_len..];
+            if std::mem::take(&mut after_redirect) || in_tee {
+                at_cmd_start = false;
+                continue;
+            }
+            let base = Path::new(tok)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(tok);
+            let base = base.strip_suffix(".exe").unwrap_or(base);
+            let has_script_ext = Path::new(tok)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| SCRIPT_EXTS.contains(&e.to_ascii_lowercase().as_str()));
+            if (at_cmd_start || after_interpreter || has_script_ext) && !tok.starts_with('-') {
+                out.push(tok.to_string());
+            }
+            after_interpreter = INTERPRETERS.contains(&base);
+            if at_cmd_start && base == "tee" {
+                in_tee = true;
+            }
+            at_cmd_start = false;
+        }
+    }
+    out
+}
+
+/// Hash the first MiB of each regular file `cmd_script_words` finds. Reads are capped by bytes
+/// read, not by reported size (procfs files report size 0).
+fn hash_cmd_files(hasher: &mut Sha256, repo_dir: &Path, cmd: &str) {
+    use std::io::Read;
+    const MAX_SCRIPT_BYTES: u64 = 1024 * 1024;
+    for tok in cmd_script_words(cmd) {
+        let full = repo_dir.join(&tok);
+        if !std::fs::metadata(&full).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&full) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if file.take(MAX_SCRIPT_BYTES).read_to_end(&mut bytes).is_err() {
+            continue;
+        }
+        hasher.update(b"cmd-file:");
+        hasher.update(tok.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(&bytes);
+        hasher.update(b"\0");
+    }
+}
+
 /// Compute a cache fingerprint covering the brakecheck binary/options AND all repo inputs:
 /// - In git repos: `HEAD` commit + `git status --porcelain=v1 -uall` + full content of every
 ///   dirty/staged/untracked file (including fixtures, snapshots, lockfiles, and configs!).
@@ -850,6 +953,7 @@ fn compute_run_fingerprint(
     for c in &opts.cmds {
         hasher.update(c.as_bytes());
         hasher.update(b"\0");
+        hash_cmd_files(&mut hasher, repo_dir, c);
     }
     for m in mutants {
         hasher.update(m.key.as_bytes());
@@ -1447,6 +1551,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                 opts.timeout_factor,
                 opts.min_timeout_ms,
                 opts.baseline_timeout_secs,
+                use_isolated.then_some(work_dir.as_path()),
             )?;
             copy_warnings.append(&mut warnings);
             Ok((label, (base_ms, outcomes, copy_warnings)))
@@ -1462,6 +1567,9 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             }
             // Not a failing baseline: the suite broke during the run. Nothing below applies.
             Err(broken) if broken.is::<runner::SuiteBrokenError>() => return Err(broken),
+            Err(first_err) if first_err.is::<runner::CanaryRestoreError>() => {
+                return Err(first_err);
+            }
             Err(first_err) => {
                 // Check if the UNINSTRUMENTED baseline actually passes.
                 let clean_plan = runner::prepare_plan_for_group(
@@ -1590,6 +1698,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                         opts.timeout_factor,
                         opts.min_timeout_ms,
                         opts.baseline_timeout_secs,
+                        use_isolated.then_some(work_dir.as_path()),
                     )?;
                     g2.restore_now()?;
                     total_baseline_ms += base_ms;
@@ -1658,7 +1767,24 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
 
 #[cfg(test)]
 mod tests {
-    use super::glob_matches;
+    use super::{cmd_script_words, glob_matches};
+
+    #[test]
+    fn cmd_script_words_keep_code_and_skip_output_files() {
+        let w = |c: &str| cmd_script_words(c);
+        assert_eq!(w("./run.sh"), ["./run.sh"]);
+        assert_eq!(w("bash ci/test -x"), ["bash", "ci/test"]);
+        assert_eq!(w("/usr/bin/python3 check"), ["/usr/bin/python3", "check"]);
+        assert_eq!(w("make test ARGS=lib/x.py"), ["make", "ARGS=lib/x.py"]);
+        assert_eq!(
+            w("cd sub && node t.mjs > out.js 2>&1"),
+            ["cd", "node", "t.mjs"]
+        );
+        assert_eq!(w("python3 check.py >log.py"), ["python3", "check.py"]);
+        assert_eq!(w("sh run.sh | tee -a out.sh x.py"), ["sh", "run.sh", "tee"]);
+        assert_eq!(w("pytest --junitxml out.xml tests"), ["pytest"]);
+        assert_eq!(w("go test ./... ; ./post.bat"), ["go", "./post.bat"]);
+    }
 
     #[test]
     fn a_worker_copy_that_cannot_be_made_is_reported_and_never_used() {

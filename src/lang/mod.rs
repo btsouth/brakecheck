@@ -4,7 +4,7 @@ pub mod rust_lang;
 pub mod typescript;
 
 use crate::hollow::{FileAuditResult, FindingKind, FindingSeverity, HollowFinding};
-use crate::mutant::{LanguageId, Mutant};
+use crate::mutant::{Impact, LanguageId, Mutant};
 use anyhow::Result;
 use std::collections::BTreeSet;
 use tree_sitter::Node;
@@ -281,4 +281,173 @@ pub fn has_ancestor_kind(node: Node<'_>, kinds: &[&str]) -> bool {
         cur = p.parent();
     }
     false
+}
+
+/// Split a callee expression (`self.logger.info`, `tokio::time::sleep`, `metrics.counter("x").inc`)
+/// into lowercase path segments, dropping call arguments, indexes and generics.
+fn callee_segments(callee: &str) -> Vec<String> {
+    let mut flat = String::with_capacity(callee.len());
+    let mut depth = 0usize;
+    for ch in callee.chars() {
+        match ch {
+            '(' | '[' | '<' => depth += 1,
+            ')' | ']' | '>' if depth > 0 => depth -= 1,
+            _ if depth == 0 => flat.push(ch),
+            _ => {}
+        }
+    }
+    flat.replace("::", ".")
+        .replace("?.", ".")
+        .split('.')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+const SLEEP_RECEIVERS: &[&str] = &["time", "asyncio", "thread", "trio", "anyio"];
+const LOG_RECEIVERS: &[&str] = &[
+    "log", "logger", "logging", "console", "slog", "_log", "_logger",
+];
+const LOG_METHODS: &[&str] = &[
+    "debug",
+    "info",
+    "warn",
+    "warning",
+    "error",
+    "exception",
+    "critical",
+    "trace",
+    "log",
+    "print",
+    "printf",
+    "println",
+    "debugf",
+    "infof",
+    "warnf",
+    "errorf",
+    "tracef",
+];
+const METRIC_RECEIVERS: &[&str] = &["metrics", "telemetry", "statsd"];
+const METRIC_METHODS: &[&str] = &[
+    "inc",
+    "incr",
+    "increment",
+    "dec",
+    "decr",
+    "decrement",
+    "observe",
+    "gauge",
+    "timing",
+    "histogram",
+];
+const CLOSE_METHODS: &[&str] = &["close", "aclose"];
+
+/// Rank a `call-delete` mutant by its callee. Deleting a sleep, a log line or a metrics update
+/// rarely changes what a test can observe, so those rank `Low`. A `close()` ranks `Low` only when
+/// `in_cleanup` says it sits in cleanup code (a Go `defer`, a `finally` block); elsewhere
+/// it may finish real output (a gzip writer, an account) and stays `Critical` like every other
+/// call. Names are matched as whole path segments (`time.sleep`, `self.logger.info`,
+/// `log.Printf`, `metrics.counter(..).inc`), never as substrings, so `sleep_until_ready()` or
+/// `closeAccount()` keep their rank.
+pub fn call_delete_impact(callee: &str, in_cleanup: bool) -> Impact {
+    let segs = callee_segments(callee);
+    let Some((method, receivers)) = segs.split_last() else {
+        return Impact::Critical;
+    };
+    let method = method.as_str();
+    let receiver = receivers.last().map(String::as_str);
+    let housekeeping = (method == "sleep" && receiver.is_none_or(|r| SLEEP_RECEIVERS.contains(&r)))
+        || (receiver.is_some_and(|r| LOG_RECEIVERS.contains(&r)) && LOG_METHODS.contains(&method))
+        || (receivers
+            .iter()
+            .any(|r| METRIC_RECEIVERS.contains(&r.as_str()))
+            && METRIC_METHODS.contains(&method))
+        || (in_cleanup && receiver.is_some() && CLOSE_METHODS.contains(&method));
+    if housekeeping {
+        Impact::Low
+    } else {
+        Impact::Critical
+    }
+}
+
+/// `call_delete_impact` for a tree-sitter call node with a `function` field.
+pub fn call_node_delete_impact(call: Node<'_>, source: &str, in_cleanup: bool) -> Impact {
+    match call.child_by_field_name("function") {
+        Some(func) => call_delete_impact(node_text(func, source), in_cleanup),
+        None => Impact::Critical,
+    }
+}
+
+/// True when the nearest enclosing node of a `cleanup` kind (`finally_clause`, `defer_statement`)
+/// comes before any enclosing node of a `boundary` kind (a function or class definition).
+pub fn in_cleanup_block(node: Node<'_>, cleanup: &[&str], boundary: &[&str]) -> bool {
+    let mut cur = node.parent();
+    while let Some(p) = cur {
+        if cleanup.contains(&p.kind()) {
+            return true;
+        }
+        if boundary.contains(&p.kind()) {
+            return false;
+        }
+        cur = p.parent();
+    }
+    false
+}
+
+#[cfg(test)]
+mod impact_tests {
+    use super::*;
+
+    #[test]
+    fn housekeeping_calls_rank_low_and_look_alikes_stay_critical() {
+        for low in [
+            "time.sleep",
+            "asyncio.sleep",
+            "sleep",
+            "time.Sleep",
+            "thread::sleep",
+            "std::thread::sleep",
+            "tokio::time::sleep",
+            "self.logger.info",
+            "this.logger.warn",
+            "log.Printf",
+            "logging.warning",
+            "console.log",
+            "s.log.Debugf",
+            "self.metrics.inc",
+            "metrics.counter(\"x\").increment",
+            "statsd.incr",
+        ] {
+            assert_eq!(call_delete_impact(low, false), Impact::Low, "{low}");
+        }
+        for close in ["rows.Close", "f.close", "client.aclose"] {
+            assert_eq!(call_delete_impact(close, true), Impact::Low, "{close}");
+            assert_eq!(
+                call_delete_impact(close, false),
+                Impact::Critical,
+                "{close}"
+            );
+        }
+        assert_eq!(call_delete_impact("close", true), Impact::Critical);
+        for crit in [
+            "sleep_until_ready_and_commit",
+            "closeAccount",
+            "self.close_account",
+            "close",
+            "worker.sleep",
+            "log.Fatalf",
+            "logger.child",
+            "audit_log",
+            "self.metrics.append",
+            "counter.inc",
+            "db.save",
+            "charge_card",
+            "catalog.info",
+            "w.Flush",
+            "drop",
+            "items.sort",
+        ] {
+            assert_eq!(call_delete_impact(crit, true), Impact::Critical, "{crit}");
+        }
+    }
 }

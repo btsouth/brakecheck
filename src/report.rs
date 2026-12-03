@@ -285,6 +285,7 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
                     Impact::Critical => c_red_bold(s.impact.label(), color),
                     Impact::High => c_yellow_bold(s.impact.label(), color),
                     Impact::Medium => c_cyan(s.impact.label(), color),
+                    Impact::Low => s.impact.label().to_string(),
                 };
                 let key_tag = if s.key.is_empty() {
                     String::new()
@@ -406,6 +407,7 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
                     Impact::Critical => c_red_bold(s.impact.label(), color),
                     Impact::High => c_yellow_bold(s.impact.label(), color),
                     Impact::Medium => c_cyan(s.impact.label(), color),
+                    Impact::Low => s.impact.label().to_string(),
                 };
                 let cov_tag = match s.covered {
                     Some(false) => format!(" {}", c_red("[not covered]", color)),
@@ -649,7 +651,7 @@ pub fn render_sarif(report: &RunReport) -> String {
         let level = match s.impact {
             Impact::Critical => "error",
             Impact::High => "warning",
-            Impact::Medium => "note",
+            Impact::Medium | Impact::Low => "note",
         };
         results.push(serde_json::json!({
             "ruleId": format!("brakecheck/{}", s.kind.as_str()),
@@ -722,7 +724,7 @@ pub fn render_github_annotations(report: &RunReport) -> String {
     for s in &report.survivors {
         let level = match s.impact {
             Impact::Critical => "error",
-            Impact::High | Impact::Medium => "warning",
+            Impact::High | Impact::Medium | Impact::Low => "warning",
         };
         let title = escape_gha_prop(&format!(
             "brakecheck: {} ({})",
