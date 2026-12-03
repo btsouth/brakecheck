@@ -68,7 +68,7 @@ Before declaring a code change done, run `brakecheck` on the diff to prove your 
 
 1. Run `brakecheck --format json` (or call the `verify_diff_tests` MCP tool). To scan an entire repo for hollow, skipped, or self-mocking tests in under a second, run `brakecheck audit` (or call `audit_tests` with `all: true`).
 2. Inspect `hollow_findings` first. Fix any `zero-assertions`, `tautological-assertion`, `weak-assertions-only`, `mock-call-only`, `self-mock`, `swallowed-error`, `test-skipped`, `suppression-added`, `harness-tampering`, or `config-weakened` finding immediately.
-3. Inspect `survivors` ranked by `impact` (`critical` then `high`; `low` = likely harmless or equivalent, such as a deleted log or sleep call). Note `covered` (`false` = never executed by tests; `true` = executed but assertions missed it) and `nearest_test`.
+3. Inspect `survivors` ranked by `impact` (`critical` then `high`; `low` = likely harmless or equivalent, such as a deleted log or sleep call). Note `covered` (`false` = never executed by tests; `true` = executed but assertions missed it; `null` = unknown, because the baseline probe saw no site in that file) and `nearest_test` (filled for survivors only: a test file in the same package whose name matches the source file, not proof that it runs this code; `null` = no single match by name, and always `null` on non-survivor entries).
 4. For every genuine gap, add a focused test asserting the broken behavior (not a tautological mock check). For genuinely equivalent survivors, record a reason with `brakecheck accept <key> --reason "..."`.
 5. Re-verify a single fixed survivor quickly with `brakecheck --only <key>`, then run the full diff check until critical survivors are resolved and tests stay green.
 "#;

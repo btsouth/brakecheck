@@ -1,5 +1,5 @@
 use crate::hollow::{AuditReport, FindingSeverity, HollowFinding};
-use crate::mutant::{Impact, MutantOutcome, MutantStatus};
+use crate::mutant::{Impact, MutantOutcome, MutantStatus, PlannedMutant, SelectionSummary};
 use owo_colors::OwoColorize;
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +23,7 @@ pub struct RunReport {
     pub survived_count: usize,
     #[serde(default)]
     pub uncovered_count: usize,
+    /// `100.0` on `--dry-run`, where no tests ran (as in v0.5.0); check `dry_run` first.
     pub score_pct: f64,
     pub baseline_ms: u64,
     pub total_ms: u64,
@@ -33,6 +34,13 @@ pub struct RunReport {
     pub cache_hit: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// How the mutants were sampled; `null` only when `--only` picked them.
+    #[serde(default)]
+    pub selection: Option<SelectionSummary>,
+    /// Planned mutants on `--dry-run` (no verdicts). Absent on real runs. `survivors` still lists
+    /// the same mutants on dry-run for scripts written against v0.5.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidates: Option<Vec<PlannedMutant>>,
     pub survivors: Vec<MutantOutcome>,
     /// Every killed or timed-out mutant, with the test that failed and its first failure line,
     /// so a kill can be checked by hand and two runs can be compared.
@@ -50,6 +58,7 @@ pub struct ReportInput {
     pub tests_audited: usize,
     pub total_candidates: usize,
     pub accepted_count: usize,
+    pub selection: Option<SelectionSummary>,
     pub outcomes: Vec<MutantOutcome>,
     pub hollow_findings: Vec<HollowFinding>,
     pub warnings: Vec<String>,
@@ -73,6 +82,7 @@ impl RunReport {
             tests_audited,
             total_candidates,
             accepted_count,
+            selection,
             outcomes,
             hollow_findings,
             mut warnings,
@@ -134,6 +144,12 @@ impl RunReport {
         } else {
             ((effective_killed as f64 / tested as f64) * 1000.0).round() / 10.0
         };
+        let candidates = dry_run.then(|| {
+            survivors
+                .iter()
+                .map(PlannedMutant::from)
+                .collect::<Vec<_>>()
+        });
 
         let score_ok = if dry_run {
             true
@@ -174,6 +190,8 @@ impl RunReport {
             fail_under,
             cache_hit,
             warnings,
+            selection,
+            candidates,
             survivors,
             killed_mutants,
             hollow_findings,
@@ -267,6 +285,7 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
             report.total_candidates,
             report.survivors.len()
         ));
+        push_sample_line(&mut out, report, color);
         if !report.survivors.is_empty() {
             out.push_str(&format!(
                 "\n{}\n",
@@ -313,6 +332,7 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
             report.tested,
             report.runner
         ));
+        push_sample_line(&mut out, report, color);
         let cache_note = if report.cache_hit { ", cached" } else { "" };
         out.push_str(&format!(
             "  {}    {:.2}s total (baseline {}ms, {} workers{cache_note})\n",
@@ -514,20 +534,32 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
     out
 }
 
+/// The sample rule, shown only when `--max-mutants` left some mutants out.
+fn push_sample_line(out: &mut String, report: &RunReport, color: bool) {
+    if let Some(sel) = report.selection.filter(|s| s.capped()) {
+        out.push_str(&format!(
+            "  {} {}\n",
+            c_dim("sample", color),
+            sel.format_line()
+        ));
+    }
+}
+
 pub fn render_markdown(report: &RunReport) -> String {
+    let score = report.score_pct;
     let status_badge = if !report.gate_passed {
         "FAIL"
     } else if report.tested == 0 && report.unviable > 0 {
         "WARN"
     } else if report.tested == 0 && report.hollow_findings.is_empty() {
         "N/A"
-    } else if report.score_pct >= 80.0 && report.hollow_findings.is_empty() {
+    } else if score >= 80.0 && report.hollow_findings.is_empty() {
         "PASS"
     } else {
         "WARN"
     };
 
-    let filled = ((report.score_pct / 5.0).round() as usize).min(20);
+    let filled = ((score / 5.0).round() as usize).min(20);
     let bar = format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled));
 
     let mut md = String::new();
@@ -547,8 +579,8 @@ pub fn render_markdown(report: &RunReport) -> String {
         ));
     } else {
         md.push_str(&format!(
-            "## brakecheck · `{status_badge}` · **{:.1}%** (`{}`)\n\n",
-            report.score_pct, report.diff_range
+            "## brakecheck · `{status_badge}` · **{score:.1}%** (`{}`)\n\n",
+            report.diff_range
         ));
         let uncov_str = if report.uncovered_count > 0 {
             format!(" ({} uncovered)", report.uncovered_count)
@@ -574,6 +606,10 @@ pub fn render_markdown(report: &RunReport) -> String {
             report.total_ms as f64 / 1000.0,
             report.runner
         ));
+    }
+
+    if let Some(sel) = report.selection.filter(|s| s.capped()) {
+        md.push_str(&format!("Sample: {}\n\n", sel.format_line()));
     }
 
     for w in &report.warnings {
@@ -985,4 +1021,176 @@ pub fn render_audit_github_annotations(report: &AuditReport) -> String {
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mutant::{ImpactCounts, MutantKind};
+
+    fn outcome(id: usize, status: MutantStatus) -> MutantOutcome {
+        MutantOutcome {
+            id,
+            key: format!("k{id:07}"),
+            file: "calc.py".into(),
+            line: id,
+            column: 1,
+            kind: MutantKind::GuardDelete,
+            impact: Impact::Critical,
+            original: "if x < 0: return -1".into(),
+            replacement: "# guard deleted".into(),
+            hint: String::new(),
+            status,
+            duration_ms: 0,
+            covered: Some(true),
+            nearest_test: None,
+            failed_test: None,
+            failure_line: None,
+            confirmed: None,
+            unreproduced_failure: None,
+        }
+    }
+
+    fn build(
+        outcomes: Vec<MutantOutcome>,
+        dry_run: bool,
+        fail_under: Option<f64>,
+        selection: Option<SelectionSummary>,
+    ) -> RunReport {
+        RunReport::build(ReportInput {
+            repo: "demo".into(),
+            diff_range: "main...HEAD".into(),
+            runner: "python3 -m unittest".into(),
+            source_files: 1,
+            test_files: 1,
+            tests_audited: 0,
+            total_candidates: 9,
+            accepted_count: 0,
+            selection,
+            outcomes,
+            hollow_findings: Vec::new(),
+            warnings: Vec::new(),
+            baseline_ms: 0,
+            total_ms: 0,
+            workers: 1,
+            fail_under,
+            fail_on_hollow: false,
+            dry_run,
+            cache_hit: false,
+        })
+    }
+
+    fn capped() -> Option<SelectionSummary> {
+        Some(SelectionSummary {
+            available: ImpactCounts {
+                critical: 7,
+                high: 2,
+                medium: 0,
+                low: 0,
+            },
+            selected: ImpactCounts {
+                critical: 2,
+                high: 0,
+                medium: 0,
+                low: 0,
+            },
+            max_mutants: 2,
+        })
+    }
+
+    #[test]
+    fn dry_run_keeps_survivors_and_score_adds_candidates() {
+        let planned = vec![
+            outcome(1, MutantStatus::Survived),
+            outcome(2, MutantStatus::Survived),
+        ];
+        let r = build(planned, true, Some(80.0), capped());
+        // v0.5.0 type and value: scripts doing `.score_pct >= 80` keep working.
+        assert_eq!(r.score_pct, 100.0);
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["score_pct"].as_f64(), Some(100.0), "{v}");
+        assert_eq!(v["dry_run"], true);
+        assert!(r.gate_passed);
+        // v0.5.0 scripts read `survivors[].key` from dry-run output.
+        assert_eq!(r.survivors.len(), 2);
+        let keys: Vec<&str> = r
+            .candidates
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|c| c.key.as_str())
+            .collect();
+        assert_eq!(keys, ["k0000001", "k0000002"]);
+
+        // Text formats keep what v0.5.0 printed for a dry run; only the sample line is new.
+        let md = render_markdown(&r);
+        assert!(md.contains("· **100.0%** (`main...HEAD`)"), "{md}");
+        assert!(
+            md.contains("### Surviving mutations (tests stayed green)"),
+            "{md}"
+        );
+        assert!(
+            md.contains("Sample: picked 2 of 7 critical, 0 of 2 high (--max-mutants 2,"),
+            "{md}"
+        );
+        let text = render_terminal(&r, false, false);
+        assert!(
+            text.contains("PASS Score 100.0% meets gate 80.0%."),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn real_run_scores_and_shows_the_sample_rule() {
+        let r = build(
+            vec![
+                outcome(1, MutantStatus::Killed),
+                outcome(2, MutantStatus::Survived),
+            ],
+            false,
+            Some(50.0),
+            capped(),
+        );
+        assert_eq!(r.score_pct, 50.0);
+        assert!(r.gate_passed, "a score equal to the gate passes");
+        assert!(r.candidates.is_none());
+        let text = render_terminal(&r, false, false);
+        assert!(
+            text.contains("sample picked 2 of 7 critical, 0 of 2 high"),
+            "{text}"
+        );
+        let md = render_markdown(&r);
+        assert!(
+            md.contains("### Surviving mutations (tests stayed green)"),
+            "{md}"
+        );
+        assert!(md.contains("Sample: picked 2 of 7"), "{md}");
+        assert!(md.contains("· **50.0%** (`main...HEAD`)"), "{md}");
+        assert!(!md.contains("DRY-RUN"), "{md}");
+
+        // Nothing left out: no sample line.
+        let mut all = capped().unwrap();
+        all.available = all.selected;
+        let r = build(
+            vec![outcome(1, MutantStatus::Killed)],
+            false,
+            None,
+            Some(all),
+        );
+        assert!(!render_terminal(&r, false, false).contains("sample"));
+        assert!(!render_markdown(&r).contains("Sample:"));
+    }
+
+    #[test]
+    fn score_edge_cases() {
+        let r = build(
+            vec![outcome(1, MutantStatus::CompileError)],
+            false,
+            None,
+            None,
+        );
+        assert_eq!(r.score_pct, 0.0, "all unviable");
+        let r = build(Vec::new(), false, None, None);
+        assert_eq!(r.score_pct, 100.0, "nothing to test");
+    }
 }

@@ -2712,14 +2712,157 @@ impl KillRecheck<'_> {
     }
 }
 
-/// See `KillRecheck`. Returns the indexes of the retracted kills and how many kills could not
-/// be rechecked; `warnings` gets what the report should say about the suite itself.
+/// Mutant progress on stderr (never stdout, so `--format json` output stays clean). On a TTY one
+/// line is redrawn after every mutant. Otherwise (CI logs, `-o file` with stderr redirected) plain
+/// lines are printed sparsely: at the start, then at most one every `LOG_EVERY`, and at the end.
+/// The same rules cover the recheck of parallel kills (`Progress::start_recheck`).
+struct Progress {
+    phase: ProgressPhase,
+    total: usize,
+    tty: bool,
+    start: Instant,
+    /// (done, killed, survived, time of the last plain line)
+    state: Mutex<(usize, usize, usize, Instant)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProgressPhase {
+    /// Running each mutant, counted out of the mutants to run.
+    Mutants,
+    /// Rerunning kills from a parallel run alone, counted out of the kills to recheck.
+    Recheck,
+}
+
+impl Progress {
+    const LOG_EVERY: Duration = Duration::from_secs(30);
+
+    fn start(total: usize, label: &str) -> Self {
+        Self::begin(ProgressPhase::Mutants, total, label)
+    }
+
+    fn start_recheck(kills: usize) -> Self {
+        Self::begin(ProgressPhase::Recheck, kills, "")
+    }
+
+    fn begin(phase: ProgressPhase, total: usize, label: &str) -> Self {
+        let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
+        let now = Instant::now();
+        let p = Self {
+            phase,
+            total,
+            tty,
+            start: now,
+            state: Mutex::new((0, 0, 0, now)),
+        };
+        if p.enabled() {
+            p.emit(&Self::start_line(phase, total, label));
+        }
+        p
+    }
+
+    fn start_line(phase: ProgressPhase, total: usize, label: &str) -> String {
+        match phase {
+            ProgressPhase::Mutants => format!("running 0/{total} mutants ({label})..."),
+            ProgressPhase::Recheck => format!("rechecking kills alone: 0/{total}..."),
+        }
+    }
+
+    fn count_line(
+        phase: ProgressPhase,
+        done: usize,
+        total: usize,
+        killed: usize,
+        survived: usize,
+        eta: &str,
+    ) -> String {
+        match phase {
+            ProgressPhase::Mutants => {
+                format!("{done}/{total} mutants ({killed} killed, {survived} survived, ETA {eta})")
+            }
+            ProgressPhase::Recheck => format!(
+                "rechecking kills alone: {done}/{total} ({killed} failed again, {survived} passed alone, ETA {eta})"
+            ),
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.total > 1
+    }
+
+    fn emit(&self, msg: &str) {
+        use std::io::Write;
+        let mut err = std::io::stderr().lock();
+        if self.tty {
+            let _ = write!(err, "\r\x1b[2Kbrakecheck: {msg}");
+        } else {
+            let _ = writeln!(err, "brakecheck: {msg}");
+        }
+        let _ = err.flush();
+    }
+
+    fn record(&self, status: MutantStatus) {
+        if !self.enabled() {
+            return;
+        }
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+        st.0 += 1;
+        match status {
+            MutantStatus::Killed | MutantStatus::Timeout => st.1 += 1,
+            MutantStatus::Survived => st.2 += 1,
+            _ => {}
+        }
+        let (done, killed, survived, last) = *st;
+        if !Self::should_print(self.tty, done, self.total, last.elapsed()) {
+            return;
+        }
+        st.3 = Instant::now();
+        let eta = format_eta(self.start.elapsed(), done, self.total);
+        self.emit(&Self::count_line(
+            self.phase, done, self.total, killed, survived, &eta,
+        ));
+    }
+
+    /// A TTY redraws every time; plain output prints the last mutant and otherwise waits
+    /// `LOG_EVERY` since the previous line.
+    fn should_print(tty: bool, done: usize, total: usize, since_last: Duration) -> bool {
+        tty || done >= total || since_last >= Self::LOG_EVERY
+    }
+
+    fn finish(&self) {
+        if self.enabled() && self.tty {
+            use std::io::Write;
+            let _ = write!(std::io::stderr(), "\r\x1b[2K");
+            let _ = std::io::stderr().flush();
+        }
+    }
+}
+
+/// `confirm_parallel_kills_with` without progress output, for tests.
+#[cfg(test)]
 fn confirm_parallel_kills(
     plan: &ExecPlan,
     outcomes: &mut [MutantOutcome],
     timeout: Duration,
     clean_timeout: Duration,
     warnings: &mut Vec<String>,
+) -> Result<(Vec<usize>, usize)> {
+    // Fewer than two to count keeps `Progress` silent.
+    let quiet = Progress::start_recheck(0);
+    confirm_parallel_kills_with(plan, outcomes, timeout, clean_timeout, warnings, &quiet)
+}
+
+/// See `KillRecheck`. Returns the indexes of the retracted kills and how many kills could not
+/// be rechecked; `warnings` gets what the report should say about the suite itself. Each
+/// rechecked kill is counted on `progress`, started with `count_kills(outcomes)`.
+fn confirm_parallel_kills_with(
+    plan: &ExecPlan,
+    outcomes: &mut [MutantOutcome],
+    timeout: Duration,
+    clean_timeout: Duration,
+    warnings: &mut Vec<String>,
+    progress: &Progress,
 ) -> Result<(Vec<usize>, usize)> {
     let mut recheck = KillRecheck {
         plan,
@@ -2734,8 +2877,12 @@ fn confirm_parallel_kills(
     };
     let mut retracted: Vec<usize> = Vec::new();
     for (idx, o) in outcomes.iter_mut().enumerate() {
-        if is_kill(o.status) && !recheck.recheck(o)? {
-            retracted.push(idx);
+        if is_kill(o.status) {
+            let kept = recheck.recheck(o)?;
+            progress.record(o.status);
+            if !kept {
+                retracted.push(idx);
+            }
         }
     }
     warnings.append(&mut recheck.warnings);
@@ -2954,6 +3101,24 @@ fn cmd_ignores_mutated_files(
     })
 }
 
+fn count_kills(outcomes: &[MutantOutcome]) -> usize {
+    outcomes.iter().filter(|o| is_kill(o.status)).count()
+}
+
+fn format_eta(elapsed: Duration, done: usize, total: usize) -> String {
+    if done == 0 {
+        return "0s".to_string();
+    }
+    let secs = (elapsed.as_secs_f64() / done as f64 * (total - done) as f64).ceil() as u64;
+    if secs >= 3600 {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_mutants(
     plan: &ExecPlan,
@@ -3095,21 +3260,7 @@ pub fn run_mutants(
         .max(min_timeout_ms as f64) as u64;
     let timeout = Duration::from_millis(timeout_ms);
 
-    let total = to_execute.len();
-    let show_progress = std::io::IsTerminal::is_terminal(&std::io::stderr()) && total > 1;
-    let done_count = std::sync::atomic::AtomicUsize::new(0);
-    let killed_count = std::sync::atomic::AtomicUsize::new(0);
-    let progress_lock = Mutex::new(());
-
-    if show_progress {
-        use std::io::Write;
-        let _ = write!(
-            std::io::stderr(),
-            "\r\x1b[2Kbrakecheck: running 0/{total} mutants ({})...",
-            plan.label()
-        );
-        let _ = std::io::stderr().flush();
-    }
+    let progress = Progress::start(to_execute.len(), plan.label());
 
     let effective_workers = match &worker_plans {
         Some(vp) if !vp.is_empty() => workers.min(vp.len()).max(1),
@@ -3129,22 +3280,7 @@ pub fn run_mutants(
                 let lease = PlanLease::acquire(&plan_pool, plan);
                 let (status, _code, duration_ms, out) =
                     execute_plan_with_probe(lease.plan(), Some(m.id), None, timeout);
-                if show_progress {
-                    let done = done_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    let k = if matches!(status, MutantStatus::Killed | MutantStatus::Timeout) {
-                        killed_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
-                    } else {
-                        killed_count.load(std::sync::atomic::Ordering::Relaxed)
-                    };
-                    if let Ok(_g) = progress_lock.lock() {
-                        use std::io::Write;
-                        let _ = write!(
-                            std::io::stderr(),
-                            "\r\x1b[2Kbrakecheck: {done}/{total} mutants ({k} killed)..."
-                        );
-                        let _ = std::io::stderr().flush();
-                    }
-                }
+                progress.record(status);
                 let mut o = MutantOutcome::new(m, status, duration_ms);
                 if reached_files.contains(m.file.as_str()) {
                     o.covered = Some(reached_ids.contains(&m.id));
@@ -3155,23 +3291,23 @@ pub fn run_mutants(
             .collect()
     });
 
-    if show_progress {
-        use std::io::Write;
-        let _ = write!(std::io::stderr(), "\r\x1b[2K");
-        let _ = std::io::stderr().flush();
-    }
+    progress.finish();
 
     let mut warnings = Vec::new();
-    let ran_at_once = effective_workers.min(total);
+    let ran_at_once = effective_workers.min(to_execute.len());
     if ran_at_once > 1 {
         executed_outcomes.sort_by_key(|o| o.id);
-        let (retracted, unchecked) = confirm_parallel_kills(
+        let recheck_progress = Progress::start_recheck(count_kills(&executed_outcomes));
+        let rechecked = confirm_parallel_kills_with(
             plan,
             &mut executed_outcomes,
             timeout,
             Duration::from_secs(baseline_timeout_secs.max(5)),
             &mut warnings,
-        )?;
+            &recheck_progress,
+        );
+        recheck_progress.finish();
+        let (retracted, unchecked) = rechecked?;
         warnings.extend(recheck_warnings(
             &executed_outcomes,
             &retracted,
@@ -3281,6 +3417,41 @@ mod tests {
         let err = bad.restore().unwrap_err();
         assert!(err.is::<CanaryRestoreError>(), "{err:#}");
         assert!(!gone.exists());
+    }
+
+    #[test]
+    fn plain_progress_is_sparse_and_eta_is_readable() {
+        let s = Duration::from_secs;
+        // Plain (non-TTY) output: nothing between lines until 30 s pass, always the last mutant.
+        assert!(!Progress::should_print(false, 5, 100, s(29)));
+        assert!(Progress::should_print(false, 5, 100, s(30)));
+        assert!(Progress::should_print(false, 100, 100, s(0)));
+        // A TTY line is redrawn after every mutant.
+        assert!(Progress::should_print(true, 5, 100, s(0)));
+
+        // The recheck of parallel kills has its own labelled line, counted in kills.
+        assert_eq!(
+            Progress::start_line(ProgressPhase::Recheck, 3, ""),
+            "rechecking kills alone: 0/3..."
+        );
+        assert_eq!(
+            Progress::count_line(ProgressPhase::Recheck, 2, 3, 1, 1, "4s"),
+            "rechecking kills alone: 2/3 (1 failed again, 1 passed alone, ETA 4s)"
+        );
+        assert_eq!(
+            Progress::count_line(ProgressPhase::Mutants, 2, 3, 1, 1, "4s"),
+            "2/3 mutants (1 killed, 1 survived, ETA 4s)"
+        );
+
+        assert_eq!(format_eta(s(10), 0, 4), "0s");
+        assert_eq!(format_eta(s(10), 1, 4), "30s");
+        assert_eq!(format_eta(s(60), 1, 3), "2m 0s");
+        assert_eq!(format_eta(s(3600), 1, 3), "2h 0m");
+        assert_eq!(format_eta(s(60), 1, 2), "1m 0s");
+        assert_eq!(format_eta(s(59), 1, 2), "59s");
+        assert_eq!(format_eta(s(3600), 1, 2), "1h 0m");
+        assert_eq!(format_eta(s(3599), 1, 2), "59m 59s");
+        assert_eq!(format_eta(s(10), 4, 4), "0s");
     }
 
     #[test]

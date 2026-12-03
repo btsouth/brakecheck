@@ -13,13 +13,13 @@ pub mod schemata;
 use crate::config::{AcceptedSurvivorsFile, FileConfig, RunOptions};
 use crate::git::{DiffScope, is_test_file, resolve_diff};
 use crate::hollow::{AuditReport, FindingSeverity, HollowFinding};
-use crate::mutant::{LanguageId, Mutant, MutantOutcome, MutantStatus, select_mutants_filtered};
+use crate::mutant::{LanguageId, Mutant, MutantOutcome, MutantStatus, select_mutants_with_summary};
 use crate::report::{ReportInput, RunReport};
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -248,7 +248,12 @@ fn collect_repo_files_for_audit(repo_root: &Path) -> Vec<String> {
         for e in rd.flatten() {
             let p = e.path();
             let name = e.file_name().to_string_lossy().to_string();
-            if p.is_dir() {
+            // `file_type` does not follow symlinks: a directory symlink is not walked (as git
+            // lists it), so a link back up the tree cannot loop. File symlinks are kept.
+            let Ok(ft) = e.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
                 if matches!(
                     name.as_str(),
                     ".git"
@@ -268,7 +273,7 @@ fn collect_repo_files_for_audit(repo_root: &Path) -> Vec<String> {
                     continue;
                 }
                 walk(&p, root, out);
-            } else if p.is_file()
+            } else if (ft.is_file() || (ft.is_symlink() && p.is_file()))
                 && let Ok(rel) = p.strip_prefix(root)
             {
                 out.push(rel.to_string_lossy().replace('\\', "/"));
@@ -619,6 +624,159 @@ fn find_nearest_test(repo_dir: &Path, rel_source: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Finds `nearest_test` for survivors: the fixed conventions in `find_nearest_test` first, then a
+/// test file in the same package whose name matches the source file (`test_calc.py`,
+/// `calc.test.ts`, `tests/calc.rs`). Nested layouts like `pkg/app/calc.py` tested by
+/// `pkg/tests/unit/test_calc.py` are the common case the fixed conventions miss. Answers are
+/// cached per source file, since this runs once per survivor.
+struct NearestTests<'a> {
+    repo_dir: &'a Path,
+    /// Test files and the other (source) files of the repo, listed once.
+    files: std::cell::OnceCell<(Vec<String>, Vec<String>)>,
+    answers: std::cell::RefCell<HashMap<String, Option<String>>>,
+    package_roots: std::cell::RefCell<HashMap<String, String>>,
+}
+
+impl<'a> NearestTests<'a> {
+    fn new(repo_dir: &'a Path) -> Self {
+        Self {
+            repo_dir,
+            files: std::cell::OnceCell::new(),
+            answers: std::cell::RefCell::new(HashMap::new()),
+            package_roots: std::cell::RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn find(&self, rel_source: &str) -> Option<String> {
+        if let Some(cached) = self.answers.borrow().get(rel_source) {
+            return cached.clone();
+        }
+        let answer = find_nearest_test(self.repo_dir, rel_source).or_else(|| {
+            let (tests, sources) = self.files.get_or_init(|| {
+                collect_repo_files_for_audit(self.repo_dir)
+                    .into_iter()
+                    .partition(|f| is_test_file(f))
+            });
+            pick_test_by_name(rel_source, tests, sources, &|rel| self.package_root(rel))
+        });
+        self.answers
+            .borrow_mut()
+            .insert(rel_source.to_string(), answer.clone());
+        answer
+    }
+
+    /// The nearest ancestor directory of `rel_file` holding a package manifest, or `""` (the
+    /// repo root) when there is none.
+    fn package_root(&self, rel_file: &str) -> String {
+        let dir = rel_file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        if let Some(root) = self.package_roots.borrow().get(dir) {
+            return root.clone();
+        }
+        const MARKERS: &[&str] = &[
+            "Cargo.toml",
+            "package.json",
+            "pyproject.toml",
+            "setup.py",
+            "setup.cfg",
+            "go.mod",
+        ];
+        let mut cur = dir;
+        let root = loop {
+            if cur.is_empty() {
+                break String::new();
+            }
+            let abs = self.repo_dir.join(cur);
+            if MARKERS.iter().any(|m| abs.join(m).is_file()) {
+                break cur.to_string();
+            }
+            cur = cur.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        };
+        self.package_roots
+            .borrow_mut()
+            .insert(dir.to_string(), root.clone());
+        root
+    }
+}
+
+/// Picks the test file whose name matches `rel_source` by convention, among test files in the
+/// same package (`package_root` gives the same answer for both) and outside vendored code. With
+/// several matches the one sharing the longest directory prefix with the source wins; a tie, or
+/// several matches with no shared directory, gives `None` rather than a guess. Go is left out: a
+/// `_test.go` file only tests the package in its own directory, which `find_nearest_test` checks.
+fn pick_test_by_name(
+    rel_source: &str,
+    test_files: &[String],
+    source_files: &[String],
+    package_root: &dyn Fn(&str) -> String,
+) -> Option<String> {
+    let p = Path::new(rel_source);
+    let stem = p.file_stem()?.to_str()?.to_ascii_lowercase();
+    let ext = p.extension()?.to_str()?;
+    if matches!(stem.as_str(), "__init__" | "mod" | "index" | "main" | "lib") {
+        return None;
+    }
+    const JS: &[&str] = &["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
+    let is_js = JS.contains(&ext);
+    let exact: [String; 2] = match ext {
+        "py" => [format!("test_{stem}.py"), format!("{stem}_test.py")],
+        "rs" => [format!("{stem}.rs"), format!("{stem}_test.rs")],
+        _ if is_js => [format!("{stem}.test."), format!("{stem}.spec.")],
+        _ => return None,
+    };
+    let matches_name = |test_rel: &str| -> bool {
+        let tname = test_rel
+            .rsplit('/')
+            .next()
+            .unwrap_or(test_rel)
+            .to_ascii_lowercase();
+        if is_js {
+            let text = tname.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+            JS.contains(&text) && exact.iter().any(|pre| tname.starts_with(pre.as_str()))
+        } else {
+            exact.contains(&tname)
+        }
+    };
+    let vendored = |test_rel: &str| -> bool {
+        test_rel
+            .split('/')
+            .any(|seg| matches!(seg, "vendor" | "third_party" | "node_modules"))
+    };
+    let src_root = package_root(rel_source);
+    let src_dirs: Vec<&str> = rel_source.split('/').collect();
+    let shared_dirs = |test_rel: &str| -> usize {
+        src_dirs[..src_dirs.len() - 1]
+            .iter()
+            .zip(test_rel.split('/'))
+            .take_while(|(a, b)| *a == b)
+            .count()
+    };
+    let found: Vec<(&String, usize)> = test_files
+        .iter()
+        .filter(|t| matches_name(t) && !vendored(t) && package_root(t) == src_root)
+        .map(|t| (t, shared_dirs(t)))
+        .collect();
+    if let [(only, shared)] = found.as_slice() {
+        // The one match may belong to another source file of the same name
+        // (`app1/models.py` when only `app2/tests/test_models.py` exists). With such a twin in
+        // the package, the test has to share a directory with this source to be its test.
+        let root_depth = src_root.split('/').filter(|seg| !seg.is_empty()).count();
+        let has_twin = *shared <= root_depth
+            && source_files.iter().any(|other| {
+                other.as_str() != rel_source
+                    && Path::new(other).file_name() == p.file_name()
+                    && package_root(other) == src_root
+            });
+        return (!has_twin).then(|| (*only).clone());
+    }
+    // With several matches a single best one always shares at least one directory.
+    let best = found.iter().map(|(_, n)| *n).max()?;
+    let mut top = found.iter().filter(|(_, n)| *n == best);
+    match (top.next(), top.next()) {
+        (Some((t, _)), None) => Some((*t).clone()),
+        _ => None,
+    }
 }
 
 fn has_js_workspace_monorepo(repo_dir: &Path) -> bool {
@@ -1410,17 +1568,17 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         accepted_count = before.saturating_sub(candidates.len());
     }
 
-    let (selected, total_candidates) =
-        select_mutants_filtered(candidates, opts.max_mutants, &opts.only);
+    let (selected, total_candidates, selection) =
+        select_mutants_with_summary(candidates, opts.max_mutants, &opts.only);
 
     // Dry-run mode: touch ZERO files and execute ZERO tests!
     if opts.dry_run {
+        let nearest = NearestTests::new(&opts.repo_dir);
         let preview_outcomes: Vec<MutantOutcome> = selected
             .into_iter()
             .map(|m| {
-                let nt = find_nearest_test(&opts.repo_dir, &m.file);
                 let mut o = MutantOutcome::new(&m, MutantStatus::Survived, 0);
-                o.nearest_test = nt;
+                o.nearest_test = nearest.find(&m.file);
                 o
             })
             .collect();
@@ -1433,6 +1591,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             tests_audited,
             total_candidates,
             accepted_count,
+            selection,
             outcomes: preview_outcomes,
             hollow_findings,
             warnings: scope_warnings,
@@ -1462,6 +1621,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             tests_audited,
             total_candidates,
             accepted_count,
+            selection,
             outcomes: Vec::new(),
             hollow_findings,
             warnings: scope_warnings,
@@ -1493,6 +1653,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             tests_audited,
             total_candidates,
             accepted_count,
+            selection,
             outcomes: cached.outcomes,
             hollow_findings,
             warnings: cached.warnings,
@@ -1812,9 +1973,10 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
     }
 
     // Populate `nearest_test` for survivors so coding agents know which test file to edit!
+    let nearest = NearestTests::new(&opts.repo_dir);
     for o in &mut all_outcomes {
         if o.status == MutantStatus::Survived && o.nearest_test.is_none() {
-            o.nearest_test = find_nearest_test(&opts.repo_dir, &o.file);
+            o.nearest_test = nearest.find(&o.file);
         }
     }
 
@@ -1852,6 +2014,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         tests_audited,
         total_candidates,
         accepted_count,
+        selection,
         outcomes: all_outcomes,
         hollow_findings,
         warnings: all_warnings,
@@ -1954,6 +2117,196 @@ mod tests {
         let b = super::compute_run_fingerprint(tmp.path(), &[], &opts).unwrap();
         assert_ne!(plain, a);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn pick_test_by_name_finds_nested_tests_and_refuses_to_guess() {
+        let files: Vec<String> = [
+            "pkg/tests/unit/test_calc.py",
+            "other/tests/test_calc.py",
+            "web/src/__tests__/widget.spec.tsx",
+            "crates/demo/tests/parse.rs",
+            "lib/tests/test_shared.py",
+            "app/tests/test_shared.py",
+            "tests/unit/test_engine.py",
+            "crates/demo/tests/lexer_test.rs",
+            "tests/common/mod.rs",
+            "tests/data/money",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // No package manifests here: everything shares the repo root package.
+        let pick = |src: &str| super::pick_test_by_name(src, &files, &[], &|_| String::new());
+        // Two `test_calc.py`: the one sharing `pkg/` wins.
+        assert_eq!(
+            pick("pkg/app/calc.py").as_deref(),
+            Some("pkg/tests/unit/test_calc.py")
+        );
+        // Only one match in the repo: taken even with no shared directory.
+        assert_eq!(
+            pick("web/lib/widget.ts").as_deref(),
+            Some("web/src/__tests__/widget.spec.tsx")
+        );
+        assert_eq!(
+            pick("crates/demo/src/parse.rs").as_deref(),
+            Some("crates/demo/tests/parse.rs")
+        );
+        assert_eq!(
+            pick("crates/demo/src/lexer.rs").as_deref(),
+            Some("crates/demo/tests/lexer_test.rs")
+        );
+        assert_eq!(
+            pick("src/engine.py").as_deref(),
+            Some("tests/unit/test_engine.py")
+        );
+        // Several matches and none shares a directory with the source: no guess.
+        assert_eq!(pick("tools/shared.py"), None);
+        assert_eq!(pick("tools/calc.py"), None);
+        // No match by name, Go and generic stems: no guess.
+        assert_eq!(pick("pkg/app/money.py"), None);
+        assert_eq!(pick("web/lib/money.ts"), None);
+        assert_eq!(pick("pkg/calc.go"), None);
+        assert_eq!(pick("pkg/app/__init__.py"), None);
+        // A test helper module is not the test of every `mod.rs`.
+        assert_eq!(pick("src/net/mod.rs"), None);
+
+        // The only `test_utils.py` in the repo, and two sources named `utils.py`. With no
+        // directory in common there is no telling whose test it is, so neither gets it.
+        let tests = vec!["tests/b/test_utils.py".to_string()];
+        let sources: Vec<String> = ["src/a/utils.py", "src/b/utils.py"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let pick = |src: &str, root: &str| {
+            let root = root.to_string();
+            super::pick_test_by_name(src, &tests, &sources, &move |_| root.clone())
+        };
+        assert_eq!(pick("src/a/utils.py", ""), None);
+        assert_eq!(pick("src/b/utils.py", ""), None);
+        // Inside one package directory, the shared directory has to be below the package root.
+        let nested_tests = vec!["pkg/b/tests/test_utils.py".to_string()];
+        let nested_sources: Vec<String> = ["pkg/a/utils.py", "pkg/b/utils.py"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let nested = |src: &str| {
+            super::pick_test_by_name(src, &nested_tests, &nested_sources, &|_| "pkg".to_string())
+        };
+        assert_eq!(nested("pkg/a/utils.py"), None);
+        assert_eq!(
+            nested("pkg/b/utils.py").as_deref(),
+            Some("pkg/b/tests/test_utils.py")
+        );
+    }
+
+    #[test]
+    fn nearest_tests_prefers_the_fixed_conventions() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("other/tests")).unwrap();
+        std::fs::write(
+            tmp.path().join("src/calc.rs"),
+            "fn f() {}\n#[cfg(test)]\nmod tests {}\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.path().join("other/tests/calc.rs"), "").unwrap();
+        std::fs::write(tmp.path().join("other/tests/parse.rs"), "").unwrap();
+        let nearest = super::NearestTests::new(tmp.path());
+        assert_eq!(
+            nearest.find("src/calc.rs").as_deref(),
+            Some("src/calc.rs (#[cfg(test)])")
+        );
+        assert_eq!(
+            nearest.find("lib/parse.rs").as_deref(),
+            Some("other/tests/parse.rs")
+        );
+        // `src/calc.rs` has the same name, so the one `calc.rs` test is not handed to another.
+        assert_eq!(nearest.find("lib/calc.rs"), None);
+    }
+
+    fn write_files(root: &std::path::Path, files: &[&str]) {
+        for f in files {
+            let p = root.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "").unwrap();
+        }
+    }
+
+    #[test]
+    fn nearest_tests_stays_inside_the_source_package() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_files(
+            tmp.path(),
+            &[
+                "packages/a/pyproject.toml",
+                "packages/a/src/config.py",
+                "packages/a/src/widget.py",
+                "packages/a/src/shared.py",
+                "packages/a/tests/unit/test_widget.py",
+                "packages/a/qa/test_shared.py",
+                "packages/a/tests/test_shared.py",
+                "packages/a/third_party/lib/tests/test_demo.py",
+                "packages/a/src/demo.py",
+                "packages/b/pyproject.toml",
+                "packages/b/tests/test_config.py",
+                "loose/calc.py",
+                "packages/b/tests/test_calc.py",
+            ],
+        );
+        let nearest = super::NearestTests::new(tmp.path());
+        // The only `test_config.py` lives in another package: no guess.
+        assert_eq!(nearest.find("packages/a/src/config.py"), None);
+        // A source at the repo root package does not reach into a nested package either.
+        assert_eq!(nearest.find("loose/calc.py"), None);
+        // Same package, nested test layout: still found.
+        assert_eq!(
+            nearest.find("packages/a/src/widget.py").as_deref(),
+            Some("packages/a/tests/unit/test_widget.py")
+        );
+        // Two matches in the package sharing the same directories with the source: a tie.
+        assert_eq!(nearest.find("packages/a/src/shared.py"), None);
+        // Vendored code is never a match.
+        assert_eq!(nearest.find("packages/a/src/demo.py"), None);
+        assert_eq!(
+            nearest.package_root("packages/a/src/config.py"),
+            "packages/a"
+        );
+        assert_eq!(nearest.package_root("loose/calc.py"), "");
+    }
+
+    #[test]
+    fn nearest_tests_answers_each_source_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_files(tmp.path(), &["src/calc.py", "src/test_calc.py"]);
+        let nearest = super::NearestTests::new(tmp.path());
+        assert_eq!(
+            nearest.find("src/calc.py").as_deref(),
+            Some("src/test_calc.py")
+        );
+        // The second survivor in the same file reuses the answer without touching the disk.
+        std::fs::remove_file(tmp.path().join("src/test_calc.py")).unwrap();
+        assert_eq!(
+            nearest.find("src/calc.py").as_deref(),
+            Some("src/test_calc.py")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_file_walk_without_git_does_not_follow_directory_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_files(tmp.path(), &["a/calc.py", "b/widget.py"]);
+        // A link back up the tree: following it lists every file again at each level.
+        std::os::unix::fs::symlink(tmp.path(), tmp.path().join("a/up")).unwrap();
+        std::os::unix::fs::symlink(
+            tmp.path().join("a/calc.py"),
+            tmp.path().join("b/calc_link.py"),
+        )
+        .unwrap();
+        // Not a git repo, so this takes the directory walk.
+        let files = super::collect_repo_files_for_audit(tmp.path());
+        assert_eq!(files, ["a/calc.py", "b/calc_link.py", "b/widget.py"]);
     }
 
     #[test]
