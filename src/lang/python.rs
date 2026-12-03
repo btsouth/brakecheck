@@ -500,8 +500,524 @@ fn is_python_tautological_assert(node: Node<'_>, source: &str) -> bool {
     false
 }
 
-/// True ONLY when an `except_clause` body consists purely of `pass` or `...` (and optional comments).
-fn is_python_swallowed_except(except_node: Node<'_>) -> bool {
+/// Builtins are not the code under test: `next(it)` under `pytest.raises(StopIteration)` must not
+/// make every test that calls `next` a no-raise test.
+const PY_IGNORED_CALLEES: &[&str] = &[
+    "int",
+    "str",
+    "float",
+    "bool",
+    "bytes",
+    "bytearray",
+    "list",
+    "dict",
+    "set",
+    "frozenset",
+    "tuple",
+    "len",
+    "range",
+    "type",
+    "object",
+    "iter",
+    "next",
+    "enumerate",
+    "zip",
+    "map",
+    "filter",
+    "sorted",
+    "reversed",
+    "sum",
+    "min",
+    "max",
+    "any",
+    "all",
+    "open",
+    "getattr",
+    "setattr",
+    "delattr",
+    "hasattr",
+    "isinstance",
+    "issubclass",
+    "repr",
+    "hash",
+    "format",
+    "print",
+    "divmod",
+    "round",
+    "abs",
+    "pow",
+];
+
+fn is_python_raises_call(ft: &str) -> bool {
+    ft.contains("pytest.raises") || ft.starts_with("self.assertRaises")
+}
+
+/// Full callee text of a call (`validate_url`, `store.get`), or `None` for builtins.
+fn py_callee_text(func_node: Node<'_>, source: &str) -> Option<String> {
+    let name = node_text(func_node, source).trim();
+    if name.is_empty() || PY_IGNORED_CALLEES.contains(&name) {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+/// The callee of the call an expression makes, unwrapping `await` and `x = ...`.
+fn py_expr_callee(node: Node<'_>, source: &str) -> Option<String> {
+    let mut cur = node;
+    loop {
+        match cur.kind() {
+            "expression_statement" | "await" | "parenthesized_expression" => {
+                cur = cur.named_child(0)?;
+            }
+            "assignment" | "augmented_assignment" => {
+                cur = cur.child_by_field_name("right")?;
+            }
+            "lambda" => {
+                cur = cur.child_by_field_name("body")?;
+            }
+            "call" => return py_callee_text(cur.child_by_field_name("function")?, source),
+            "identifier" | "attribute" => return py_callee_text(cur, source),
+            _ => return None,
+        }
+    }
+}
+
+fn py_node_contains_raises_call(node: Node<'_>, source: &str) -> bool {
+    if node.kind() == "call"
+        && let Some(f) = node.child_by_field_name("function")
+        && is_python_raises_call(node_text(f, source))
+    {
+        return true;
+    }
+    let mut c = node.walk();
+    node.children(&mut c)
+        .any(|ch| py_node_contains_raises_call(ch, source))
+}
+
+/// Callees this file expects to raise: the last statement of each `with pytest.raises(...)` /
+/// `with self.assertRaises(...)` body, and the callable passed to the call forms
+/// `pytest.raises(E, fn, ...)` / `self.assertRaises(E, fn, ...)` (a lambda's call included).
+fn collect_py_raises_callees(root: Node<'_>, source: &str) -> BTreeSet<String> {
+    let mut callees = BTreeSet::new();
+    fn visit(node: Node<'_>, source: &str, out: &mut BTreeSet<String>) {
+        if node.kind() == "with_statement" {
+            let body = node.child_by_field_name("body");
+            let mut c = node.walk();
+            let has_raises_header = node.named_children(&mut c).any(|ch| {
+                body.is_none_or(|b| ch.id() != b.id()) && py_node_contains_raises_call(ch, source)
+            });
+            if has_raises_header
+                && let Some(b) = body
+                && let Some(last) = py_block_stmts(b).last()
+                && let Some(callee) = py_expr_callee(*last, source)
+            {
+                out.insert(callee);
+            }
+        } else if node.kind() == "call"
+            && let Some(f) = node.child_by_field_name("function")
+            && is_python_raises_call(node_text(f, source))
+            && let Some(args) = node.child_by_field_name("arguments")
+        {
+            let mut c = args.walk();
+            let pos_args: Vec<Node<'_>> = args
+                .named_children(&mut c)
+                .filter(|a| !matches!(a.kind(), "keyword_argument" | "comment"))
+                .collect();
+            if let Some(target) = pos_args.get(1)
+                && let Some(callee) = py_expr_callee(*target, source)
+            {
+                out.insert(callee);
+            }
+        }
+        let mut c = node.walk();
+        for ch in node.children(&mut c) {
+            visit(ch, source, out);
+        }
+    }
+    visit(root, source, &mut callees);
+    callees
+}
+
+/// A test name that states the no-raise contract outright, matched on whole `_` tokens:
+/// `does_not_raise` and the like anywhere (`test_does_not_raise_on_empty`), `no_error` /
+/// `no_exception` only at the end or before `on`/`for`/`when`/`with`/`if`/`in`/`from`
+/// (`test_no_error_for_default`, not `test_shows_no_error_banner`).
+fn is_python_no_raise_test_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower.split('_').filter(|t| !t.is_empty()).collect();
+    let raise_phrases: [&[&str]; 4] = [
+        &["does", "not", "raise"],
+        &["doesnt", "raise"],
+        &["not", "raise"],
+        &["no", "raise"],
+    ];
+    let error_phrases: [&[&str]; 2] = [&["no", "error"], &["no", "exception"]];
+    const LINKS: [&str; 7] = ["on", "for", "when", "with", "if", "in", "from"];
+    let found_at = |phrase: &[&str]| -> Vec<usize> {
+        (0..tokens.len().saturating_sub(phrase.len() - 1))
+            .filter(|&i| tokens[i..i + phrase.len()] == *phrase)
+            .collect()
+    };
+    raise_phrases.iter().any(|p| !found_at(p).is_empty())
+        || error_phrases.iter().any(|p| {
+            found_at(p).into_iter().any(|i| {
+                tokens
+                    .get(i + p.len())
+                    .is_none_or(|next| LINKS.contains(next))
+            })
+        })
+}
+
+/// The callee of the call a test ends with, when that call is the only thing the test calls:
+/// its last statement is a bare (optionally awaited) call, and every other call in the body is
+/// a builtin or sits inside that call's own arguments (`requests.get(httpbin("get"))`).
+fn py_sole_final_call_callee(body: Node<'_>, source: &str) -> Option<String> {
+    let last = *py_block_stmts(body).last()?;
+    if last.kind() != "expression_statement" {
+        return None;
+    }
+    let mut expr = last.named_child(0)?;
+    if expr.kind() == "await" {
+        expr = expr.named_child(0)?;
+    }
+    if expr.kind() != "call" {
+        return None;
+    }
+    let callee = py_callee_text(expr.child_by_field_name("function")?, source)?;
+    let args = expr.child_by_field_name("arguments")?;
+    fn other_call(node: Node<'_>, source: &str, last: Node<'_>, args: Node<'_>) -> bool {
+        if node.id() == args.id() {
+            return false;
+        }
+        if node.kind() == "call"
+            && node.id() != last.id()
+            && node
+                .child_by_field_name("function")
+                .and_then(|f| py_callee_text(f, source))
+                .is_some()
+        {
+            return true;
+        }
+        let mut c = node.walk();
+        node.children(&mut c)
+            .any(|ch| other_call(ch, source, last, args))
+    }
+    (!other_call(body, source, expr, args)).then_some(callee)
+}
+
+/// True when the last statement of `block` can run: no earlier statement at the same level is
+/// `return`, `raise`, `continue` or `break`.
+fn py_last_stmt_reachable(block: Node<'_>) -> bool {
+    let stmts = py_block_stmts(block);
+    stmts.split_last().is_some_and(|(_, earlier)| {
+        !earlier.iter().any(|st| {
+            matches!(
+                st.kind(),
+                "return_statement" | "raise_statement" | "continue_statement" | "break_statement"
+            )
+        })
+    })
+}
+
+fn is_python_assert_false(node: Node<'_>) -> bool {
+    if node.kind() != "assert_statement" {
+        return false;
+    }
+    let Some(mut expr) = node.named_child(0) else {
+        return false;
+    };
+    while expr.kind() == "parenthesized_expression" {
+        let Some(inner) = expr.named_child(0) else {
+            break;
+        };
+        expr = inner;
+    }
+    expr.kind() == "false"
+}
+
+fn is_python_raise_assertion_error(node: Node<'_>, source: &str) -> bool {
+    if node.kind() != "raise_statement" {
+        return false;
+    }
+    let Some(exc) = node.named_child(0) else {
+        return false;
+    };
+    let check_target = |n: Node<'_>| {
+        let txt = node_text(n, source).trim();
+        txt == "AssertionError" || txt.ends_with(".AssertionError")
+    };
+    match exc.kind() {
+        "identifier" | "attribute" => check_target(exc),
+        "call" => exc
+            .child_by_field_name("function")
+            .is_some_and(check_target),
+        _ => false,
+    }
+}
+
+/// `raise AssertionError(...)` in an expected-exception shape: the last statement of a `try` body
+/// whose handlers cannot catch it, or a statement of a `try`'s `else:` block. Anywhere else (an
+/// `except` body turning an error into a failure) it is a no-raise check, not an assertion.
+fn is_python_expected_exception_raise(
+    node: Node<'_>,
+    source: &str,
+    assigned: &BTreeSet<String>,
+) -> bool {
+    if !is_python_raise_assertion_error(node, source) {
+        return false;
+    }
+    let Some(block) = node.parent().filter(|p| p.kind() == "block") else {
+        return false;
+    };
+    let Some(holder) = block.parent() else {
+        return false;
+    };
+    if holder.kind() == "else_clause" {
+        return holder.parent().is_some_and(|t| t.kind() == "try_statement");
+    }
+    if holder.kind() != "try_statement"
+        || holder
+            .child_by_field_name("body")
+            .is_none_or(|b| b.id() != block.id())
+        || py_block_stmts(block)
+            .last()
+            .is_none_or(|l| l.id() != node.id())
+        || !py_last_stmt_reachable(block)
+    {
+        return false;
+    }
+    let mut c = holder.walk();
+    let handlers: Vec<Node<'_>> = holder
+        .named_children(&mut c)
+        .filter(|ch| ch.kind() == "except_clause")
+        .collect();
+    !handlers.is_empty()
+        && handlers
+            .iter()
+            .all(|h| py_except_cannot_catch_failure(*h, source, assigned))
+}
+
+/// True when an `except` clause names only specific exception types that cannot catch a test
+/// failure: each type is a plain or dotted name (alone or in a tuple) whose root is not bound by
+/// an assignment in the file, with no dunder part, and not `Exception`, `BaseException` or
+/// `AssertionError`. A bare `except:` or any other expression gives `false`.
+fn py_except_cannot_catch_failure(
+    except_node: Node<'_>,
+    source: &str,
+    assigned: &BTreeSet<String>,
+) -> bool {
+    fn specific(node: Node<'_>, source: &str, assigned: &BTreeSet<String>) -> bool {
+        match node.kind() {
+            "as_pattern" => node
+                .named_child(0)
+                .is_some_and(|inner| specific(inner, source, assigned)),
+            "tuple" | "parenthesized_expression" => {
+                let mut c = node.walk();
+                let parts: Vec<Node<'_>> = node
+                    .named_children(&mut c)
+                    .filter(|ch| ch.kind() != "comment")
+                    .collect();
+                !parts.is_empty() && parts.iter().all(|p| specific(*p, source, assigned))
+            }
+            "identifier" | "attribute" => {
+                let mut cur = node;
+                while cur.kind() == "attribute" {
+                    match cur.child_by_field_name("object") {
+                        Some(o) => cur = o,
+                        None => return false,
+                    }
+                }
+                if cur.kind() != "identifier" {
+                    return false;
+                }
+                let txt = node_text(node, source);
+                let parts: Vec<&str> = txt.split('.').map(str::trim).collect();
+                !assigned.contains(node_text(cur, source))
+                    && !parts.iter().any(|p| p.starts_with("__"))
+                    && !matches!(
+                        parts.last().copied(),
+                        Some("Exception" | "BaseException" | "AssertionError")
+                    )
+            }
+            _ => false,
+        }
+    }
+    let mut c = except_node.walk();
+    except_node
+        .named_children(&mut c)
+        .take_while(|ch| ch.kind() != "block")
+        .find(|ch| ch.kind() != "comment")
+        .is_some_and(|expr| specific(expr, source, assigned))
+}
+
+/// Names bound by an assignment anywhere in the file (`ERRORS = (Exception,)`, `a, b = ...`,
+/// `x += ...`, `(y := ...)`, `for z in ...`).
+fn collect_py_assigned_names(root: Node<'_>, source: &str) -> BTreeSet<String> {
+    fn targets(node: Node<'_>, source: &str, out: &mut BTreeSet<String>) {
+        match node.kind() {
+            "identifier" => {
+                out.insert(node_text(node, source).to_string());
+            }
+            "pattern_list"
+            | "tuple_pattern"
+            | "list_pattern"
+            | "tuple"
+            | "list"
+            | "parenthesized_expression"
+            | "list_splat_pattern" => {
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c) {
+                    targets(ch, source, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn visit(node: Node<'_>, source: &str, out: &mut BTreeSet<String>) {
+        let target = match node.kind() {
+            "assignment" | "augmented_assignment" | "for_statement" => {
+                node.child_by_field_name("left")
+            }
+            "named_expression" => node.child_by_field_name("name"),
+            _ => None,
+        };
+        if let Some(t) = target {
+            targets(t, source, out);
+        }
+        let mut c = node.walk();
+        for ch in node.children(&mut c) {
+            visit(ch, source, out);
+        }
+    }
+    let mut out = BTreeSet::new();
+    visit(root, source, &mut out);
+    out
+}
+
+/// Per-test facts for the expected-exception shapes, computed once per test function.
+struct PyTestCtx<'a> {
+    /// Names bound by an assignment anywhere in the file.
+    assigned: &'a BTreeSet<String>,
+    /// Id of the test function's body block.
+    body_id: usize,
+    /// `X.cancel()` statements at the top level of the test body: (`X`, end byte).
+    cancels: Vec<(String, usize)>,
+}
+
+impl<'a> PyTestCtx<'a> {
+    fn new(body: Node<'_>, source: &str, assigned: &'a BTreeSet<String>) -> Self {
+        #[cfg(test)]
+        CANCEL_SCANS.with(|c| c.set(c.get() + 1));
+        let cancels = py_block_stmts(body)
+            .into_iter()
+            .filter(|st| st.kind() == "expression_statement")
+            .filter_map(|st| {
+                let call = st.named_child(0).filter(|e| e.kind() == "call")?;
+                let f = call
+                    .child_by_field_name("function")
+                    .filter(|f| f.kind() == "attribute")?;
+                f.child_by_field_name("attribute")
+                    .filter(|a| node_text(*a, source) == "cancel")?;
+                let obj = f.child_by_field_name("object")?;
+                Some((node_text(obj, source).trim().to_string(), st.end_byte()))
+            })
+            .collect();
+        PyTestCtx {
+            assigned,
+            body_id: body.id(),
+            cancels,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static CANCEL_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn is_python_fail_call(node: Node<'_>, source: &str) -> bool {
+    node.kind() == "call"
+        && node
+            .child_by_field_name("function")
+            .is_some_and(|f| matches!(node_text(f, source), "pytest.fail" | "self.fail"))
+}
+
+/// A statement that fails the test: `assert False`, `raise AssertionError(...)`, `pytest.fail(...)`
+/// or `self.fail(...)`.
+fn is_python_fail_stmt(stmt: Node<'_>, source: &str) -> bool {
+    if is_python_assert_false(stmt) || is_python_raise_assertion_error(stmt, source) {
+        return true;
+    }
+    stmt.kind() == "expression_statement"
+        && stmt
+            .named_child(0)
+            .is_some_and(|e| is_python_fail_call(e, source))
+}
+
+fn py_block_stmts(block: Node<'_>) -> Vec<Node<'_>> {
+    let mut c = block.walk();
+    block
+        .named_children(&mut c)
+        .filter(|n| n.kind() != "comment")
+        .collect()
+}
+
+/// What an `except` clause catches: `None` for a bare `except:`, otherwise the last dotted part
+/// of each listed type (`asyncio.CancelledError` -> `CancelledError`).
+fn py_except_types(except_node: Node<'_>, source: &str) -> Option<Vec<String>> {
+    fn collect(node: Node<'_>, source: &str, out: &mut Vec<String>) {
+        match node.kind() {
+            // `except Exc as e:` -> only the type, not `e`.
+            "as_pattern" => {
+                if let Some(inner) = node.named_child(0) {
+                    collect(inner, source, out);
+                }
+            }
+            "tuple" | "parenthesized_expression" => {
+                let mut c = node.walk();
+                for ch in node.named_children(&mut c) {
+                    if ch.kind() != "comment" {
+                        collect(ch, source, out);
+                    }
+                }
+            }
+            _ => {
+                let txt = node_text(node, source).trim();
+                out.push(txt.rsplit('.').next().unwrap_or(txt).to_string());
+            }
+        }
+    }
+    let mut c = except_node.walk();
+    let expr = except_node
+        .named_children(&mut c)
+        .take_while(|ch| ch.kind() != "block")
+        .find(|ch| ch.kind() != "comment")?;
+    let mut out = Vec::new();
+    collect(expr, source, &mut out);
+    Some(out)
+}
+
+/// Texts of the expressions awaited directly in `node` (`await task` -> `task`).
+fn py_awaited_targets(node: Node<'_>, source: &str, out: &mut Vec<String>) {
+    if node.kind() == "await"
+        && let Some(inner) = node.named_child(0)
+    {
+        out.push(node_text(inner, source).trim().to_string());
+    }
+    let mut c = node.walk();
+    for ch in node.children(&mut c) {
+        py_awaited_targets(ch, source, out);
+    }
+}
+
+/// True when an `except` clause swallows errors: its body is only `pass`/`...`, and it is not one
+/// of these expected-exception shapes:
+/// - the `else:` block has a fail statement (the error was required);
+/// - the last statement of the `try` is a fail statement and the clause names specific types that
+///   cannot catch that failure (not bare, not `Exception`/`BaseException`/`AssertionError`);
+/// - the clause catches only `CancelledError` and the test calls `.cancel()` on what the `try`
+///   awaits before the `try`.
+fn is_python_swallowed_except(except_node: Node<'_>, source: &str, ctx: &PyTestCtx<'_>) -> bool {
     let mut cursor = except_node.walk();
     let block = except_node
         .named_children(&mut cursor)
@@ -528,7 +1044,63 @@ fn is_python_swallowed_except(except_node: Node<'_>) -> bool {
             break;
         }
     }
-    non_comment_stmts > 0 && all_noop
+    if !(non_comment_stmts > 0 && all_noop) {
+        return false;
+    }
+
+    let Some(try_stmt) = except_node.parent().filter(|p| p.kind() == "try_statement") else {
+        return true;
+    };
+    let mut c = try_stmt.walk();
+    let else_body = try_stmt
+        .named_children(&mut c)
+        .find(|ch| ch.kind() == "else_clause")
+        .and_then(|el| el.child_by_field_name("body"));
+    if else_body.is_some_and(|b| {
+        py_block_stmts(b)
+            .iter()
+            .any(|st| is_python_fail_stmt(*st, source))
+    }) {
+        return false;
+    }
+    let Some(types) = py_except_types(except_node, source) else {
+        return true;
+    };
+    let try_ends_in_fail = try_stmt.child_by_field_name("body").is_some_and(|b| {
+        py_last_stmt_reachable(b)
+            && py_block_stmts(b)
+                .last()
+                .is_some_and(|last| is_python_fail_stmt(*last, source))
+    });
+    if try_ends_in_fail && py_except_cannot_catch_failure(except_node, source, ctx.assigned) {
+        return false;
+    }
+    if !ctx.cancels.is_empty() && types.iter().all(|t| t == "CancelledError") {
+        // The `try` belongs to the test function itself, not a nested function.
+        let mut func = try_stmt.parent();
+        while let Some(f) = func {
+            if f.kind() == "function_definition" {
+                break;
+            }
+            func = f.parent();
+        }
+        let in_test = func
+            .and_then(|f| f.child_by_field_name("body"))
+            .is_some_and(|b| b.id() == ctx.body_id);
+        let mut awaited = Vec::new();
+        if in_test && let Some(b) = try_stmt.child_by_field_name("body") {
+            py_awaited_targets(b, source, &mut awaited);
+        }
+        let before = try_stmt.start_byte();
+        if awaited.iter().any(|t| {
+            ctx.cancels
+                .iter()
+                .any(|(target, end)| target == t && *end <= before)
+        }) {
+            return false;
+        }
+    }
+    true
 }
 
 fn py_node_contains_assertion(node: Node<'_>, source: &str) -> bool {
@@ -1124,6 +1696,7 @@ pub fn audit_hollow_tests_detailed(
         .parse(source, None)
         .context("failed to parse Python test file")?;
     let assertion_helpers = collect_py_assertion_helpers(tree.root_node(), source);
+    let raises_callees = collect_py_raises_callees(tree.root_node(), source);
     let file_module_stem = py_test_file_module_stem(rel_path);
     let mut findings = Vec::new();
     let mut tests_scanned = 0usize;
@@ -1137,10 +1710,12 @@ pub fn audit_hollow_tests_detailed(
         test_subject_lower: &str,
         audit_skips: bool,
         inside_cond: bool,
+        ctx: &PyTestCtx<'_>,
         asserts: &mut usize,
         strong: &mut usize,
         tautologies: &mut usize,
         swallowed: &mut usize,
+        called_targets: &mut BTreeSet<String>,
         self_mocks: &mut Vec<(usize, String)>,
         skip_sev: &mut Option<FindingSeverity>,
     ) {
@@ -1155,9 +1730,18 @@ pub fn audit_hollow_tests_detailed(
                     *strong += 1;
                 }
             }
+            "raise_statement" if is_python_expected_exception_raise(node, source, ctx.assigned) => {
+                *asserts += 1;
+                *strong += 1;
+            }
             "call" => {
                 if let Some(f) = node.child_by_field_name("function") {
                     let ft = node_text(f, source);
+                    if !is_log_call(node, source)
+                        && let Some(callee) = py_callee_text(f, source)
+                    {
+                        called_targets.insert(callee);
+                    }
                     if audit_skips
                         && !now_cond
                         && matches!(
@@ -1192,7 +1776,7 @@ pub fn audit_hollow_tests_detailed(
                     }
                 }
             }
-            "except_clause" if is_python_swallowed_except(node) => {
+            "except_clause" if is_python_swallowed_except(node, source, ctx) => {
                 *swallowed += 1;
             }
             _ => {}
@@ -1207,10 +1791,12 @@ pub fn audit_hollow_tests_detailed(
                 test_subject_lower,
                 audit_skips,
                 now_cond || py_child_guarded(node, ch, source),
+                ctx,
                 asserts,
                 strong,
                 tautologies,
                 swallowed,
+                called_targets,
                 self_mocks,
                 skip_sev,
             );
@@ -1224,6 +1810,8 @@ pub fn audit_hollow_tests_detailed(
         source: &str,
         changed_lines: &BTreeSet<usize>,
         helpers: &BTreeSet<String>,
+        raises_callees: &BTreeSet<String>,
+        assigned: &BTreeSet<String>,
         file_module_stem: Option<&str>,
         audit_skips: bool,
         tests_scanned: &mut usize,
@@ -1241,6 +1829,7 @@ pub fn audit_hollow_tests_detailed(
                 let mut strong = 0;
                 let mut tautologies = 0;
                 let mut swallowed = 0;
+                let mut called_targets = BTreeSet::new();
                 let mut self_mocks = Vec::new();
                 let mut skip_sev: Option<FindingSeverity> = None;
 
@@ -1274,6 +1863,7 @@ pub fn audit_hollow_tests_detailed(
                 }
 
                 if let Some(body) = node.child_by_field_name("body") {
+                    let ctx = PyTestCtx::new(body, source, assigned);
                     scan_fn(
                         body,
                         source,
@@ -1282,10 +1872,12 @@ pub fn audit_hollow_tests_detailed(
                         &test_subject_lower,
                         audit_skips,
                         false,
+                        &ctx,
                         &mut asserts,
                         &mut strong,
                         &mut tautologies,
                         &mut swallowed,
+                        &mut called_targets,
                         &mut self_mocks,
                         &mut skip_sev,
                     );
@@ -1321,16 +1913,38 @@ pub fn audit_hollow_tests_detailed(
                 }
                 if skip_sev.is_none() {
                     if asserts == 0 {
-                        findings.push(HollowFinding {
-                            file: rel_path.to_string(),
-                            line,
-                            test_name: name.to_string(),
-                            severity: FindingSeverity::High,
-                            kind: FindingKind::ZeroAssertions,
-                            detail: "Test executes code with 0 assertions.".to_string(),
-                            hint: "Add concrete `assert` statements verifying expected behavior."
-                                .to_string(),
-                        });
+                        // A "must not raise" test: it ends by calling a function this file also
+                        // expects to raise, or its name says the call should succeed.
+                        let is_no_raise_candidate = node
+                            .child_by_field_name("body")
+                            .and_then(|b| py_sole_final_call_callee(b, source))
+                            .is_some_and(|c| raises_callees.contains(&c))
+                            || (!called_targets.is_empty() && is_python_no_raise_test_name(name));
+                        if is_no_raise_candidate {
+                            findings.push(HollowFinding {
+                                file: rel_path.to_string(),
+                                line,
+                                test_name: name.to_string(),
+                                severity: FindingSeverity::Medium,
+                                kind: FindingKind::ZeroAssertions,
+                                detail: "No-raise / allow-path test executes code with 0 explicit assertions."
+                                    .to_string(),
+                                hint: "Assert the return value or state if applicable, or keep if only verifying no exception is raised."
+                                    .to_string(),
+                            });
+                        } else {
+                            findings.push(HollowFinding {
+                                file: rel_path.to_string(),
+                                line,
+                                test_name: name.to_string(),
+                                severity: FindingSeverity::High,
+                                kind: FindingKind::ZeroAssertions,
+                                detail: "Test executes code with 0 assertions.".to_string(),
+                                hint:
+                                    "Add concrete `assert` statements verifying expected behavior."
+                                        .to_string(),
+                            });
+                        }
                     } else if strong == 0 && tautologies > 0 && tautologies == asserts {
                         findings.push(HollowFinding {
                             file: rel_path.to_string(),
@@ -1380,6 +1994,8 @@ pub fn audit_hollow_tests_detailed(
                 source,
                 changed_lines,
                 helpers,
+                raises_callees,
+                assigned,
                 file_module_stem,
                 audit_skips,
                 tests_scanned,
@@ -1394,6 +2010,8 @@ pub fn audit_hollow_tests_detailed(
         source,
         changed_lines,
         &assertion_helpers,
+        &raises_callees,
+        &collect_py_assigned_names(tree.root_node(), source),
         file_module_stem.as_deref(),
         audit_skips,
         &mut tests_scanned,
@@ -1897,6 +2515,787 @@ def test_string_statement_is_not_an_expression():
                 .any(|f| f.kind == FindingKind::TestSkipped),
             "{:?}",
             res.findings
+        );
+    }
+
+    #[test]
+    fn python_no_raise_tests_downgrade_to_medium_while_hollow_and_empty_stay_high() {
+        let src = r#"
+import pytest
+
+def test_rejects_bad_url():
+    with pytest.raises(ValueError):
+        validate_url("bad")
+
+def test_valid_url_via_sibling_raises():
+    validate_url("https://example.com")
+
+def test_accepts_good_input():
+    check_input("ok")
+
+def test_allows_admin_role():
+    guard.verify("admin")
+
+def test_does_not_raise_on_empty():
+    parse_config("")
+
+def test_no_error_for_default():
+    apply_defaults()
+
+def test_accepts_empty_pass():
+    pass
+
+def test_accepts_docstring_only():
+    """Not actually calling anything."""
+
+def test_ordinary_hollow():
+    compute(1)
+
+def test_accepts_print_only():
+    print("ok")
+
+def test_accepts_builtin_only():
+    len("ok")
+
+def test_rejects_bad_number():
+    with pytest.raises(ValueError):
+        int("x")
+
+def test_good_int():
+    int("1")
+
+def test_reads_file():
+    with open("data.txt") as fh:
+        load_rows(fh)
+
+def test_load_rows_again():
+    load_rows([])
+
+def test_rejects_bad_date():
+    pytest.raises(ValueError, lambda: parse_date("x"))
+
+def test_good_date():
+    parse_date("2020-01-01")
+
+def test_does_not_return_none():
+    compute(2)
+
+def test_allows_upload():
+    client.post("/upload", data=b"x")
+
+def test_get_missing_raises():
+    with pytest.raises(KeyError):
+        store.put("a", 1)
+        store.get("missing")
+
+def test_get_returns_value():
+    store.put("a", 1)
+    store.get("a")
+
+def test_put_only():
+    store.put("b", 2)
+
+def test_other_object_get():
+    cache.get("a")
+
+def test_parse_raise_in_except():
+    try:
+        parse("x")
+    except Exception:
+        raise AssertionError("parse raised")
+
+class TestValidator:
+    def test_bad_raises(self):
+        with self.assertRaises(ValueError):
+            self.validator.check_token("bad")
+
+    def test_bad_number_raises(self):
+        self.assertRaises(ValueError, parse_num, "x")
+
+    def test_good_number(self):
+        parse_num("1")
+
+    def test_good_token(self):
+        self.validator.check_token("good")
+"#;
+        let lines: BTreeSet<usize> = (1..=src.lines().count() + 1).collect();
+        let findings = audit_hollow_tests("test_validate.py", src, &lines).unwrap();
+        let mut med: Vec<&str> = findings
+            .iter()
+            .filter(|f| {
+                f.kind == FindingKind::ZeroAssertions && f.severity == FindingSeverity::Medium
+            })
+            .map(|f| f.test_name.as_str())
+            .collect();
+        med.sort();
+        assert_eq!(
+            med,
+            vec![
+                "test_does_not_raise_on_empty",
+                "test_good_date",
+                "test_good_number",
+                "test_good_token",
+                "test_no_error_for_default",
+                "test_valid_url_via_sibling_raises",
+            ],
+            "findings: {findings:?}"
+        );
+        let mut high: Vec<&str> = findings
+            .iter()
+            .filter(|f| {
+                f.kind == FindingKind::ZeroAssertions && f.severity == FindingSeverity::High
+            })
+            .map(|f| f.test_name.as_str())
+            .collect();
+        high.sort();
+        assert_eq!(
+            high,
+            vec![
+                "test_accepts_builtin_only",
+                "test_accepts_docstring_only",
+                "test_accepts_empty_pass",
+                "test_accepts_good_input",
+                "test_accepts_print_only",
+                "test_allows_admin_role",
+                "test_allows_upload",
+                "test_does_not_return_none",
+                "test_get_returns_value",
+                "test_good_int",
+                "test_load_rows_again",
+                "test_ordinary_hollow",
+                "test_other_object_get",
+                "test_parse_raise_in_except",
+                "test_put_only",
+                "test_reads_file",
+            ],
+            "findings: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn python_expected_exception_blocks_are_not_swallowed_while_real_swallows_are() {
+        let src = r#"
+import asyncio
+import pytest
+
+def test_expected_error_with_assert_false():
+    try:
+        bad_call()
+        assert False
+    except ValueError:
+        pass
+
+def test_expected_error_with_raise_in_try():
+    try:
+        bad_call()
+        raise AssertionError("expected ValueError")
+    except (ValueError, KeyError):
+        pass
+
+def test_expected_error_with_else_raise_assertion_error():
+    try:
+        bad_call()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError")
+
+def test_expected_error_with_pytest_fail():
+    try:
+        bad_call()
+        pytest.fail("should have raised")
+    except KeyError:
+        pass
+
+def test_broad_except_with_else_fail():
+    try:
+        bad_call()
+    except Exception:
+        pass
+    else:
+        raise AssertionError("expected error")
+
+async def test_cancelled_task_cleanup():
+    task = start()
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    assert task.cancelled()
+
+def test_specific_swallow_without_fail():
+    try:
+        bad_call()
+    except ValueError:
+        pass
+    assert run() == 1
+
+def test_bare_except_swallow():
+    try:
+        bad_call()
+    except:
+        pass
+    assert run() == 1
+
+def test_broad_exception_swallow():
+    try:
+        bad_call()
+    except Exception as e:
+        pass
+    assert run() == 1
+
+def test_broad_except_swallows_assert_false():
+    try:
+        bad_call()
+        assert False
+    except Exception:
+        pass
+
+def test_bare_except_swallows_assert_false():
+    try:
+        bad_call()
+        assert False
+    except:
+        pass
+
+def test_assertion_error_swallows_fail():
+    try:
+        bad_call()
+        assert False
+    except (ValueError, AssertionError):
+        pass
+
+def test_fail_not_last_in_try():
+    try:
+        assert False
+        bad_call()
+    except ValueError:
+        pass
+
+def test_bare_false_is_not_a_fail():
+    try:
+        bad_call()
+        False
+    except ValueError:
+        pass
+    assert done()
+
+async def test_cancelled_other_task():
+    other = start()
+    other.cancel()
+    try:
+        await work()
+    except asyncio.CancelledError:
+        pass
+    assert done()
+
+async def test_cancel_after_the_await():
+    task = start()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    task.cancel()
+    assert done()
+
+async def test_cancelled_without_cancel():
+    try:
+        await work()
+    except asyncio.CancelledError:
+        pass
+    assert done()
+"#;
+        let lines: BTreeSet<usize> = (1..=src.lines().count() + 1).collect();
+        let findings = audit_hollow_tests("test_errors.py", src, &lines).unwrap();
+        let mut swallowed: Vec<&str> = findings
+            .iter()
+            .filter(|f| {
+                f.kind == FindingKind::SwallowedError && f.severity == FindingSeverity::High
+            })
+            .map(|f| f.test_name.as_str())
+            .collect();
+        swallowed.sort();
+        assert_eq!(
+            swallowed,
+            vec![
+                "test_assertion_error_swallows_fail",
+                "test_bare_except_swallow",
+                "test_bare_except_swallows_assert_false",
+                "test_bare_false_is_not_a_fail",
+                "test_broad_except_swallows_assert_false",
+                "test_broad_exception_swallow",
+                "test_cancel_after_the_await",
+                "test_cancelled_other_task",
+                "test_cancelled_without_cancel",
+                "test_fail_not_last_in_try",
+                "test_specific_swallow_without_fail",
+            ],
+            "findings: {findings:?}"
+        );
+        // The expected-exception tests assert through their fail statement.
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.kind == FindingKind::ZeroAssertions),
+            "unexpected zero-assertions: {findings:?}"
+        );
+    }
+
+    fn py_zero_by_severity(src: &str, sev: FindingSeverity) -> Vec<String> {
+        let lines: BTreeSet<usize> = (1..=src.lines().count() + 1).collect();
+        let findings = audit_hollow_tests("test_demo.py", src, &lines).unwrap();
+        let mut names: Vec<String> = findings
+            .iter()
+            .filter(|f| f.kind == FindingKind::ZeroAssertions && f.severity == sev)
+            .map(|f| f.test_name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn python_sibling_no_raise_rule_needs_the_call_as_last_statement() {
+        let src = r#"
+import json
+import pytest
+
+def test_bad_json_rejected():
+    with pytest.raises(ValueError):
+        json.loads("{")
+
+def test_export_report():
+    data = json.loads(FIXTURE)
+    export_report(data)
+
+def test_json_call_then_other_work():
+    json.loads("{}")
+    export_report({})
+
+def test_json_assigned_last():
+    data = json.loads("{}")
+
+def test_json_in_with_block():
+    with open_fixture() as fh:
+        json.loads(fh.read())
+
+def test_good_json():
+    json.loads("{}")
+
+async def test_good_json_awaited():
+    await json.loads("{}")
+"#;
+        assert_eq!(
+            py_zero_by_severity(src, FindingSeverity::High),
+            vec![
+                "test_export_report",
+                "test_json_assigned_last",
+                "test_json_call_then_other_work",
+                "test_json_in_with_block",
+            ]
+        );
+        assert_eq!(
+            py_zero_by_severity(src, FindingSeverity::Medium),
+            vec!["test_good_json", "test_good_json_awaited"]
+        );
+    }
+
+    #[test]
+    fn python_sibling_no_raise_rule_needs_the_call_to_be_the_only_call() {
+        let src = r#"
+import pytest
+
+def test_close_twice_raises():
+    with pytest.raises(RuntimeError):
+        conn.open()
+        conn.close()
+        conn.close()
+
+def test_query_rows():
+    conn.open()
+    conn.query("select 1")
+    conn.close()
+
+def test_setup_then_close():
+    db = make_db()
+    conn.close()
+
+def test_close_on_a_fresh_connection():
+    conn.close()
+
+def test_bad_url_raises():
+    with pytest.raises(ValueError):
+        fetch("x")
+
+def test_fetch_with_a_built_url():
+    fetch(build_url("get"))
+
+def test_fetch_after_builtins():
+    n = len("abc")
+    fetch(str(n))
+
+def test_fetch_from_a_factory():
+    client().fetch("x")
+
+def test_returns_the_close():
+    return conn.close()
+
+def test_exhausted_iterator_raises():
+    with pytest.raises(StopIteration):
+        next(it)
+
+def test_first_item():
+    next(it)
+"#;
+        // `next` is a builtin, not the code under test: a sibling that expects it to raise does
+        // not make `test_first_item` a no-raise test.
+        assert_eq!(
+            py_zero_by_severity(src, FindingSeverity::High),
+            vec![
+                "test_fetch_from_a_factory",
+                "test_first_item",
+                "test_query_rows",
+                "test_returns_the_close",
+                "test_setup_then_close",
+            ]
+        );
+        assert_eq!(
+            py_zero_by_severity(src, FindingSeverity::Medium),
+            vec![
+                "test_close_on_a_fresh_connection",
+                "test_fetch_after_builtins",
+                "test_fetch_with_a_built_url",
+            ]
+        );
+    }
+
+    fn py_findings_by_name(src: &str) -> Vec<(String, FindingKind, FindingSeverity)> {
+        let lines: BTreeSet<usize> = (1..=src.lines().count() + 1).collect();
+        let findings = audit_hollow_tests("test_demo.py", src, &lines).unwrap();
+        let mut out: Vec<(String, FindingKind, FindingSeverity)> = findings
+            .iter()
+            .map(|f| (f.test_name.clone(), f.kind, f.severity))
+            .collect();
+        out.sort_by_key(|(n, k, _)| (n.clone(), format!("{k:?}")));
+        out
+    }
+
+    #[test]
+    fn python_expected_exception_needs_named_types_the_file_does_not_rebind() {
+        let src = r#"
+import pytest
+
+ERRORS = (Exception,)
+Broad = ValueError
+Broad += 1
+
+class ParseError(Exception):
+    pass
+
+def test_alias_errors_swallow_the_failure():
+    try:
+        run()
+        raise AssertionError("expected an error")
+    except ERRORS:
+        pass
+
+def test_rebound_name_swallows_the_failure():
+    try:
+        run()
+        raise AssertionError("expected an error")
+    except (KeyError, Broad):
+        pass
+
+def test_pytest_fail_exception_alias():
+    try:
+        run()
+        pytest.fail("expected")
+    except pytest.fail.Exception:
+        pass
+
+def test_dunder_type_swallows():
+    try:
+        run()
+        raise AssertionError("x")
+    except (ValueError, AssertionError.__class__):
+        pass
+
+def test_call_expression_type():
+    try:
+        run()
+        raise AssertionError("x")
+    except pick_error():
+        pass
+
+def test_bare_reraise_last():
+    try:
+        run()
+        raise
+    except ValueError:
+        pass
+
+def test_unraised_assertion_error():
+    try:
+        run()
+        AssertionError("x")
+    except ValueError:
+        pass
+
+def test_local_error_class_expected():
+    try:
+        run()
+        raise AssertionError("expected ParseError")
+    except ParseError:
+        pass
+
+def test_dotted_error_expected():
+    try:
+        run()
+        raise AssertionError("expected")
+    except (json.JSONDecodeError, KeyError) as exc:
+        pass
+"#;
+        let sw = |n: &str| {
+            (
+                n.to_string(),
+                FindingKind::SwallowedError,
+                FindingSeverity::High,
+            )
+        };
+        let zero = |n: &str| {
+            (
+                n.to_string(),
+                FindingKind::ZeroAssertions,
+                FindingSeverity::High,
+            )
+        };
+        // `pytest.fail(...)` counts as an assertion, so that test only swallows (as on v0.5.0).
+        assert_eq!(
+            py_findings_by_name(src),
+            vec![
+                sw("test_alias_errors_swallow_the_failure"),
+                zero("test_alias_errors_swallow_the_failure"),
+                sw("test_bare_reraise_last"),
+                zero("test_bare_reraise_last"),
+                sw("test_call_expression_type"),
+                zero("test_call_expression_type"),
+                sw("test_dunder_type_swallows"),
+                zero("test_dunder_type_swallows"),
+                sw("test_pytest_fail_exception_alias"),
+                sw("test_rebound_name_swallows_the_failure"),
+                zero("test_rebound_name_swallows_the_failure"),
+                sw("test_unraised_assertion_error"),
+                zero("test_unraised_assertion_error"),
+            ]
+        );
+    }
+
+    #[test]
+    fn python_raise_in_an_if_else_is_not_an_expected_exception() {
+        let src = r#"
+def test_branch_raise():
+    if ready():
+        run()
+    else:
+        raise AssertionError("not ready")
+
+def test_try_else_raise():
+    try:
+        run()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError")
+"#;
+        assert_eq!(
+            py_findings_by_name(src),
+            vec![(
+                "test_branch_raise".to_string(),
+                FindingKind::ZeroAssertions,
+                FindingSeverity::High
+            )]
+        );
+    }
+
+    #[test]
+    fn python_cancel_must_be_an_unconditional_statement_of_the_test() {
+        let src = r#"
+import asyncio
+
+async def test_cancel_in_dead_branch():
+    task = asyncio.create_task(run())
+    if False:
+        task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    assert done()
+
+async def test_cancel_in_a_nested_function():
+    task = asyncio.create_task(run())
+    def stop():
+        task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    assert done()
+
+async def test_try_in_a_nested_function():
+    task = asyncio.create_task(run())
+    task.cancel()
+    async def wait():
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    await wait()
+    assert done()
+
+async def test_cancel_then_await():
+    task = asyncio.create_task(run())
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    assert task.cancelled()
+"#;
+        let swallowed: Vec<String> = py_findings_by_name(src)
+            .into_iter()
+            .filter(|(_, k, _)| *k == FindingKind::SwallowedError)
+            .map(|(n, _, _)| n)
+            .collect();
+        assert_eq!(
+            swallowed,
+            vec![
+                "test_cancel_in_a_nested_function",
+                "test_cancel_in_dead_branch",
+                "test_try_in_a_nested_function",
+            ]
+        );
+    }
+
+    #[test]
+    fn python_cancel_facts_are_computed_once_per_test() {
+        fn file_with(blocks: usize) -> String {
+            let mut src = String::from("import asyncio\n\nasync def test_many():\n");
+            for i in 0..blocks {
+                src.push_str(&format!(
+                    "    t{i} = start()\n    t{i}.cancel()\n    try:\n        await t{i}\n    except asyncio.CancelledError:\n        pass\n"
+                ));
+            }
+            src.push_str("    try:\n        await other()\n    except asyncio.CancelledError:\n        pass\n    assert done()\n");
+            src
+        }
+        let small = py_findings_by_name(&file_with(2));
+        CANCEL_SCANS.with(|c| c.set(0));
+        let big = py_findings_by_name(&file_with(2000));
+        assert_eq!(CANCEL_SCANS.with(|c| c.get()), 1);
+        assert_eq!(big, small);
+        assert_eq!(
+            small,
+            vec![(
+                "test_many".to_string(),
+                FindingKind::SwallowedError,
+                FindingSeverity::High
+            )]
+        );
+    }
+
+    #[test]
+    fn python_no_raise_names_match_whole_tokens() {
+        for name in [
+            "test_does_not_raise_on_empty",
+            "test_doesnt_raise",
+            "test_parse_does_not_raise",
+            "test_no_raise_when_empty",
+            "test_no_error_for_default",
+            "test_no_error",
+            "test_load_no_exception_if_missing",
+            "test_no_error_on_empty",
+        ] {
+            assert!(is_python_no_raise_test_name(name), "{name}");
+        }
+        for name in [
+            "test_shows_no_error_banner",
+            "test_cannot_raise_limit",
+            "test_no_errors_logged_table",
+            "test_no_error_banner_for_admin",
+            "test_knot_raise",
+            "test_raise_no",
+        ] {
+            assert!(!is_python_no_raise_test_name(name), "{name}");
+        }
+        let src = r#"
+def test_shows_no_error_banner():
+    render_page()
+
+def test_cannot_raise_limit():
+    set_limit(10)
+
+def test_no_errors_logged_table():
+    log_table()
+
+def test_does_not_raise_on_empty():
+    parse_config("")
+
+def test_no_error_for_default():
+    apply_defaults()
+"#;
+        assert_eq!(
+            py_zero_by_severity(src, FindingSeverity::High),
+            vec![
+                "test_cannot_raise_limit",
+                "test_no_errors_logged_table",
+                "test_shows_no_error_banner",
+            ]
+        );
+    }
+
+    #[test]
+    fn python_unreachable_fail_in_try_is_not_an_assertion() {
+        let src = r#"
+def test_unreachable_raise():
+    try:
+        run()
+        return
+        raise AssertionError("never")
+    except ValueError:
+        pass
+
+def test_unreachable_after_raise():
+    try:
+        raise KeyError("x")
+        raise AssertionError("never")
+    except KeyError:
+        pass
+
+def test_reachable_raise():
+    try:
+        run()
+        raise AssertionError("expected ValueError")
+    except ValueError:
+        pass
+"#;
+        let lines: BTreeSet<usize> = (1..=src.lines().count() + 1).collect();
+        let findings = audit_hollow_tests("test_demo.py", src, &lines).unwrap();
+        let mut high: Vec<(&str, FindingKind)> = findings
+            .iter()
+            .filter(|f| f.severity == FindingSeverity::High)
+            .map(|f| (f.test_name.as_str(), f.kind))
+            .collect();
+        high.sort_by_key(|(n, k)| (n.to_string(), format!("{k:?}")));
+        assert_eq!(
+            high,
+            vec![
+                ("test_unreachable_after_raise", FindingKind::SwallowedError),
+                ("test_unreachable_after_raise", FindingKind::ZeroAssertions),
+                ("test_unreachable_raise", FindingKind::SwallowedError),
+                ("test_unreachable_raise", FindingKind::ZeroAssertions),
+            ],
+            "findings: {findings:?}"
         );
     }
 }
