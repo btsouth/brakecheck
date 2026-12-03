@@ -419,3 +419,34 @@ pub fn run_init(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::CLAUDE_STOP_HOOK;
+
+    /// The phrase the installed Stop hook greps for in brakecheck's output to block on a broken
+    /// baseline. Hooks already written into users' repos keep this text, so it must not drift.
+    fn hook_baseline_phrase() -> &'static str {
+        let marker = "grep -q \"";
+        let start = CLAUDE_STOP_HOOK
+            .find(marker)
+            .expect("stop hook greps the output")
+            + marker.len();
+        let len = CLAUDE_STOP_HOOK[start..].find('"').unwrap();
+        &CLAUDE_STOP_HOOK[start..start + len]
+    }
+
+    #[test]
+    fn baseline_timeout_message_still_trips_the_stop_hook() {
+        let phrase = hook_baseline_phrase();
+        assert_eq!(phrase, "baseline tests failed");
+        let msg = crate::runner::BaselineTimeout::new(1, "pytest").to_string();
+        assert!(
+            msg.starts_with("baseline tests failed before mutating"),
+            "{msg}"
+        );
+        assert!(msg.contains(phrase), "{msg}");
+        assert!(msg.contains("exceeded 5s"), "{msg}");
+        assert!(msg.contains("--baseline-timeout-secs"), "{msg}");
+    }
+}

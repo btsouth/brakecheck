@@ -142,6 +142,13 @@ pub fn glob_matches(pattern: &str, path: &str) -> bool {
     match_path_segments(&pat_segs, &path_segs)
 }
 
+/// Diff-mode `--include` / `--exclude`: keep a changed file when it matches any include (or none
+/// were given) and no exclude. Patterns are repo-relative paths or globs, as in `ignore`.
+fn passes_path_filter(rel_path: &str, include: &[String], exclude: &[String]) -> bool {
+    (include.is_empty() || include.iter().any(|p| glob_matches(p, rel_path)))
+        && !exclude.iter().any(|p| glob_matches(p, rel_path))
+}
+
 fn is_ignored(rel_path: &str, ignore_globs: &[String]) -> bool {
     ignore_globs.iter().any(|pat| glob_matches(pat, rel_path))
 }
@@ -955,6 +962,11 @@ fn compute_run_fingerprint(
         hasher.update(b"\0");
         hash_cmd_files(&mut hasher, repo_dir, c);
     }
+    if let Some(py) = &opts.python {
+        hasher.update(b"python:");
+        hasher.update(py.as_bytes());
+        hasher.update(b"\0");
+    }
     for m in mutants {
         hasher.update(m.key.as_bytes());
         hasher.update(b":");
@@ -1169,6 +1181,8 @@ fn bisect_viable_mutants(
             subset,
             &opts.cmds,
             opts.all_tests,
+            opts.python.as_deref(),
+            false,
         ) {
             Ok(plan) => {
                 let (st, _, _) = runner::execute_plan(
@@ -1253,19 +1267,35 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         scope.tampering_findings.clone()
     };
 
+    let mut path_filtered = 0usize;
+    let mut path_kept_sources = 0usize;
     for (rel_path, lines) in &scope.changed_lines {
         if lines.is_empty() || is_ignored(rel_path, &opts.ignore_globs) {
             continue;
         }
+        // The filters decide what is mutated. Changed tests are audited wherever they are:
+        // scoping a run to `src/` must not switch off the hollow-test check for `tests/`.
+        let in_scope = passes_path_filter(rel_path, &opts.include_paths, &opts.exclude_paths);
+        let is_test = is_test_file(rel_path);
+        if !in_scope && !is_test {
+            path_filtered += 1;
+        }
         let Some(lang_id) = LanguageId::from_path(rel_path) else {
             continue;
         };
+        // An out-of-scope Rust source is still read, for the tests written inside it.
+        if !in_scope && !is_test && lang_id != LanguageId::Rust {
+            continue;
+        }
+        if in_scope {
+            path_kept_sources += 1;
+        }
         let full = opts.repo_dir.join(rel_path);
         let Ok(src) = std::fs::read_to_string(&full) else {
             continue;
         };
 
-        if is_test_file(rel_path) {
+        if is_test {
             test_files += 1;
             if !opts.no_hollow
                 && let Ok(mut audit_res) =
@@ -1280,7 +1310,9 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             if !explicit_files_mode && !opts.no_default_ignore && is_default_ignored(rel_path) {
                 continue;
             }
-            source_files += 1;
+            if in_scope {
+                source_files += 1;
+            }
             if lang_id == LanguageId::Rust
                 && !opts.no_hollow
                 && let Ok(mut inline_res) =
@@ -1288,6 +1320,9 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             {
                 tests_audited += inline_res.tests_scanned;
                 hollow_findings.append(&mut inline_res.findings);
+            }
+            if !in_scope {
+                continue;
             }
             let mut file_mutants = lang::collect_mutants(rel_path, lang_id, &src, lines)?;
             if !file_mutants.is_empty() {
@@ -1330,6 +1365,29 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             }
             candidates.append(&mut file_mutants);
         }
+    }
+    let mut scope_warnings = Vec::new();
+    if path_filtered > 0 && path_kept_sources == 0 {
+        // Not an error: a job scoped to part of the repo must still pass on a change elsewhere.
+        let mut patterns = Vec::new();
+        for p in &opts.include_paths {
+            patterns.push(format!("--include {p}"));
+        }
+        for p in &opts.exclude_paths {
+            patterns.push(format!("--exclude {p}"));
+        }
+        let w = format!(
+            "{} left no changed source files to check: they removed {path_filtered} of {} changed file(s)",
+            patterns.join(" "),
+            scope.changed_lines.len()
+        );
+        eprintln!("brakecheck: warning: {w}");
+        scope_warnings.push(w);
+    } else if path_filtered > 0 {
+        eprintln!(
+            "brakecheck: note: --include/--exclude skipped {path_filtered} of {} changed file(s)",
+            scope.changed_lines.len()
+        );
     }
 
     hollow_findings.sort_by(|a, b| {
@@ -1377,7 +1435,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             accepted_count,
             outcomes: preview_outcomes,
             hollow_findings,
-            warnings: Vec::new(),
+            warnings: scope_warnings,
             baseline_ms: 0,
             total_ms: t0.elapsed().as_millis() as u64,
             workers: opts.workers,
@@ -1406,7 +1464,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             accepted_count,
             outcomes: Vec::new(),
             hollow_findings,
-            warnings: Vec::new(),
+            warnings: scope_warnings,
             baseline_ms: 0,
             total_ms: t0.elapsed().as_millis() as u64,
             workers: opts.workers,
@@ -1500,7 +1558,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
 
     let groups = runner::partition_mutant_groups(&work_dir, &selected, &opts.cmds);
     let mut all_outcomes = Vec::with_capacity(selected.len());
-    let mut all_warnings = Vec::new();
+    let mut all_warnings = scope_warnings;
     let mut runner_labels = Vec::new();
     let mut total_baseline_ms = 0u64;
 
@@ -1516,46 +1574,70 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
 
     for (family, proj_root, group_mutants) in groups {
         let mut guard = schemata::apply_in_place(&work_dir, &group_mutants)?;
-        let fast_attempt = runner::prepare_plan_for_group(
-            &opts.repo_dir,
-            &work_dir,
-            &family,
-            &proj_root,
-            &group_mutants,
-            &opts.cmds,
-            opts.all_tests,
-        )
-        .and_then(|plan| {
-            let label = plan.label().to_string();
-            let worker_slots = effective_workers.min(group_mutants.len()).max(1);
-            let mut _worker_tmps: Vec<ShadowWorkspace> = Vec::new();
-            let mut copy_warnings = Vec::new();
-            let worker_plans =
-                if can_per_worker_isolate && worker_slots > 1 && !plan.has_browser_e2e() {
-                    Some(isolated_worker_plans(
-                        &plan,
-                        &work_dir,
-                        &needed_top_dirs,
-                        worker_slots,
-                        &mut _worker_tmps,
-                        &mut copy_warnings,
-                    ))
-                } else {
-                    None
-                };
-            let (base_ms, outcomes, mut warnings) = runner::run_mutants(
-                &plan,
-                worker_plans,
+        let attempt = |vite_fs_allow: bool| {
+            runner::prepare_plan_for_group(
+                &opts.repo_dir,
+                &work_dir,
+                &family,
+                &proj_root,
                 &group_mutants,
-                effective_workers,
-                opts.timeout_factor,
-                opts.min_timeout_ms,
-                opts.baseline_timeout_secs,
-                use_isolated.then_some(work_dir.as_path()),
-            )?;
-            copy_warnings.append(&mut warnings);
-            Ok((label, (base_ms, outcomes, copy_warnings)))
-        });
+                &opts.cmds,
+                opts.all_tests,
+                opts.python.as_deref(),
+                vite_fs_allow,
+            )
+            .and_then(|plan| {
+                // A retry that would run the very same command again proves nothing.
+                if vite_fs_allow && !plan.uses_vitest_shadow_config() {
+                    anyhow::bail!("this test command takes no vitest wrapper config");
+                }
+                let label = plan.label().to_string();
+                let worker_slots = effective_workers.min(group_mutants.len()).max(1);
+                let mut _worker_tmps: Vec<ShadowWorkspace> = Vec::new();
+                let mut copy_warnings = Vec::new();
+                let worker_plans =
+                    if can_per_worker_isolate && worker_slots > 1 && !plan.has_browser_e2e() {
+                        Some(isolated_worker_plans(
+                            &plan,
+                            &work_dir,
+                            &needed_top_dirs,
+                            worker_slots,
+                            &mut _worker_tmps,
+                            &mut copy_warnings,
+                        ))
+                    } else {
+                        None
+                    };
+                let (base_ms, outcomes, mut warnings) = runner::run_mutants(
+                    &plan,
+                    worker_plans,
+                    &group_mutants,
+                    effective_workers,
+                    opts.timeout_factor,
+                    opts.min_timeout_ms,
+                    opts.baseline_timeout_secs,
+                    use_isolated.then_some(work_dir.as_path()),
+                )?;
+                copy_warnings.append(&mut warnings);
+                Ok((label, (base_ms, outcomes, copy_warnings)))
+            })
+        };
+        let mut fast_attempt = attempt(false);
+        // Only when Vite refused a path under the linked node_modules: retry once with a wrapper
+        // config that allows those paths. If that fails too, the first failure is what counts.
+        if use_isolated
+            && family == "js"
+            && fast_attempt
+                .as_ref()
+                .is_err_and(runner::baseline_hit_vite_denied_id)
+            && let Ok((label, (base_ms, outcomes, mut warnings))) = attempt(true)
+        {
+            warnings.push(format!(
+                "{label}: Vite denied files under the linked node_modules in the isolated copy, so brakecheck ran it with a temporary wrapper config ({}) that adds them to server.fs.allow",
+                runner::VITEST_SHADOW_CONFIG
+            ));
+            fast_attempt = Ok((label, (base_ms, outcomes, warnings)));
+        }
         guard.restore_now()?;
 
         match fast_attempt {
@@ -1572,6 +1654,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             }
             Err(first_err) => {
                 // Check if the UNINSTRUMENTED baseline actually passes.
+                let mut clean_timed_out = false;
                 let clean_plan = runner::prepare_plan_for_group(
                     &opts.repo_dir,
                     &work_dir,
@@ -1580,6 +1663,8 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                     &group_mutants,
                     &opts.cmds,
                     opts.all_tests,
+                    opts.python.as_deref(),
+                    false,
                 );
                 let (uninstrumented_ok, clean_label) = match clean_plan {
                     Ok(ref p) => {
@@ -1588,10 +1673,21 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                             None,
                             Duration::from_secs(opts.baseline_timeout_secs.max(5)),
                         );
+                        clean_timed_out = st == MutantStatus::Timeout;
                         (st == MutantStatus::Survived, Some(p.label().to_string()))
                     }
                     Err(_) => (false, None),
                 };
+                // Too slow even without mutants: rerunning it in the real repo would only wait out
+                // the same limit again (and could suggest --in-place for no reason).
+                if !uninstrumented_ok
+                    && clean_timed_out
+                    && first_err
+                        .downcast_ref::<runner::BaselineTimeout>()
+                        .is_some()
+                {
+                    return Err(first_err);
+                }
                 if !uninstrumented_ok {
                     // If running in an isolated shadow copy, check whether tests pass in the real repo
                     // (e.g. tests that shell out to `git` or read repo-relative paths outside the shadow copy).
@@ -1607,6 +1703,8 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                             &group_mutants,
                             &opts.cmds,
                             opts.all_tests,
+                            opts.python.as_deref(),
+                            false,
                         )
                     {
                         let (real_st, _, _) = runner::execute_plan(
@@ -1673,6 +1771,8 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                         &viable,
                         &opts.cmds,
                         opts.all_tests,
+                        opts.python.as_deref(),
+                        false,
                     )?;
                     runner_labels.push(plan2.label().to_string());
                     let worker_slots = effective_workers.min(viable.len()).max(1);
@@ -1832,6 +1932,28 @@ mod tests {
         assert_eq!(plans.len(), 3);
         assert_eq!(tmps.len(), 2);
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn python_setting_changes_the_run_fingerprint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut opts = crate::config::RunOptions::for_mcp(
+            tmp.path().to_path_buf(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let plain = super::compute_run_fingerprint(tmp.path(), &[], &opts).unwrap();
+        opts.python = Some("/opt/venv-a/bin/python".into());
+        let a = super::compute_run_fingerprint(tmp.path(), &[], &opts).unwrap();
+        opts.python = Some("/opt/venv-b/bin/python".into());
+        let b = super::compute_run_fingerprint(tmp.path(), &[], &opts).unwrap();
+        assert_ne!(plain, a);
+        assert_ne!(a, b);
     }
 
     #[test]

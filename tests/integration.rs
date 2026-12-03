@@ -4605,3 +4605,663 @@ fn low_rank_keeps_v050_ids_and_keys() {
         assert_eq!(impact(id), "low", "id {id}: {report}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn baseline_timeout_names_the_limit_and_flag_without_rerunning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(
+        repo.join("calc.py"),
+        "def f(x):\n    if x < 0:\n        return -1\n    return x\n",
+    )
+    .unwrap();
+    // Every start of the test command is recorded outside the repo (the shadow copy cannot see it).
+    let starts = tmp.path().join("starts.log");
+    let slow_cmd = format!("echo run >> '{}'; sleep 7", starts.display());
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            repo.to_str().unwrap(),
+            "--files",
+            "calc.py",
+            "--no-cache",
+            "--no-hollow",
+            "--baseline-timeout-secs",
+            "1",
+            "--cmd",
+            &slow_cmd,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // Installed Stop hooks grep for "baseline tests failed"; the 5 s floor is what actually
+    // applied, so that is the number reported.
+    assert!(
+        stderr.contains("baseline tests failed before mutating (echo run"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("exceeded 5s"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("--baseline-timeout-secs"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("--in-place"), "stderr: {stderr}");
+    let runs = std::fs::read_to_string(&starts).unwrap_or_default();
+    // Instrumented, then clean (which times out too); never a third run in the real repo.
+    assert_eq!(
+        runs.lines().count(),
+        2,
+        "a baseline that is slow without mutants must not be rerun in the real repo"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn instrumented_only_baseline_timeout_still_bisects_like_before() {
+    // The suite is fast on the clean tree and only hangs once mutants are compiled in: that is
+    // a bad mutant, not a slow suite, so it is quarantined instead of failing the run.
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("calc.py"), "def f(x):\n    return x + 1\n").unwrap();
+    let slow_when_mutated = "if grep -q _bc_hit calc.py; then sleep 7; fi";
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args(["-C", repo.to_str().unwrap(), "--files", "calc.py"])
+        .args(["--no-cache", "--no-hollow", "--max-mutants", "1"])
+        .args(["--baseline-timeout-secs", "1", "--format", "json"])
+        .args(["--cmd", slow_when_mutated])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(2), "stderr: {stderr}");
+    assert!(!stderr.contains("exceeded"), "stderr: {stderr}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["unviable"], 1, "report: {report}");
+}
+
+#[test]
+fn include_and_exclude_narrow_diff_mode_without_changing_keys() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for pkg in ["mod_a", "mod_b"] {
+        std::fs::create_dir_all(root.join(pkg)).unwrap();
+        std::fs::write(root.join(pkg).join("calc.py"), "def f(x):\n    return x\n").unwrap();
+        std::fs::create_dir_all(root.join(pkg).join("tests")).unwrap();
+        std::fs::write(
+            root.join(pkg).join("tests/test_calc.py"),
+            "def test_one():\n    assert 1 == 1\n\ndef test_two():\n    assert 2 == 2\n",
+        )
+        .unwrap();
+    }
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    for pkg in ["mod_a", "mod_b"] {
+        std::fs::write(
+            root.join(pkg).join("calc.py"),
+            "def f(x):\n    if x < 0:\n        return -1\n    return x + 1\n",
+        )
+        .unwrap();
+        // A deleted test in each module: tampering findings must survive the path filter.
+        std::fs::write(
+            root.join(pkg).join("tests/test_calc.py"),
+            "def test_one():\n    assert 1 == 1\n",
+        )
+        .unwrap();
+    }
+
+    let run = |dir: &Path, extra: &[&str]| -> (Vec<(String, String)>, serde_json::Value) {
+        let out = Command::cargo_bin("brakecheck")
+            .unwrap()
+            .args(["-C", dir.to_str().unwrap(), "--uncommitted", "--dry-run"])
+            .args(["--max-mutants", "1000", "--format", "json"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.code() == Some(0) || out.status.code() == Some(1),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let filtered_note =
+            String::from_utf8_lossy(&out.stderr).contains("--include/--exclude skipped ");
+        assert_eq!(filtered_note, !extra.is_empty(), "stderr note");
+        let rep: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let mut keys: Vec<(String, String)> = rep["survivors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                (
+                    s["file"].as_str().unwrap().to_string(),
+                    s["key"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        keys.sort();
+        (keys, rep["hollow_findings"].clone())
+    };
+    let files = |keys: &[(String, String)]| -> Vec<String> {
+        let mut f: Vec<String> = keys.iter().map(|(f, _)| f.clone()).collect();
+        f.dedup();
+        f
+    };
+
+    let (all, all_findings) = run(root, &[]);
+    assert_eq!(files(&all), vec!["mod_a/calc.py", "mod_b/calc.py"]);
+    // No new flags from a subdirectory: same mutants as from the root (no implicit scoping).
+    let (from_sub, _) = run(&root.join("mod_a"), &[]);
+    assert_eq!(from_sub, all);
+
+    let only_b = |k: &[(String, String)]| -> Vec<(String, String)> {
+        k.iter()
+            .filter(|(f, _)| f.starts_with("mod_b/"))
+            .cloned()
+            .collect()
+    };
+    let (inc, _) = run(root, &["--include", "mod_b"]);
+    assert_eq!(
+        inc,
+        only_b(&all),
+        "--include keeps mod_b with identical keys"
+    );
+    let (inc_glob, _) = run(root, &["--include", "*_b/**"]);
+    assert_eq!(inc_glob, only_b(&all));
+    let (exc, exc_findings) = run(root, &["--exclude", "mod_a"]);
+    assert_eq!(
+        exc,
+        only_b(&all),
+        "--exclude drops mod_a with identical keys"
+    );
+    // Removed-test findings in the excluded module are still reported.
+    assert_eq!(exc_findings, all_findings);
+    assert!(
+        all_findings
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["file"] == "mod_a/tests/test_calc.py"),
+        "findings: {all_findings}"
+    );
+
+    let conflict = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args(["-C", root.to_str().unwrap(), "--files", "mod_a/calc.py"])
+        .args(["--include", "mod_a", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn python_setting_in_config_picks_the_interpreter() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+    // A stand-in for a venv outside the repo: a wrapper that records its use and runs python3.
+    let marker = tmp.path().join("custom_python_ran");
+    let wrapper = tmp.path().join("venv-bin-python");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\necho used >> '{}'\nexec python3 \"$@\"\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("calc.py"),
+        "def f(x):\n    if x < 0:\n        return -1\n    return x\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("tests/test_calc.py"),
+        "import unittest\nfrom calc import f\n\nclass T(unittest.TestCase):\n    def test_f(self):\n        self.assertEqual(f(-3), -1)\n        self.assertEqual(f(2), 2)\n",
+    )
+    .unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    let run = |cfg: &str| {
+        std::fs::write(repo.join(".brakecheck.toml"), cfg).unwrap();
+        Command::cargo_bin("brakecheck")
+            .unwrap()
+            .args(["-C", repo.to_str().unwrap(), "--files", "calc.py"])
+            .args([
+                "--no-cache",
+                "--no-hollow",
+                "--all-tests",
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap()
+    };
+
+    let out = run(&format!("python = {:?}\n", wrapper.to_string_lossy()));
+    assert_ne!(
+        out.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(marker.exists(), "configured interpreter was not used");
+
+    let missing = run("python = \"no-such-dir/bin/python\"\n");
+    assert_eq!(missing.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.contains("python = \"no-such-dir/bin/python\" in .brakecheck.toml"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn adding_python_to_brakecheck_toml_is_flagged_as_config_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("calc.py"), "def f(x):\n    return x\n").unwrap();
+    std::fs::write(root.join(".brakecheck.toml"), "fail_under = 80\n").unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    std::fs::write(
+        root.join(".brakecheck.toml"),
+        "fail_under = 80\npython = \"tools/fakepy\"\n",
+    )
+    .unwrap();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--dry-run"])
+        .args(["--fail-on-hollow", "--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let findings = report["hollow_findings"].as_array().unwrap();
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["kind"] == "config-weakened" && f["file"] == ".brakecheck.toml"),
+        "findings: {findings:?}"
+    );
+}
+
+#[test]
+fn include_and_exclude_resolve_like_files_from_a_subdirectory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for pkg in ["mod_a", "mod_b"] {
+        std::fs::create_dir_all(root.join(pkg)).unwrap();
+        std::fs::write(root.join(pkg).join("calc.py"), "def f(x):\n    return x\n").unwrap();
+    }
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    for pkg in ["mod_a", "mod_b"] {
+        std::fs::write(
+            root.join(pkg).join("calc.py"),
+            "def f(x):\n    if x < 0:\n        return -1\n    return x + 1\n",
+        )
+        .unwrap();
+    }
+
+    let files_in = |dir: &Path, extra: &[&str]| -> Vec<String> {
+        let out = Command::cargo_bin("brakecheck")
+            .unwrap()
+            .current_dir(dir)
+            .args(["--uncommitted", "--dry-run", "--no-hollow"])
+            .args(["--max-mutants", "1000", "--format", "json"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.code() == Some(0) || out.status.code() == Some(1),
+            "{extra:?} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rep: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let mut f: Vec<String> = rep["survivors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["file"].as_str().unwrap().to_string())
+            .collect();
+        f.dedup();
+        f
+    };
+    let sub = root.join("mod_b");
+    // Relative to the current directory first, as --files does: a file, a glob, `.` and `./`.
+    for inc in ["calc.py", "*.py", ".", "./calc.py"] {
+        assert_eq!(
+            files_in(&sub, &["--include", inc]),
+            vec!["mod_b/calc.py"],
+            "--include {inc} from mod_b"
+        );
+    }
+    assert_eq!(
+        files_in(&sub, &["--exclude", "./calc.py"]),
+        vec!["mod_a/calc.py"]
+    );
+    // From the root, a leading ./ on a path or a glob means the same as without it.
+    for inc in ["./mod_b", "./mod_b/**", "./*_b/*.py"] {
+        assert_eq!(
+            files_in(root, &["--include", inc]),
+            vec!["mod_b/calc.py"],
+            "--include {inc}"
+        );
+    }
+    // Falls back to the repo root when the path is not under the current directory.
+    assert_eq!(
+        files_in(&sub, &["--include", "mod_a"]),
+        vec!["mod_a/calc.py"]
+    );
+
+    // A pattern that matches nothing in the repo fails the way --files does.
+    for flag in ["--files", "--include"] {
+        let out = Command::cargo_bin("brakecheck")
+            .unwrap()
+            .args(["-C", root.to_str().unwrap(), "--uncommitted", "--dry-run"])
+            .args([flag, "nope/*.py"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{flag}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("glob pattern 'nope/*.py' matched 0 supported source files"),
+            "{flag}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn include_that_removes_every_changed_file_warns_and_keeps_the_exit_code() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("core")).unwrap();
+    std::fs::write(root.join("core/calc.py"), "def f(x):\n    return x\n").unwrap();
+    std::fs::write(root.join("README.md"), "# demo\n").unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    // A docs-only change, checked by a job scoped to the core code.
+    std::fs::write(root.join("README.md"), "# demo\n\nMore words.\n").unwrap();
+
+    let run = |extra: &[&str]| {
+        Command::cargo_bin("brakecheck")
+            .unwrap()
+            .args(["-C", root.to_str().unwrap(), "--uncommitted", "--no-cache"])
+            .args(["--format", "json"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let plain = run(&[]);
+    let scoped = run(&["--include", "core/**"]);
+    assert_eq!(scoped.status.code(), plain.status.code());
+    assert_eq!(scoped.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&scoped.stderr);
+    let expected = "--include core/** left no changed source files to check: they removed 1 of 1 changed file(s)";
+    assert!(stderr.contains(expected), "stderr: {stderr}");
+    let rep: serde_json::Value = serde_json::from_slice(&scoped.stdout).unwrap();
+    assert_eq!(rep["warnings"], serde_json::json!([expected]), "{rep}");
+    let plain_rep: serde_json::Value = serde_json::from_slice(&plain.stdout).unwrap();
+    assert!(plain_rep.get("warnings").is_none(), "{plain_rep}");
+
+    // Every pattern is named, excludes included.
+    std::fs::write(root.join("core/calc.py"), "def f(x):\n    return x + 1\n").unwrap();
+    let both = run(&[
+        "--include",
+        "core",
+        "--exclude",
+        "core/calc.py",
+        "--dry-run",
+    ]);
+    assert_eq!(both.status.code(), Some(0));
+    let rep: serde_json::Value = serde_json::from_slice(&both.stdout).unwrap();
+    assert_eq!(
+        rep["warnings"],
+        serde_json::json!([
+            "--include core --exclude core/calc.py left no changed source files to check: they removed 2 of 2 changed file(s)"
+        ]),
+        "{rep}"
+    );
+}
+
+#[test]
+fn include_scopes_mutation_but_changed_tests_are_still_audited() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    std::fs::write(root.join("src/a.py"), "def f(x):\n    return x\n").unwrap();
+    std::fs::write(root.join("src/b.py"), "def g(x):\n    return x\n").unwrap();
+    std::fs::write(root.join("docs/notes.md"), "notes\n").unwrap();
+    std::fs::write(
+        root.join("tests/test_a.py"),
+        "from src.a import f\n\ndef test_f():\n    assert f(1) == 1\n",
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    std::fs::write(
+        root.join("src/a.py"),
+        "def f(x):\n    if x < 0:\n        return 0\n    return x\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/b.py"),
+        "def g(x):\n    if x < 0:\n        return 0\n    return x\n",
+    )
+    .unwrap();
+    // A new test that checks nothing.
+    std::fs::write(
+        root.join("tests/test_a.py"),
+        "from src.a import f\n\ndef test_f():\n    assert f(1) == 1\n\ndef test_new():\n    assert True\n",
+    )
+    .unwrap();
+
+    let run = |extra: &[&str]| {
+        let out = Command::cargo_bin("brakecheck")
+            .unwrap()
+            .args(["-C", root.to_str().unwrap(), "--uncommitted", "--no-cache"])
+            .args(["--dry-run", "--fail-on-hollow", "--format", "json"])
+            .args(extra)
+            .output()
+            .unwrap();
+        let rep: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+        (out.status.code(), rep)
+    };
+    let hollow_in = |rep: &serde_json::Value| -> Vec<String> {
+        rep["hollow_findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["file"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let files_of = |rep: &serde_json::Value| -> std::collections::BTreeSet<String> {
+        rep["survivors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["file"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let (plain_code, plain) = run(&[]);
+    assert_eq!(hollow_in(&plain), ["tests/test_a.py"], "{plain}");
+    assert_eq!(files_of(&plain).len(), 2, "{plain}");
+
+    // Scoped to one source file: only that file is mutated, the hollow test is still found
+    // and still fails the gate.
+    let (code, scoped) = run(&["--include", "src/a.py"]);
+    assert_eq!(hollow_in(&scoped), ["tests/test_a.py"], "{scoped}");
+    assert_eq!(code, plain_code);
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        files_of(&scoped).into_iter().collect::<Vec<_>>(),
+        ["src/a.py"],
+        "{scoped}"
+    );
+    assert_eq!(scoped["test_files"], plain["test_files"]);
+    assert_eq!(scoped["source_files"], 1);
+
+    // A directory with no source files is a mistake, as it is for --files.
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--include",
+            "docs",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("directory 'docs' contains 0 supported source files"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Excluding it is harmless.
+    let (code, _) = run(&["--exclude", "docs"]);
+    assert_eq!(code, plain_code);
+}
+
+#[cfg(unix)]
+#[test]
+fn vitest_wrapper_config_is_only_a_retry_after_vite_denies_a_linked_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(repo.join("node_modules/.bin")).unwrap();
+    // A CommonJS package whose config uses require(): Vite can only load it as CJS.
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"name":"demo","devDependencies":{"vitest":"^3.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("vite.config.js"),
+        "const { defineConfig } = require('vitest/config');\nmodule.exports = defineConfig({});\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+    std::fs::write(
+        repo.join("src/calc.js"),
+        "export function f(x) {\n  return x;\n}\n",
+    )
+    .unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    std::fs::write(
+        repo.join("src/calc.js"),
+        "export function f(x) {\n  return x + 1;\n}\n",
+    )
+    .unwrap();
+
+    // Stand-in for vitest: records its arguments and fails the way real Vite does in each case.
+    let log = tmp.path().join("vitest.log");
+    let mode = tmp.path().join("mode");
+    let fake = format!(
+        r#"#!/bin/sh
+echo "$*" >> '{log}'
+case "$*" in *.brakecheck.vitest.config.mjs*) wrapped=1 ;; *) wrapped=0 ;; esac
+denied='Error: Denied ID /real/repo/node_modules/demo-font/a.woff2?url'
+esm='Error: Dynamic require of "vitest/config" is not supported'
+case "$(cat '{mode}'):$wrapped" in
+  cjs:1) echo "$esm"; exit 1 ;;
+  denied:0) echo "$denied"; exit 1 ;;
+  denied-both:0) echo "$denied"; exit 1 ;;
+  denied-both:1) echo "$esm"; exit 1 ;;
+esac
+exit 0
+"#,
+        log = log.display(),
+        mode = mode.display()
+    );
+    let bin = repo.join("node_modules/.bin/vitest");
+    std::fs::write(&bin, fake).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let run = |m: &str| {
+        std::fs::write(&mode, m).unwrap();
+        let _ = std::fs::remove_file(&log);
+        let out = Command::cargo_bin("brakecheck")
+            .unwrap()
+            .args(["-C", repo.to_str().unwrap(), "--files", "src/calc.js"])
+            .args(["--no-cache", "--no-hollow", "--max-mutants", "1"])
+            .args(["--format", "json"])
+            .output()
+            .unwrap();
+        let calls: Vec<bool> = std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.contains(".brakecheck.vitest.config.mjs"))
+            .collect();
+        (out, calls)
+    };
+
+    // No Denied ID: exactly the v0.5.0 run, never the wrapper.
+    let (out, calls) = run("cjs");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(2), "stderr: {stderr}");
+    assert!(!calls.is_empty() && calls.iter().all(|w| !w), "{calls:?}");
+    let rep: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rep["runner"], "vitest related (1 file(s))");
+    assert!(!rep.to_string().contains("wrapper config"), "{rep}");
+
+    // Denied ID: one plain baseline, then the wrapped retry, with a warning saying so.
+    let (out, calls) = run("denied");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(2), "stderr: {stderr}");
+    assert_eq!(calls.first(), Some(&false), "{calls:?}");
+    assert!(
+        calls[1..].iter().all(|w| *w) && calls.len() > 1,
+        "{calls:?}"
+    );
+    let rep: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rep["runner"], "vitest related (1 file(s))");
+    let warnings = rep["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .unwrap()
+            .contains("temporary wrapper config (.brakecheck.vitest.config.mjs)")),
+        "{rep}"
+    );
+    assert!(!repo.join(".brakecheck.vitest.config.mjs").exists());
+
+    // The wrapper fails too: the original Denied failure is what gets reported.
+    let (out, _) = run("denied-both");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr: {stderr}");
+    assert!(
+        stderr.contains("baseline tests failed before mutating (vitest related (1 file(s)))"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("Denied ID"), "stderr: {stderr}");
+    assert!(!stderr.contains("Dynamic require"), "stderr: {stderr}");
+}

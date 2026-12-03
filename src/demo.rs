@@ -106,6 +106,9 @@ class TestRefunds(unittest.TestCase):
         no_cache: true,
         no_hollow: false,
         ignore_globs: Vec::new(),
+        include_paths: Vec::new(),
+        exclude_paths: Vec::new(),
+        python: None,
     };
 
     let report = crate::run_pipeline(&opts)?;
