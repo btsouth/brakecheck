@@ -1,7 +1,7 @@
 use crate::hollow::{FileAuditResult, FindingKind, FindingSeverity, HollowFinding};
 use crate::lang::{
-    has_ancestor_kind, node_col, node_line, node_text, starts_on_changed_line,
-    touches_changed_lines,
+    call_node_delete_impact, has_ancestor_kind, in_cleanup_block, node_col, node_line, node_text,
+    starts_on_changed_line, touches_changed_lines,
 };
 use crate::mutant::{Impact, LanguageId, Mutant, MutantKind, WrapMode, clean_snippet};
 use anyhow::{Context, Result};
@@ -26,6 +26,24 @@ fn is_log_call(node: Node<'_>, source: &str) -> bool {
         let txt = node_text(func, source);
         let root = txt.split('.').next().unwrap_or("");
         return LOG_CALLS.contains(&root);
+    }
+    false
+}
+
+/// True when `return <expr>` returns a bool: `<expr>` is a comparison or `not`, or the enclosing
+/// function is annotated `-> bool`.
+fn python_returns_bool(ret: Node<'_>, expr: Node<'_>, source: &str) -> bool {
+    if matches!(expr.kind(), "comparison_operator" | "not_operator") {
+        return true;
+    }
+    let mut cur = ret.parent();
+    while let Some(n) = cur {
+        if n.kind() == "function_definition" {
+            return n
+                .child_by_field_name("return_type")
+                .is_some_and(|t| node_text(t, source).trim() == "bool");
+        }
+        cur = n.parent();
     }
     false
 }
@@ -242,6 +260,22 @@ pub fn collect_mutants(
                                 }
                                 _ => "None".to_string(),
                             };
+                            // `None` for a bool is falsy like `False`, so callers that only test
+                            // truthiness cannot tell them apart: rank it low and say why.
+                            let bool_none =
+                                repl == "None" && python_returns_bool(node, expr, source);
+                            let mut hint = format!(
+                                "Assert the return value at {}:{} — returning `{repl}` left all tests passing.",
+                                rel_path, line
+                            );
+                            if bool_none {
+                                hint.push_str(" Likely equivalent: this returns a bool and `None` is falsy like `False`.");
+                            }
+                            let impact = if bool_none {
+                                Impact::Low
+                            } else {
+                                Impact::Critical
+                            };
                             out.push(Mutant {
                                 id: 0,
                                 key: String::new(),
@@ -252,15 +286,12 @@ pub fn collect_mutants(
                                 start_byte: expr.start_byte(),
                                 end_byte: expr.end_byte(),
                                 kind: MutantKind::ReturnCorrupt,
-                                impact: Impact::Critical,
+                                impact,
                                 wrap_mode: WrapMode::Expr,
                                 original: format!("return {}", clean_snippet(expr_txt, 90)),
                                 replacement: repl.clone(),
                                 display_replacement: format!("return {repl}"),
-                                hint: format!(
-                                    "Assert the return value at {}:{} — returning `{repl}` left all tests passing.",
-                                    rel_path, line
-                                ),
+                                hint,
                             });
                         }
                     }
@@ -282,7 +313,15 @@ pub fn collect_mutants(
                             start_byte: node.start_byte(),
                             end_byte: node.end_byte(),
                             kind: MutantKind::CallDelete,
-                            impact: Impact::Critical,
+                            impact: call_node_delete_impact(
+                                expr,
+                                source,
+                                in_cleanup_block(
+                                    node,
+                                    &["finally_clause"],
+                                    &["function_definition", "lambda", "class_definition"],
+                                ),
+                            ),
                             wrap_mode: WrapMode::StmtSkip,
                             original: clean_snippet(orig, 110),
                             replacement: String::new(),
@@ -1370,6 +1409,94 @@ pub fn audit_hollow_tests_detailed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn call_impact(mutants: &[Mutant], needle: &str) -> Impact {
+        mutants
+            .iter()
+            .find(|m| m.kind == MutantKind::CallDelete && m.original.contains(needle))
+            .unwrap_or_else(|| panic!("no call-delete for {needle}: {mutants:#?}"))
+            .impact
+    }
+
+    #[test]
+    fn housekeeping_calls_and_bool_none_rank_low_business_calls_stay_critical() {
+        let src = r#"
+import time
+
+handle.close()
+
+def is_ready(x) -> bool:
+    def inner(key):
+        return cache.get(key)
+    return check_ready(x)
+
+def ratio_ok(a, b):
+    return a > b
+
+def maybe(x) -> Optional[bool]:
+    return check_ready(x)
+
+def lookup(key):
+    return cache.get(key)
+
+def work(self, rows, order, account):
+    try:
+        time.sleep(1)
+    finally:
+        rows.close()
+        def later():
+            order.close()
+    account.close()
+    self.metrics.inc()
+    self.logger.info("x")
+    sleep_until_ready_and_commit()
+    self.close_account(order)
+    self.db.save(order)
+"#;
+        let lines: BTreeSet<usize> = (1..=40).collect();
+        let m = collect_mutants("svc.py", src, &lines).unwrap();
+        assert_eq!(call_impact(&m, "time.sleep(1)"), Impact::Low);
+        assert_eq!(call_impact(&m, "self.metrics.inc()"), Impact::Low);
+        assert_eq!(call_impact(&m, "self.logger.info"), Impact::Low);
+        assert_eq!(call_impact(&m, "rows.close()"), Impact::Low, "in finally");
+        assert_eq!(call_impact(&m, "account.close()"), Impact::Critical);
+        assert_eq!(
+            call_impact(&m, "handle.close()"),
+            Impact::Critical,
+            "module level is not cleanup code"
+        );
+        assert_eq!(
+            call_impact(&m, "order.close()"),
+            Impact::Critical,
+            "a def inside finally is not cleanup code"
+        );
+        assert_eq!(
+            call_impact(&m, "sleep_until_ready_and_commit()"),
+            Impact::Critical
+        );
+        assert_eq!(call_impact(&m, "self.close_account"), Impact::Critical);
+        assert_eq!(call_impact(&m, "self.db.save(order)"), Impact::Critical);
+
+        let rets = |needle: &str| -> Vec<&Mutant> {
+            m.iter()
+                .filter(|x| x.kind == MutantKind::ReturnCorrupt && x.original.contains(needle))
+                .collect()
+        };
+        let ready = rets("check_ready(x)");
+        assert_eq!(ready.len(), 2);
+        assert!(ready.iter().all(|r| r.replacement == "None"));
+        assert_eq!(ready[0].impact, Impact::Low, "-> bool");
+        assert!(ready[0].hint.contains("Likely equivalent"));
+        assert_eq!(ready[1].impact, Impact::Critical, "-> Optional[bool]");
+        assert!(!ready[1].hint.contains("Likely equivalent"));
+        assert_eq!(rets("a > b")[0].impact, Impact::Low);
+        let gets = rets("cache.get(key)");
+        assert_eq!(gets.len(), 2);
+        assert!(
+            gets.iter().all(|g| g.impact == Impact::Critical),
+            "a nested def without -> bool keeps its rank"
+        );
+    }
 
     #[test]
     fn except_password_is_not_swallowed_and_direct_assert_frame_equal_passes() {

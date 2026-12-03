@@ -4230,3 +4230,378 @@ class T(unittest.TestCase):
     assert!(first.contains("test_noisy_then_wrong"), "{first}");
     assert!(stderr.contains("the-real-reason"), "stderr: {stderr}");
 }
+
+const CLAMP_PY: &str = "def clamp(x):\n    if x < 0:\n        return 0\n    if x > 10:\n        return 10\n    return x\n";
+const CLAMP_CHECK_PY: &str =
+    "import app\nassert app.clamp(-5) == 0\nassert app.clamp(5) == 5\nassert app.clamp(50) == 10\n";
+/// Test helper for `--cmd`: drops `__BC_PROBE` so the baseline reaches no instrumented site (the
+/// case the wrong-tree canary is for), optionally changes to `BC_TEST_CHDIR` first, then runs
+/// `python <args>` and exits with its code.
+const NO_PROBE_RUN_PY: &str = "import os, subprocess, sys\nos.environ.pop('__BC_PROBE', None)\nd = os.environ.get('BC_TEST_CHDIR')\nif d:\n    os.chdir(d)\nsys.exit(subprocess.call([sys.executable] + sys.argv[1:]))\n";
+const CANARY_WARNING: &str = "made unparseable in the tree brakecheck mutates";
+const NO_SITE_NOTE: &str = "--cmd baseline reached no instrumented site";
+
+fn py_bin() -> &'static str {
+    if cfg!(windows) { "python" } else { "python3" }
+}
+
+fn run_json_env(
+    root: &Path,
+    cache: &Path,
+    extra: &[&str],
+    env: &[(&str, &Path)],
+) -> (bool, serde_json::Value, String) {
+    let mut cmd = Command::cargo_bin("brakecheck").unwrap();
+    cmd.arg("-C")
+        .arg(root)
+        .args(["--files", "app.py"])
+        .args(extra)
+        .args(["--format", "json"])
+        .env("XDG_CACHE_HOME", cache)
+        .env("LOCALAPPDATA", cache);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let report = serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null);
+    (out.status.success(), report, stderr)
+}
+
+fn run_app_json(root: &Path, cache: &Path, extra: &[&str]) -> (bool, serde_json::Value, String) {
+    run_json_env(root, cache, extra, &[])
+}
+
+fn warnings_text(report: &serde_json::Value) -> String {
+    report["warnings"].to_string()
+}
+
+/// A `--cmd` that `cd`s to another tree tests unmutated code, so every mutant would survive
+/// silently. In a shadow copy the canary catches it: no mutant runs and the report says why. With
+/// `--in-place` there is no canary (it would have to break the user's files): brakecheck warns up
+/// front and runs the mutants, and the command never sees the real file changed except by the
+/// instrumentation itself.
+#[test]
+fn wrong_tree_cmd_is_caught_in_shadow_and_only_warned_in_place() {
+    let tmp = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for dir in [root, other.path()] {
+        std::fs::write(dir.join("app.py"), CLAMP_PY).unwrap();
+        std::fs::write(dir.join("check.py"), CLAMP_CHECK_PY).unwrap();
+    }
+    std::fs::write(root.join("run.py"), NO_PROBE_RUN_PY).unwrap();
+    // Records, on every run of the command, whether the real `app.py` parses and its mode.
+    let seen_log = other.path().join("seen.log");
+    std::fs::write(
+        other.path().join("look.py"),
+        format!(
+            "import os, runpy, stat, sys\np = {:?}\nst = os.stat(p)\nok = b'\\0' not in open(p, 'rb').read()\nopen({:?}, 'a').write('%s %o\\n' % (ok, stat.S_IMODE(st.st_mode)))\nrunpy.run_path('check.py')\n",
+            root.join("app.py").to_string_lossy(),
+            seen_log.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(root.join("app.py"), std::fs::Permissions::from_mode(0o640))
+            .unwrap();
+    }
+    let mode_of = |p: &Path| -> u32 {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(p).unwrap().permissions().mode() & 0o7777
+        }
+        #[cfg(not(unix))]
+        {
+            u32::from(std::fs::metadata(p).unwrap().permissions().readonly())
+        }
+    };
+    let mode_before = mode_of(&root.join("app.py"));
+    let cmd = format!("{} run.py look.py", py_bin());
+    let env = [("BC_TEST_CHDIR", other.path())];
+
+    let (_ok, report, stderr) =
+        run_json_env(root, cache.path(), &["--no-cache", "--cmd", &cmd], &env);
+    let warnings = warnings_text(&report);
+    assert!(
+        warnings.contains(CANARY_WARNING) && warnings.contains("app.py"),
+        "shadow: canary warning missing: {report} stderr={stderr}"
+    );
+    assert!(stderr.contains(NO_SITE_NOTE), "shadow: {stderr}");
+    assert_eq!(report["killed"], 0, "shadow: {report}");
+    let survivors = report["survivors"].as_array().unwrap();
+    assert!(!survivors.is_empty(), "shadow: {report}");
+    assert!(
+        survivors.iter().all(|s| s["covered"] == false),
+        "shadow: {report}"
+    );
+    // The baseline and the canary ran in `other`, no mutant did, and the real file was intact.
+    let seen = std::fs::read_to_string(&seen_log).unwrap();
+    assert_eq!(seen.lines().count(), 2, "shadow: {seen}");
+    assert!(
+        seen.lines().all(|l| l.starts_with("True ")),
+        "shadow: {seen}"
+    );
+
+    std::fs::remove_file(&seen_log).unwrap();
+    let (_ok, report, stderr) = run_json_env(
+        root,
+        cache.path(),
+        &["--no-cache", "--in-place", "--cmd", &cmd],
+        &env,
+    );
+    assert!(stderr.contains(NO_SITE_NOTE), "in place: {stderr}");
+    assert!(
+        !warnings_text(&report).contains(CANARY_WARNING),
+        "in place: {report}"
+    );
+    let survivors = report["survivors"].as_array().unwrap();
+    assert!(survivors.len() >= 3, "in place: mutants ran: {report}");
+    let seen = std::fs::read_to_string(&seen_log).unwrap();
+    assert_eq!(
+        seen.lines().count(),
+        1 + survivors.len(),
+        "in place: {seen}"
+    );
+    for line in seen.lines() {
+        assert!(
+            line.starts_with("True "),
+            "in place: app.py was broken: {seen}"
+        );
+        if cfg!(unix) {
+            assert_eq!(
+                line,
+                format!("True {mode_before:o}"),
+                "in place: mode changed: {seen}"
+            );
+        }
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(root.join("app.py")).unwrap(),
+        CLAMP_PY
+    );
+    assert_eq!(mode_of(&root.join("app.py")), mode_before);
+    assert!(!root.join(".brakecheck").exists());
+}
+
+/// The canary must not read a missing module as "the command ignores this file": a test that
+/// skips when `app` cannot be imported, or an older copy of `app` later on `PYTHONPATH`, would
+/// pass without `app.py` and turn real kills into "not covered". With `app.py` present but
+/// unparseable both fail, so the mutants run and are killed.
+#[test]
+fn canary_does_not_flag_import_fallbacks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let older = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(root.join("app.py"), CLAMP_PY).unwrap();
+    std::fs::write(root.join("run.py"), NO_PROBE_RUN_PY).unwrap();
+    std::fs::write(root.join("check.py"), CLAMP_CHECK_PY).unwrap();
+    std::fs::write(
+        root.join("tests/test_app.py"),
+        "import unittest\ntry:\n    import app\nexcept ImportError:\n    app = None\n\nclass T(unittest.TestCase):\n    @unittest.skipIf(app is None, 'app not importable')\n    def test_clamp(self):\n        self.assertEqual(app.clamp(-5), 0)\n        self.assertEqual(app.clamp(5), 5)\n        self.assertEqual(app.clamp(50), 10)\n\n    def test_other(self):\n        self.assertEqual(1 + 1, 2)\n",
+    )
+    .unwrap();
+    std::fs::write(older.path().join("app.py"), CLAMP_PY).unwrap();
+
+    let py = py_bin();
+    let skip_cmd = format!("{py} run.py -m unittest discover -s tests");
+    let path_cmd = format!("{py} run.py check.py");
+    for (label, cmd, env) in [
+        ("skip-if-missing", skip_cmd.as_str(), vec![]),
+        (
+            "older copy on PYTHONPATH",
+            path_cmd.as_str(),
+            vec![("PYTHONPATH", older.path())],
+        ),
+    ] {
+        let (ok, report, stderr) =
+            run_json_env(root, cache.path(), &["--no-cache", "--cmd", cmd], &env);
+        assert!(ok, "{label}: {report} stderr: {stderr}");
+        assert!(stderr.contains(NO_SITE_NOTE), "{label}: {stderr}");
+        assert!(
+            !warnings_text(&report).contains(CANARY_WARNING),
+            "{label}: {report}"
+        );
+        assert!(report["killed"].as_u64().unwrap() >= 3, "{label}: {report}");
+    }
+}
+
+/// An executable script under test keeps its mode through the canary, so it still runs for every
+/// mutant and the verdicts match a run without the canary: killed 3, survived 1 (x == 0 is never
+/// tested). Losing `+x` made every mutant "killed" and turned a failing gate into a pass.
+#[cfg(unix)]
+#[test]
+fn canary_keeps_executable_mode_and_verdicts() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let tool = "#!/usr/bin/env python3\nimport sys\ndef clamp(x):\n    if x < 0:\n        return 0\n    return x\nif __name__ == \"__main__\":\n    print(clamp(int(sys.argv[1])))\n";
+    std::fs::write(root.join("tool.py"), tool).unwrap();
+    std::fs::set_permissions(root.join("tool.py"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        root.join("check.py"),
+        "import subprocess\nassert subprocess.check_output([\"./tool.py\", \"-5\"]).strip() == b\"0\"\nassert subprocess.check_output([\"./tool.py\", \"5\"]).strip() == b\"5\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("run.py"), NO_PROBE_RUN_PY).unwrap();
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .arg("-C")
+        .arg(root)
+        .args(["--files", "tool.py", "--no-cache", "--fail-under", "100"])
+        .args(["--cmd", "python3 run.py check.py", "--format", "json"])
+        .env("XDG_CACHE_HOME", cache.path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(stderr.contains(NO_SITE_NOTE), "{stderr}");
+    assert_eq!(report["killed"], 3, "{report}");
+    assert_eq!(report["survived_count"], 1, "{report}");
+    assert!(!out.status.success(), "the 100% gate must fail: {report}");
+    assert_eq!(std::fs::read_to_string(root.join("tool.py")).unwrap(), tool);
+    assert_eq!(
+        std::fs::metadata(root.join("tool.py"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+}
+
+/// Editing a script that `--cmd` runs must invalidate cached verdicts.
+#[test]
+fn cache_key_covers_cmd_script_content() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let scripts = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("app.py"), CLAMP_PY).unwrap();
+    let helper = scripts.path().join("helper.py");
+    let prelude = "import os, sys\nsys.path.insert(0, os.getcwd())\nimport app\n";
+    std::fs::write(&helper, format!("{prelude}assert app.clamp(-5) == 0\n")).unwrap();
+    let cmd = format!("{} {}", py_bin(), helper.display());
+
+    let (_, first, stderr) = run_app_json(root, cache.path(), &["--cmd", &cmd]);
+    // `cache_hit` is omitted from the JSON when false.
+    assert!(first.is_object(), "stderr: {stderr}");
+    assert!(first.get("cache_hit").is_none(), "first run: {first}");
+    let (_, again, _) = run_app_json(root, cache.path(), &["--cmd", &cmd]);
+    assert_eq!(
+        again["cache_hit"], true,
+        "unchanged script should hit the cache"
+    );
+
+    std::fs::write(
+        &helper,
+        format!(
+            "{prelude}assert app.clamp(-5) == 0\nassert app.clamp(5) == 5\nassert app.clamp(50) == 10\n"
+        ),
+    )
+    .unwrap();
+    let (_, edited, stderr) = run_app_json(root, cache.path(), &["--cmd", &cmd]);
+    assert!(
+        edited.get("cache_hit").is_none(),
+        "edited script must not hit the cache: {edited} stderr: {stderr}"
+    );
+    assert!(
+        edited["killed"].as_u64().unwrap() > first["killed"].as_u64().unwrap(),
+        "edited script must produce new verdicts: first={first} edited={edited}"
+    );
+}
+
+/// A `--cmd` that writes a log must still hit the cache on its second run: the log is output,
+/// not code, and its content changes every run.
+#[test]
+fn cache_key_ignores_redirected_output_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("app.py"), CLAMP_PY).unwrap();
+    let log = logs.path().join("out.log");
+    let cmd = format!(
+        "{} -c \"import app; print(app.clamp(-5)); assert app.clamp(-5) == 0\" > {}",
+        py_bin(),
+        log.display()
+    );
+    let (_, first, stderr) = run_app_json(root, cache.path(), &["--cmd", &cmd]);
+    assert!(first.is_object(), "stderr: {stderr}");
+    assert!(first.get("cache_hit").is_none(), "first run: {first}");
+    assert!(log.exists(), "the command must write its log");
+    let (_, again, stderr) = run_app_json(root, cache.path(), &["--cmd", &cmd]);
+    assert_eq!(again["cache_hit"], true, "{again} stderr: {stderr}");
+}
+
+/// Ranking a mutant `low` must not change ids or keys: they are saved in key lists and scripts.
+/// Expected values are from brakecheck v0.5.0 on the same file (`--dry-run --max-mutants 0`).
+/// Lines 12 and 21 have a `return None` (low: the function returns a bool) on the same span as a
+/// boundary flip, and line 19 is a `close()` in a `finally` (low).
+#[test]
+fn low_rank_keeps_v050_ids_and_keys() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join("svc.py"),
+        "import time\nimport logging\n\nlog = logging.getLogger(__name__)\n\n\ndef is_ready(x) -> bool:\n    return check_ready(x)\n\n\ndef ok(a, b):\n    return a > b\n\n\ndef work(rows, a, b):\n    try:\n        time.sleep(a > b)\n    finally:\n        rows.close()\n    log.info(\"y\")\n    return a > b\n",
+    )
+    .unwrap();
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .arg("-C")
+        .arg(root)
+        .args(["--files", "svc.py", "--dry-run", "--max-mutants", "0"])
+        .args(["--format", "json"])
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let got: Vec<(u64, String)> = report["survivors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["id"].as_u64().unwrap(),
+                s["key"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let want: Vec<(u64, String)> = [
+        (1, "b7b40551"),
+        (2, "130fabab"),
+        (3, "1382933f"),
+        (4, "5f8dbfe2"),
+        (5, "f8383f27"),
+        (6, "83297f7d"),
+        (7, "3bd81db8"),
+        (8, "333ab5ee"),
+    ]
+    .iter()
+    .map(|(i, k)| (*i, k.to_string()))
+    .collect();
+    let mut got_sorted = got.clone();
+    got_sorted.sort();
+    assert_eq!(got_sorted, want, "{report}");
+    let impact = |id: u64| {
+        report["survivors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == id)
+            .unwrap()["impact"]
+            .clone()
+    };
+    for id in [1, 2, 4, 6, 7] {
+        assert_eq!(impact(id), "low", "id {id}: {report}");
+    }
+}

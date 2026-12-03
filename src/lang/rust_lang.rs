@@ -1,7 +1,7 @@
 use crate::hollow::{FileAuditResult, FindingKind, FindingSeverity, HollowFinding};
 use crate::lang::{
-    has_ancestor_kind, node_col, node_line, node_text, starts_on_changed_line,
-    touches_changed_lines,
+    call_node_delete_impact, has_ancestor_kind, node_col, node_line, node_text,
+    starts_on_changed_line, touches_changed_lines,
 };
 use crate::mutant::{Impact, LanguageId, Mutant, MutantKind, WrapMode, clean_snippet};
 use anyhow::{Context, Result};
@@ -416,7 +416,7 @@ pub fn collect_mutants(
                                 start_byte: node.start_byte(),
                                 end_byte: node.end_byte(),
                                 kind: MutantKind::CallDelete,
-                                impact: Impact::Critical,
+                                impact: call_node_delete_impact(expr, source, false),
                                 wrap_mode: WrapMode::StmtSkip,
                                 original: clean_snippet(orig, 110),
                                 replacement: String::new(),
@@ -1061,6 +1061,28 @@ pub fn audit_hollow_tests_detailed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rust_housekeeping_calls_rank_low_business_calls_critical() {
+        let src = "pub async fn work(db: &Db, conn: &mut Conn, v: &mut Vec<i32>) -> Result<(), E> {\n    std::thread::sleep(DELAY);\n    tokio::time::sleep(DELAY).await;\n    conn.close()?;\n    sleep_until_ready_and_commit(db);\n    db.save(v)?;\n    Ok(())\n}\n";
+        let lines: BTreeSet<usize> = (1..=20).collect();
+        let m = collect_mutants("src/lib.rs", src, &lines).unwrap();
+        let imp = |needle: &str| {
+            m.iter()
+                .find(|x| x.kind == MutantKind::CallDelete && x.original.contains(needle))
+                .unwrap_or_else(|| panic!("no call-delete for {needle}: {m:#?}"))
+                .impact
+        };
+        assert_eq!(imp("std::thread::sleep"), Impact::Low);
+        assert_eq!(imp("tokio::time::sleep"), Impact::Low);
+        assert_eq!(
+            imp("conn.close()"),
+            Impact::Critical,
+            "Rust has no finally or defer"
+        );
+        assert_eq!(imp("sleep_until_ready_and_commit(db)"), Impact::Critical);
+        assert_eq!(imp("db.save(v)"), Impact::Critical);
+    }
 
     #[test]
     fn collects_tail_returns_try_calls_and_skips_inactive_cfg_os() {

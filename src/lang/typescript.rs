@@ -1,7 +1,7 @@
 use crate::hollow::{FileAuditResult, FindingKind, FindingSeverity, HollowFinding};
 use crate::lang::{
-    has_ancestor_kind, node_col, node_line, node_text, starts_on_changed_line,
-    touches_changed_lines,
+    call_node_delete_impact, has_ancestor_kind, in_cleanup_block, node_col, node_line, node_text,
+    starts_on_changed_line, touches_changed_lines,
 };
 use crate::mutant::{Impact, LanguageId, Mutant, MutantKind, WrapMode, clean_snippet};
 use anyhow::{Context, Result};
@@ -509,7 +509,25 @@ pub fn collect_mutants(
                                 start_byte: node.start_byte(),
                                 end_byte: node.end_byte(),
                                 kind: MutantKind::CallDelete,
-                                impact: Impact::Critical,
+                                impact: call_node_delete_impact(
+                                    expr,
+                                    source,
+                                    in_cleanup_block(
+                                        node,
+                                        &["finally_clause"],
+                                        &[
+                                            "function_declaration",
+                                            "function_expression",
+                                            "function",
+                                            "generator_function",
+                                            "generator_function_declaration",
+                                            "arrow_function",
+                                            "method_definition",
+                                            "class_declaration",
+                                            "class",
+                                        ],
+                                    ),
+                                ),
                                 wrap_mode: WrapMode::StmtSkip,
                                 original: clean_snippet(orig, 110),
                                 replacement: String::new(),
@@ -1878,6 +1896,26 @@ pub fn audit_hollow_tests_detailed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ts_housekeeping_calls_rank_low_business_calls_critical() {
+        let src = "export async function work(db: Db, stream: Stream, conn: Conn, items: number[]) {\n  try {\n    await sleep(50);\n  } finally {\n    conn.close();\n  }\n  stream.close();\n  this.logger.info(items);\n  closeAccount(db);\n  await db.save(items);\n  chargeCard(items);\n}\n";
+        let lines: BTreeSet<usize> = (1..=20).collect();
+        let m = collect_mutants("src/work.ts", LanguageId::TypeScript, src, &lines).unwrap();
+        let imp = |needle: &str| {
+            m.iter()
+                .find(|x| x.kind == MutantKind::CallDelete && x.original.contains(needle))
+                .unwrap_or_else(|| panic!("no call-delete for {needle}"))
+                .impact
+        };
+        assert_eq!(imp("sleep(50)"), Impact::Low);
+        assert_eq!(imp("conn.close()"), Impact::Low, "in finally");
+        assert_eq!(imp("stream.close()"), Impact::Critical);
+        assert_eq!(imp("this.logger.info(items)"), Impact::Low);
+        assert_eq!(imp("closeAccount(db)"), Impact::Critical);
+        assert_eq!(imp("db.save(items)"), Impact::Critical);
+        assert_eq!(imp("chargeCard(items)"), Impact::Critical);
+    }
 
     #[test]
     fn expect_element_and_poll_count_while_expect_type_of_is_not_runtime_assertion() {

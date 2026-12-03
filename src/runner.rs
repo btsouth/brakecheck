@@ -123,6 +123,15 @@ fn rebase_env_list(
 }
 
 impl ExecPlan {
+    pub fn is_custom_cmd(&self) -> bool {
+        match self {
+            Self::Shell { is_custom_cmd, .. } | Self::ShellChain { is_custom_cmd, .. } => {
+                *is_custom_cmd
+            }
+            Self::PrebuiltBinaries { .. } => false,
+        }
+    }
+
     pub fn label(&self) -> &str {
         match self {
             Self::Shell { label, .. } => label,
@@ -777,7 +786,7 @@ struct JsTestScriptHints {
     uses_custom_wrapper_or_chain: bool,
 }
 
-fn split_simple_shell_tokens(s: &str) -> Vec<String> {
+pub(crate) fn split_simple_shell_tokens(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
@@ -2551,6 +2560,120 @@ fn recheck_warnings(
     warnings
 }
 
+/// Bytes no supported language can parse: a NUL byte (Python refuses it outright) and unbalanced
+/// brackets, quotes and a block comment for JS/TS, Go and Rust.
+const CANARY_BYTES: &[u8] = b"\0 brakecheck canary ((( [[[ {{{ \" ' ` /* \0\n";
+
+/// Overwrite an existing file's content without replacing the file: open for write and truncate,
+/// so its mode, inode and any symlink to it stay as they are.
+fn overwrite_file_content(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)?;
+    f.write_all(bytes)?;
+    f.flush()
+}
+
+/// The canary could not put a file's content back. The run must stop: the tree it would go on
+/// testing is broken.
+#[derive(Debug)]
+pub struct CanaryRestoreError(String);
+
+impl std::fmt::Display for CanaryRestoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "could not restore files after the --cmd canary: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for CanaryRestoreError {}
+
+/// Writes the saved content back into each file the canary broke. `restore` reports failures;
+/// `Drop` (reached only on a panic) restores what is left and prints any failure.
+struct CanaryRestore(Vec<(PathBuf, Vec<u8>)>);
+
+impl CanaryRestore {
+    fn restore(&mut self) -> Result<()> {
+        let mut failed = Vec::new();
+        for (path, bytes) in self.0.drain(..) {
+            if let Err(err) = overwrite_file_content(&path, &bytes) {
+                failed.push(format!("{}: {err}", path.display()));
+            }
+        }
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(CanaryRestoreError(failed.join("; ")).into())
+        }
+    }
+}
+
+impl Drop for CanaryRestore {
+    fn drop(&mut self) {
+        if let Err(err) = self.restore() {
+            eprintln!("brakecheck: error: {err:#}");
+        }
+    }
+}
+
+/// The files the canary may break, with their current content, or `None` when any of them is not
+/// a regular file that really lives inside the shadow copy. The copy links dependency folders
+/// (`node_modules`, `.venv`, `venv` at any depth) back to the real ones, so a path under
+/// `shadow_root` can be the user's own file; the canary must never write there.
+fn canary_targets(shadow_root: &Path, files: &BTreeSet<String>) -> Option<Vec<(PathBuf, Vec<u8>)>> {
+    let real_root = std::fs::canonicalize(shadow_root).ok()?;
+    let mut saved = Vec::with_capacity(files.len());
+    for rel in files {
+        let full = shadow_root.join(rel);
+        let is_regular = std::fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_file());
+        let inside = std::fs::canonicalize(&full).is_ok_and(|real| real.starts_with(&real_root));
+        if !is_regular || !inside {
+            return None;
+        }
+        saved.push((full.clone(), std::fs::read(&full).ok()?));
+    }
+    Some(saved)
+}
+
+/// Wrong-tree canary for a custom `--cmd` whose baseline reached no instrumented site. Runs only
+/// in an isolated shadow copy (`shadow_root`), never on the user's tree. It overwrites each
+/// mutated file there with bytes that cannot parse, runs the command once and writes the
+/// instrumented content back. Returns the files when the command still passed (its result cannot
+/// depend on them, so no mutant in them can be killed), and an empty set when it failed or the
+/// canary could not run.
+fn cmd_ignores_mutated_files(
+    plan: &ExecPlan,
+    shadow_root: &Path,
+    mutants: &[Mutant],
+    timeout: Duration,
+) -> Result<BTreeSet<String>> {
+    let files: BTreeSet<String> = mutants.iter().map(|m| m.file.clone()).collect();
+    let Some(saved) = canary_targets(shadow_root, &files) else {
+        return Ok(BTreeSet::new());
+    };
+    let mut restore = CanaryRestore(Vec::with_capacity(saved.len()));
+    for (full, bytes) in saved {
+        let broke = overwrite_file_content(&full, CANARY_BYTES);
+        restore.0.push((full, bytes));
+        if broke.is_err() {
+            restore.restore()?;
+            return Ok(BTreeSet::new());
+        }
+    }
+    let (status, _ms, _out) = execute_plan(plan, None, timeout);
+    restore.restore()?;
+    Ok(if status == MutantStatus::Survived {
+        files
+    } else {
+        BTreeSet::new()
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_mutants(
     plan: &ExecPlan,
@@ -2560,6 +2683,7 @@ pub fn run_mutants(
     timeout_factor: f64,
     min_timeout_ms: u64,
     baseline_timeout_secs: u64,
+    shadow_root: Option<&Path>,
 ) -> Result<(u64, Vec<MutantOutcome>, Vec<String>)> {
     let probe_tmp = RegisteredTempFile::new();
     let probe_path = probe_tmp.as_ref().map(|f| f.path());
@@ -2632,6 +2756,26 @@ pub fn run_mutants(
     }
 
     let reached_ids = probe_path.map(read_probe_reached_ids).unwrap_or_default();
+    let custom_cmd_reached_nothing = reached_ids.is_empty() && plan.is_custom_cmd();
+    let mut ignored_files = BTreeSet::new();
+    if custom_cmd_reached_nothing {
+        eprintln!(
+            "brakecheck: warning: the --cmd baseline reached no instrumented site; its tests may not load the changed files, or it may test another tree (for example a script that `cd`s elsewhere)"
+        );
+        if let Some(root) = shadow_root {
+            ignored_files = cmd_ignores_mutated_files(
+                plan,
+                root,
+                mutants,
+                Duration::from_secs(baseline_timeout_secs.max(5)),
+            )?;
+            if !ignored_files.is_empty() {
+                eprintln!(
+                    "brakecheck: warning: --cmd still passed with the changed files made unparseable; their mutants are reported as not covered and are not run"
+                );
+            }
+        }
+    }
     let has_browser_e2e = plan.has_browser_e2e();
     // Skip an unreached mutant ONLY if at least one site in the SAME file was reached during
     // baseline (proving that file executes in a probe-capable runtime, avoiding false skips in
@@ -2645,9 +2789,10 @@ pub fn run_mutants(
     let mut outcomes = Vec::with_capacity(mutants.len());
     let mut to_execute: Vec<&Mutant> = Vec::new();
     for m in mutants {
-        if !has_browser_e2e
-            && reached_files.contains(m.file.as_str())
-            && !reached_ids.contains(&m.id)
+        if ignored_files.contains(&m.file)
+            || (!has_browser_e2e
+                && reached_files.contains(m.file.as_str())
+                && !reached_ids.contains(&m.id))
         {
             let mut o = MutantOutcome::new(m, MutantStatus::Survived, 0);
             o.covered = Some(false);
@@ -2759,7 +2904,13 @@ pub fn run_mutants(
 
     let all_survived =
         !outcomes.is_empty() && outcomes.iter().all(|o| o.status == MutantStatus::Survived);
-    if reached_ids.is_empty() && all_survived {
+    if !ignored_files.is_empty() {
+        let names: Vec<&str> = ignored_files.iter().map(String::as_str).collect();
+        warnings.push(format!(
+            "--cmd still passed with {} made unparseable in the tree brakecheck mutates, so no mutant there can be killed and none was run. Either its tests do not load these files, or it runs another tree (for example a script that `cd`s elsewhere).",
+            names.join(", ")
+        ));
+    } else if reached_ids.is_empty() && all_survived {
         warnings.push(
             "0 mutant sites were reached during baseline — changed code may not be covered by tests, or the test runtime (browser/edge/container) did not receive __BC_M."
                 .to_string(),
@@ -2777,6 +2928,72 @@ pub fn detect_primary_family(mutants: &[Mutant]) -> Option<LanguageId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn canary_never_targets_a_file_reached_through_a_linked_folder() {
+        // The shadow copy links a folder named `venv` back to the real one, as it does for any
+        // `venv`, `.venv` or `node_modules` folder. A source file under it is the user's file.
+        let real = tempfile::tempdir().unwrap();
+        let shadow = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(real.path().join("pkg/venv")).unwrap();
+        std::fs::write(real.path().join("pkg/venv/core.py"), "x = 1\n").unwrap();
+        std::fs::create_dir_all(shadow.path().join("pkg")).unwrap();
+        std::os::unix::fs::symlink(real.path().join("pkg/venv"), shadow.path().join("pkg/venv"))
+            .unwrap();
+        std::fs::write(shadow.path().join("pkg/app.py"), "y = 2\n").unwrap();
+
+        let own: BTreeSet<String> = ["pkg/app.py".to_string()].into();
+        let saved = canary_targets(shadow.path(), &own).expect("a file of the copy itself");
+        assert_eq!(
+            saved,
+            [(shadow.path().join("pkg/app.py"), b"y = 2\n".to_vec())]
+        );
+
+        // One file outside the copy is enough to call the canary off for the whole group.
+        let mixed: BTreeSet<String> =
+            ["pkg/app.py".to_string(), "pkg/venv/core.py".to_string()].into();
+        assert!(canary_targets(shadow.path(), &mixed).is_none());
+        // A symlinked file and a missing file are refused as before.
+        std::os::unix::fs::symlink(
+            real.path().join("pkg/venv/core.py"),
+            shadow.path().join("pkg/link.py"),
+        )
+        .unwrap();
+        for rel in ["pkg/link.py", "pkg/gone.py"] {
+            let one: BTreeSet<String> = [rel.to_string()].into();
+            assert!(canary_targets(shadow.path(), &one).is_none(), "{rel}");
+        }
+    }
+
+    #[test]
+    fn canary_restore_keeps_mode_and_reports_a_failed_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("app.py");
+        std::fs::write(&file, "x = 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o751)).unwrap();
+        }
+        overwrite_file_content(&file, CANARY_BYTES).unwrap();
+        let mut ok = CanaryRestore(vec![(file.clone(), b"x = 1\n".to_vec())]);
+        ok.restore().unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"x = 1\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o751);
+        }
+
+        // A file that is gone is not recreated, and the failure is an error the run stops on.
+        let gone = tmp.path().join("gone.py");
+        let mut bad = CanaryRestore(vec![(gone.clone(), b"y\n".to_vec())]);
+        let err = bad.restore().unwrap_err();
+        assert!(err.is::<CanaryRestoreError>(), "{err:#}");
+        assert!(!gone.exists());
+    }
 
     #[test]
     fn mixed_monorepo_jest_package_keeps_jest_even_when_root_has_vitest() {
