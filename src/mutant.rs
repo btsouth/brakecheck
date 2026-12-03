@@ -191,6 +191,45 @@ pub struct MutantOutcome {
     /// Nearest matching test file for this source file, if discovered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nearest_test: Option<String>,
+    /// The test that failed with this mutant active, as the runner printed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_test: Option<String>,
+    /// First failure line of the run that killed this mutant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_line: Option<String>,
+    /// Set on kills from a parallel run: `true` when the failure was reproduced with nothing
+    /// else running, `false` when the kill was accepted from the parallel run alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed: Option<bool>,
+    /// Set on a survivor that failed once while other mutants were running and then passed
+    /// when rerun alone: the failure that did not reproduce.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreproduced_failure: Option<String>,
+}
+
+impl MutantOutcome {
+    pub fn new(m: &Mutant, status: MutantStatus, duration_ms: u64) -> Self {
+        Self {
+            id: m.id,
+            key: m.key.clone(),
+            file: m.file.clone(),
+            line: m.line,
+            column: m.column,
+            kind: m.kind,
+            impact: m.impact,
+            original: m.original.clone(),
+            replacement: m.display_replacement.clone(),
+            hint: m.hint.clone(),
+            status,
+            duration_ms,
+            covered: None,
+            nearest_test: None,
+            failed_test: None,
+            failure_line: None,
+            confirmed: None,
+            unreproduced_failure: None,
+        }
+    }
 }
 
 pub fn clean_snippet(raw: &str, max_chars: usize) -> String {

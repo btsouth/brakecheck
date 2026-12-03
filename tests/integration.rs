@@ -3724,3 +3724,509 @@ fn files_with_quoted_names_are_mutated_and_audited() {
         "report: {report}"
     );
 }
+
+/// A suite that is only safe to run one copy at a time: `test_a` takes a lock outside the tree
+/// (the way real suites share a port, a database or a fixed temp path) and holds it for a
+/// moment. `test_b` is the only test that looks at the code under mutation.
+fn write_python_suite_with_a_shared_lock(root: &Path) {
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(root.join("pkg/__init__.py"), "").unwrap();
+    std::fs::write(root.join("pkg/calc.py"), "def f(x):\n    return x\n").unwrap();
+    std::fs::write(
+        root.join("tests/test_calc.py"),
+        "\
+import os, time, unittest
+from pkg.calc import f
+
+class T(unittest.TestCase):
+    def test_a_takes_the_shared_lock(self):
+        lock = os.path.join(os.environ['BC_TEST_SHARED_DIR'], 'lock')
+        os.mkdir(lock)
+        try:
+            time.sleep(1.0)
+        finally:
+            os.rmdir(lock)
+
+    def test_b_negative_is_clamped(self):
+        f(500)  # reaches the upper guard without checking it, so its mutants run and survive
+        self.assertEqual(f(-5), -1)
+",
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    std::fs::write(
+        root.join("pkg/calc.py"),
+        "\
+def f(x):
+    if x < 0:
+        return -1
+    if x > 100:
+        return 100
+    return x
+",
+    )
+    .unwrap();
+}
+
+fn run_json(root: &Path, shared: &Path, extra: &[&str]) -> (serde_json::Value, String) {
+    let mut args = vec![
+        "-C",
+        root.to_str().unwrap(),
+        "--uncommitted",
+        "--no-cache",
+        "--no-hollow",
+        "--format",
+        "json",
+    ];
+    args.extend_from_slice(extra);
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .env("BC_TEST_SHARED_DIR", shared)
+        .args(&args)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "stderr: {stderr}");
+    (serde_json::from_slice(&out.stdout).unwrap(), stderr)
+}
+
+fn keys_of(list: &serde_json::Value) -> Vec<String> {
+    let mut keys: Vec<String> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["key"].as_str().unwrap().to_string())
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// The false-kill bug: with several mutants running at once, a failure caused by the other
+/// copies of the suite was recorded as a kill for whichever mutant was active. A parallel run
+/// must now give the verdicts a serial run gives, and say what it retracted.
+fn parallel_run_matches_serial_run(extra: &[&str], real_kill_names_test_b: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let shared = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    write_python_suite_with_a_shared_lock(&root);
+
+    let mut serial_args = vec!["--workers", "1"];
+    serial_args.extend_from_slice(extra);
+    let (serial, _) = run_json(&root, &shared, &serial_args);
+    let mut parallel_args = vec!["--workers", "4"];
+    parallel_args.extend_from_slice(extra);
+    let (parallel, _) = run_json(&root, &shared, &parallel_args);
+
+    // The serial run is the reference: only the `x < 0` guard is tested.
+    let serial_killed = keys_of(&serial["killed_mutants"]);
+    let serial_survived = keys_of(&serial["survivors"]);
+    assert!(!serial_killed.is_empty(), "serial: {serial}");
+    assert!(!serial_survived.is_empty(), "serial: {serial}");
+    assert_eq!(
+        serial["killed"].as_u64().unwrap() as usize,
+        serial_killed.len()
+    );
+    for k in serial["killed_mutants"].as_array().unwrap() {
+        assert!(k["line"].as_u64().unwrap() <= 3, "serial: {serial}");
+        assert!(k.get("confirmed").is_none(), "serial: {serial}");
+        assert!(k["failure_line"].is_string(), "serial: {serial}");
+        if real_kill_names_test_b {
+            let test = k["failed_test"].as_str().unwrap();
+            assert!(test.contains("test_b_negative_is_clamped"), "{test}");
+        }
+    }
+
+    assert_eq!(
+        keys_of(&parallel["killed_mutants"]),
+        serial_killed,
+        "parallel: {parallel}"
+    );
+    assert_eq!(
+        keys_of(&parallel["survivors"]),
+        serial_survived,
+        "parallel: {parallel}"
+    );
+    assert_eq!(parallel["killed"], serial["killed"]);
+    assert_eq!(parallel["score_pct"], serial["score_pct"]);
+    // Every kill that survived the recheck failed again with nothing else running.
+    for k in parallel["killed_mutants"].as_array().unwrap() {
+        assert_eq!(k["confirmed"], true, "parallel: {parallel}");
+        assert!(k["failure_line"].is_string(), "parallel: {parallel}");
+        if real_kill_names_test_b {
+            let test = k["failed_test"].as_str().unwrap();
+            assert!(test.contains("test_b_negative_is_clamped"), "{test}");
+        }
+    }
+    // The lock collision did happen, was retracted, and is on the record.
+    let retracted: Vec<&serde_json::Value> = parallel["survivors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s.get("unreproduced_failure").is_some())
+        .collect();
+    assert!(!retracted.is_empty(), "parallel: {parallel}");
+    assert!(
+        parallel["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("passed when rerun alone")),
+        "parallel: {parallel}"
+    );
+}
+
+#[test]
+fn kills_seen_only_while_mutants_run_in_parallel_are_retracted() {
+    // Built-in Python runner: pytest where installed (each kill is rechecked by rerunning the
+    // failing test alone), unittest otherwise (the whole suite is rerun alone).
+    parallel_run_matches_serial_run(&[], true);
+}
+
+#[test]
+fn kills_seen_only_while_mutants_run_in_parallel_are_retracted_for_a_custom_command() {
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    let cmd = format!("{py} -m unittest discover -f -s tests");
+    parallel_run_matches_serial_run(&["--cmd", &cmd], true);
+}
+
+#[test]
+fn go_kills_seen_only_while_mutants_run_in_parallel_are_retracted() {
+    let has_go = StdCmd::new("go")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_go {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let shared = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(root.join("go.mod"), "module example.com/demo\n\ngo 1.21\n").unwrap();
+    std::fs::write(
+        root.join("calc.go"),
+        "package demo\n\nfunc Clamp(x int) int {\n\treturn x\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("calc_test.go"),
+        "\
+package demo
+
+import (
+\t\"os\"
+\t\"path/filepath\"
+\t\"testing\"
+\t\"time\"
+)
+
+func TestASharedLock(t *testing.T) {
+\tlock := filepath.Join(os.Getenv(\"BC_TEST_SHARED_DIR\"), \"lock\")
+\tif err := os.Mkdir(lock, 0o755); err != nil {
+\t\tt.Fatalf(\"lock is held: %v\", err)
+\t}
+\tdefer os.Remove(lock)
+\ttime.Sleep(time.Second)
+}
+
+func TestBNegativeIsClamped(t *testing.T) {
+\t_ = Clamp(500) // reaches the upper guard without checking it
+\tif got := Clamp(-5); got != 0 {
+\t\tt.Fatalf(\"got %d, want 0\", got)
+\t}
+}
+",
+    )
+    .unwrap();
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "init"]);
+    std::fs::write(
+        root.join("calc.go"),
+        "\
+package demo
+
+func Clamp(x int) int {
+\tif x < 0 {
+\t\treturn 0
+\t}
+\tif x > 100 {
+\t\treturn 100
+\t}
+\treturn x
+}
+",
+    )
+    .unwrap();
+    // The baseline itself must hold: `Clamp(-5)` is 0 only after the change above.
+    let (serial, _) = run_json(&root, &shared, &["--workers", "1"]);
+    let (parallel, _) = run_json(&root, &shared, &["--workers", "4"]);
+    assert!(
+        serial["runner"].as_str().unwrap().contains("compiled once"),
+        "serial: {serial}"
+    );
+    let serial_killed = keys_of(&serial["killed_mutants"]);
+    assert!(!serial_killed.is_empty(), "serial: {serial}");
+    assert!(
+        !keys_of(&serial["survivors"]).is_empty(),
+        "serial: {serial}"
+    );
+    assert_eq!(
+        keys_of(&parallel["killed_mutants"]),
+        serial_killed,
+        "parallel: {parallel}"
+    );
+    assert_eq!(
+        keys_of(&parallel["survivors"]),
+        keys_of(&serial["survivors"]),
+        "parallel: {parallel}"
+    );
+    for k in parallel["killed_mutants"].as_array().unwrap() {
+        assert_eq!(k["confirmed"], true, "parallel: {parallel}");
+        assert_eq!(
+            k["failed_test"], "TestBNegativeIsClamped",
+            "parallel: {parallel}"
+        );
+        assert!(
+            k["failure_line"].as_str().unwrap().contains("want 0"),
+            "parallel: {parallel}"
+        );
+    }
+    assert!(
+        parallel["survivors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["unreproduced_failure"]
+                .as_str()
+                .is_some_and(|f| f.contains("TestASharedLock"))),
+        "parallel: {parallel}"
+    );
+}
+
+#[test]
+fn the_search_for_unviable_mutants_is_announced_and_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join("app.py"),
+        "def f(x):\n    if x < 0:\n        return 0\n    return x\n",
+    )
+    .unwrap();
+    // Fails whenever any mutant is compiled in, passes on the clean tree.
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    let cmd =
+        format!("{py} -c \"import sys; sys.exit(1 if '__BC_M' in open('app.py').read() else 0)\"");
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "app.py",
+            "--in-place",
+            "--no-cache",
+            "--no-hollow",
+            "--workers",
+            "4",
+            "--cmd",
+            &cmd,
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("one test run at a time"),
+        "stderr: {stderr}"
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let unviable = report["unviable"].as_u64().unwrap();
+    assert!(unviable > 0, "report: {report}");
+    let wanted = format!("{unviable} of {unviable} mutant(s) break the build or the suite");
+    assert!(
+        report["warnings"].as_array().unwrap().iter().any(|w| {
+            let w = w.as_str().unwrap();
+            w.contains(&wanted) && w.contains("serial runs of the test command")
+        }),
+        "report: {report}"
+    );
+}
+
+#[test]
+fn a_failed_test_that_leaves_something_behind_stops_the_run() {
+    // The check takes a lock directory next to itself and only removes it when every assert
+    // passed. The first real kill leaves the lock, so every run after it fails whatever the
+    // mutant does. v0.5.0 reported all of those as kills.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join("app.py"),
+        "def f(x):\n    if x < 0:\n        return 0\n    if x > 100:\n        return 100\n    return x\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("check.py"),
+        "\
+import os
+from app import f
+
+lock = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'work.lock')
+os.mkdir(lock)
+assert f(-5) == 0
+assert f(500) == 100
+os.rmdir(lock)
+",
+    )
+    .unwrap();
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    let cmd = format!("{py} check.py");
+    for workers in ["1", "4"] {
+        let out = Command::cargo_bin("brakecheck")
+            .unwrap()
+            .args([
+                "-C",
+                root.to_str().unwrap(),
+                "--files",
+                "app.py",
+                "--no-cache",
+                "--no-hollow",
+                "--workers",
+                workers,
+                "--cmd",
+                &cmd,
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "-j {workers}: {stderr}");
+        assert!(
+            stderr.contains("baseline tests failed after the mutants ran")
+                && stderr.contains("work.lock"),
+            "-j {workers}: {stderr}"
+        );
+        // It is not a failing baseline: no search for unviable mutants, no advice to go in place.
+        assert!(
+            !stderr.contains("one test run at a time") && !stderr.contains("--in-place"),
+            "-j {workers}: {stderr}"
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "-j {workers}: no report for a run that cannot be trusted"
+        );
+        assert!(
+            !root.join("work.lock").exists(),
+            "the real tree is untouched"
+        );
+    }
+}
+
+#[test]
+fn a_baseline_that_fails_once_and_then_passes_is_called_flaky() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join("app.py"),
+        "def f(x):\n    if x < 0:\n        return 0\n    return x\n",
+    )
+    .unwrap();
+    // Fails the first time it runs (the baseline with every mutant compiled in), never again.
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    let cmd = format!(
+        "{py} -c \"import os, sys; first = not os.path.exists('ran-once'); open('ran-once', 'w').close(); sys.exit(1 if first else 0)\""
+    );
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "app.py",
+            "--in-place",
+            "--no-cache",
+            "--no-hollow",
+            "--cmd",
+            &cmd,
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+    assert_eq!(report["unviable"], 0, "report: {report}");
+    assert!(report["tested"].as_u64().unwrap() > 0, "report: {report}");
+    let warnings = report["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| {
+            let w = w.as_str().unwrap();
+            w.contains("passed when run again") && w.contains("flaky")
+        }),
+        "report: {report}"
+    );
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("break the build or the suite")),
+        "report: {report}"
+    );
+}
+
+#[test]
+fn a_failing_baseline_names_the_first_failing_test_even_after_noisy_output() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(
+        root.join("app.py"),
+        "def f(x):\n    if x < 0:\n        return 0\n    return x\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/test_app.py"),
+        "\
+import sys, unittest
+
+class T(unittest.TestCase):
+    def test_noisy_then_wrong(self):
+        sys.stdout.write('x' * 400000 + '\\n')
+        sys.stdout.flush()
+        self.assertEqual(1, 2, 'the-real-reason')
+",
+    )
+    .unwrap();
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--files",
+            "app.py",
+            "--no-cache",
+            "--no-hollow",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("baseline tests failed before mutating"),
+        "stderr: {stderr}"
+    );
+    let first = stderr
+        .lines()
+        .find(|l| l.contains("first failure: "))
+        .unwrap_or_else(|| panic!("no first failure line in: {stderr}"));
+    assert!(first.contains("test_noisy_then_wrong"), "{first}");
+    assert!(stderr.contains("the-real-reason"), "stderr: {stderr}");
+}

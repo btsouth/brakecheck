@@ -34,6 +34,10 @@ pub struct RunReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     pub survivors: Vec<MutantOutcome>,
+    /// Every killed or timed-out mutant, with the test that failed and its first failure line,
+    /// so a kill can be checked by hand and two runs can be compared.
+    #[serde(default)]
+    pub killed_mutants: Vec<MutantOutcome>,
     pub hollow_findings: Vec<HollowFinding>,
 }
 
@@ -93,9 +97,12 @@ impl RunReport {
             .iter()
             .filter(|o| o.status == MutantStatus::Timeout)
             .count();
-        let survivors: Vec<MutantOutcome> = outcomes
+        let (survivors, rest): (Vec<MutantOutcome>, Vec<MutantOutcome>) = outcomes
             .into_iter()
-            .filter(|o| o.status == MutantStatus::Survived)
+            .partition(|o| o.status == MutantStatus::Survived);
+        let killed_mutants: Vec<MutantOutcome> = rest
+            .into_iter()
+            .filter(|o| matches!(o.status, MutantStatus::Killed | MutantStatus::Timeout))
             .collect();
         let survived_count = survivors.len();
         let uncovered_count = survivors
@@ -168,6 +175,7 @@ impl RunReport {
             cache_hit,
             warnings,
             survivors,
+            killed_mutants,
             hollow_findings,
         }
     }

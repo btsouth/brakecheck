@@ -1003,6 +1003,38 @@ fn save_cached_run(fp: &str, entry: &CachedRun) {
     }
 }
 
+/// Build one plan per parallel worker, each on its own copy of the instrumented tree. A copy that
+/// cannot be made is never used; the run continues with the workers it has and says so.
+fn isolated_worker_plans(
+    plan: &runner::ExecPlan,
+    work_dir: &Path,
+    needed_top_dirs: &BTreeSet<String>,
+    worker_slots: usize,
+    worker_tmps: &mut Vec<ShadowWorkspace>,
+    warnings: &mut Vec<String>,
+) -> Vec<runner::ExecPlan> {
+    let mut plans = Vec::with_capacity(worker_slots);
+    plans.push(plan.clone());
+    for _ in 1..worker_slots {
+        match prepare_isolated_copy(work_dir, needed_top_dirs) {
+            Ok((wtmp, wdir, _)) => {
+                plans.push(plan.rebased(work_dir, &wdir));
+                worker_tmps.push(wtmp);
+            }
+            Err(err) => {
+                let msg = format!(
+                    "asked for {worker_slots} parallel workers but only {} are running: a worker's copy of the tree could not be made ({err:#})",
+                    plans.len()
+                );
+                eprintln!("brakecheck: warning: {msg}");
+                warnings.push(msg);
+                break;
+            }
+        }
+    }
+    plans
+}
+
 /// Binary-search quarantine for compile/type-broken mutants:
 /// If a group's schemata fails to compile or fails baseline while uninstrumented code passes,
 /// recursively bisect to isolate and mark only the bad mutant(s) as `CompileError` (unviable).
@@ -1016,11 +1048,13 @@ fn bisect_viable_mutants(
     opts: &RunOptions,
     unviable: &mut Vec<Mutant>,
     viable: &mut Vec<Mutant>,
+    test_runs: &mut usize,
 ) -> Result<()> {
     if mutants.is_empty() {
         return Ok(());
     }
 
+    *test_runs += 1;
     let try_subset = |subset: &[Mutant]| -> Result<bool> {
         let mut g = schemata::apply_in_place(work_dir, subset)?;
         let ok = match runner::prepare_plan_for_group(
@@ -1066,6 +1100,7 @@ fn bisect_viable_mutants(
         opts,
         unviable,
         viable,
+        test_runs,
     )?;
     bisect_viable_mutants(
         orig_repo_dir,
@@ -1076,6 +1111,7 @@ fn bisect_viable_mutants(
         opts,
         unviable,
         viable,
+        test_runs,
     )?;
     Ok(())
 }
@@ -1221,22 +1257,9 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             .into_iter()
             .map(|m| {
                 let nt = find_nearest_test(&opts.repo_dir, &m.file);
-                MutantOutcome {
-                    id: m.id,
-                    key: m.key,
-                    file: m.file,
-                    line: m.line,
-                    column: m.column,
-                    kind: m.kind,
-                    impact: m.impact,
-                    original: m.original,
-                    replacement: m.display_replacement,
-                    hint: m.hint,
-                    status: MutantStatus::Survived,
-                    duration_ms: 0,
-                    covered: None,
-                    nearest_test: nt,
-                }
+                let mut o = MutantOutcome::new(&m, MutantStatus::Survived, 0);
+                o.nearest_test = nt;
+                o
             })
             .collect();
         return Ok(RunReport::build(ReportInput {
@@ -1402,23 +1425,21 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             let label = plan.label().to_string();
             let worker_slots = effective_workers.min(group_mutants.len()).max(1);
             let mut _worker_tmps: Vec<ShadowWorkspace> = Vec::new();
+            let mut copy_warnings = Vec::new();
             let worker_plans =
                 if can_per_worker_isolate && worker_slots > 1 && !plan.has_browser_e2e() {
-                    let mut v = Vec::with_capacity(worker_slots);
-                    v.push(plan.clone());
-                    for _ in 1..worker_slots {
-                        if let Ok((wtmp, wdir, _)) =
-                            prepare_isolated_copy(&work_dir, &needed_top_dirs)
-                        {
-                            v.push(plan.rebased(&work_dir, &wdir));
-                            _worker_tmps.push(wtmp);
-                        }
-                    }
-                    Some(v)
+                    Some(isolated_worker_plans(
+                        &plan,
+                        &work_dir,
+                        &needed_top_dirs,
+                        worker_slots,
+                        &mut _worker_tmps,
+                        &mut copy_warnings,
+                    ))
                 } else {
                     None
                 };
-            let res = runner::run_mutants(
+            let (base_ms, outcomes, mut warnings) = runner::run_mutants(
                 &plan,
                 worker_plans,
                 &group_mutants,
@@ -1427,7 +1448,8 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                 opts.min_timeout_ms,
                 opts.baseline_timeout_secs,
             )?;
-            Ok((label, res))
+            copy_warnings.append(&mut warnings);
+            Ok((label, (base_ms, outcomes, copy_warnings)))
         });
         guard.restore_now()?;
 
@@ -1438,6 +1460,8 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                 all_outcomes.append(&mut outcomes);
                 all_warnings.append(&mut warnings);
             }
+            // Not a failing baseline: the suite broke during the run. Nothing below applies.
+            Err(broken) if broken.is::<runner::SuiteBrokenError>() => return Err(broken),
             Err(first_err) => {
                 // Check if the UNINSTRUMENTED baseline actually passes.
                 let clean_plan = runner::prepare_plan_for_group(
@@ -1492,6 +1516,14 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                 }
 
                 // Uninstrumented passes -> bisect to quarantine only the offending mutant(s)!
+                // Each step of the search is one full run of the test command, one at a time,
+                // whatever `-j` says. On a slow suite that is most of the wall time, so say so.
+                eprintln!(
+                    "brakecheck: note: the tests fail with all {} mutants compiled in and pass without them; searching for the mutant(s) that break the build or the suite, one test run at a time",
+                    group_mutants.len()
+                );
+                let search_started = Instant::now();
+                let mut search_runs = 0usize;
                 let mut unviable = Vec::new();
                 let mut viable = Vec::new();
                 bisect_viable_mutants(
@@ -1503,25 +1535,24 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                     opts,
                     &mut unviable,
                     &mut viable,
+                    &mut search_runs,
                 )?;
+                all_warnings.push(if unviable.is_empty() {
+                    format!(
+                        "the tests failed once with all {} mutants compiled in and switched off, then passed when run again: the suite is flaky here, so treat this run's kills with care.",
+                        group_mutants.len()
+                    )
+                } else {
+                    format!(
+                        "{} of {} mutant(s) break the build or the suite even while switched off; finding them took {search_runs} serial runs of the test command ({:.0}s) before any mutant ran in parallel.",
+                        unviable.len(),
+                        group_mutants.len(),
+                        search_started.elapsed().as_secs_f64()
+                    )
+                });
 
                 for bad in unviable {
-                    all_outcomes.push(MutantOutcome {
-                        id: bad.id,
-                        key: bad.key,
-                        file: bad.file,
-                        line: bad.line,
-                        column: bad.column,
-                        kind: bad.kind,
-                        impact: bad.impact,
-                        original: bad.original,
-                        replacement: bad.display_replacement,
-                        hint: bad.hint,
-                        status: MutantStatus::CompileError,
-                        duration_ms: 0,
-                        covered: None,
-                        nearest_test: None,
-                    });
+                    all_outcomes.push(MutantOutcome::new(&bad, MutantStatus::CompileError, 0));
                 }
 
                 if !viable.is_empty() {
@@ -1540,17 +1571,14 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                     let mut _worker_tmps: Vec<ShadowWorkspace> = Vec::new();
                     let worker_plans =
                         if can_per_worker_isolate && worker_slots > 1 && !plan2.has_browser_e2e() {
-                            let mut v = Vec::with_capacity(worker_slots);
-                            v.push(plan2.clone());
-                            for _ in 1..worker_slots {
-                                if let Ok((wtmp, wdir, _)) =
-                                    prepare_isolated_copy(&work_dir, &needed_top_dirs)
-                                {
-                                    v.push(plan2.rebased(&work_dir, &wdir));
-                                    _worker_tmps.push(wtmp);
-                                }
-                            }
-                            Some(v)
+                            Some(isolated_worker_plans(
+                                &plan2,
+                                &work_dir,
+                                &needed_top_dirs,
+                                worker_slots,
+                                &mut _worker_tmps,
+                                &mut all_warnings,
+                            ))
                         } else {
                             None
                         };
@@ -1631,6 +1659,54 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
 #[cfg(test)]
 mod tests {
     use super::glob_matches;
+
+    #[test]
+    fn a_worker_copy_that_cannot_be_made_is_reported_and_never_used() {
+        let plan = crate::runner::ExecPlan::Shell {
+            label: "t".into(),
+            program: "true".into(),
+            args: Vec::new(),
+            cwd: std::path::PathBuf::from("."),
+            extra_env: Vec::new(),
+            is_custom_cmd: true,
+            allow_zero_test_fast_path: false,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("no-such-tree");
+        let mut tmps = Vec::new();
+        let mut warnings = Vec::new();
+        let plans = super::isolated_worker_plans(
+            &plan,
+            &missing,
+            &std::collections::BTreeSet::new(),
+            4,
+            &mut tmps,
+            &mut warnings,
+        );
+        assert_eq!(plans.len(), 1);
+        assert!(tmps.is_empty());
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].starts_with("asked for 4 parallel workers but only 1 are running"),
+            "{}",
+            warnings[0]
+        );
+
+        // A tree that can be copied gives every worker its own plan and no warning.
+        std::fs::write(tmp.path().join("a.txt"), "a").unwrap();
+        let mut warnings = Vec::new();
+        let plans = super::isolated_worker_plans(
+            &plan,
+            tmp.path(),
+            &std::collections::BTreeSet::new(),
+            3,
+            &mut tmps,
+            &mut warnings,
+        );
+        assert_eq!(plans.len(), 3);
+        assert_eq!(tmps.len(), 2);
+        assert!(warnings.is_empty());
+    }
 
     #[test]
     fn glob_matches_segments_double_star_and_single_star_boundaries() {

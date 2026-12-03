@@ -1,4 +1,4 @@
-use crate::mutant::{LanguageId, Mutant, MutantOutcome, MutantStatus};
+use crate::mutant::{LanguageId, Mutant, MutantOutcome, MutantStatus, clean_snippet};
 use crate::schemata::{ENV_VAR, PROBE_ENV_VAR};
 use anyhow::{Context, Result};
 use rayon::prelude::*;
@@ -9,7 +9,10 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const MAX_CAPTURE_BYTES: usize = 256 * 1024;
+/// Captured output keeps the start and the end of a noisy run: runners print the failing test
+/// and the summary last, so a head-only capture loses exactly the part that explains a failure.
+const HEAD_CAPTURE_BYTES: usize = 64 * 1024;
+const TAIL_CAPTURE_BYTES: usize = 192 * 1024;
 
 static ACTIVE_PGIDS: OnceLock<Mutex<BTreeSet<i32>>> = OnceLock::new();
 static E2E_SERIAL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -128,6 +131,86 @@ impl ExecPlan {
         }
     }
 
+    /// A plan that runs only `failed_test` (as the runner printed it), for the runners that can
+    /// select one test by name: built-in pytest plans and the precompiled Go and Rust test
+    /// binaries. Custom commands and every other runner return `None`.
+    pub fn single_test_plan(&self, failed_test: &str) -> Option<Self> {
+        let test = failed_test.trim();
+        if test.is_empty() {
+            return None;
+        }
+        match self {
+            Self::Shell {
+                label,
+                program,
+                args,
+                cwd,
+                extra_env,
+                is_custom_cmd: false,
+                ..
+            } => {
+                // Built-in pytest plans are `... pytest -q -x [test files]`.
+                let pytest_at = args.iter().position(|a| a == "pytest")?;
+                let x_at = args.iter().position(|a| a == "-x")?;
+                if x_at < pytest_at || !test.contains("::") {
+                    return None;
+                }
+                let mut one = args[..=x_at].to_vec();
+                one.push(test.to_string());
+                Some(Self::Shell {
+                    label: format!("{label} [{test}]"),
+                    program: program.clone(),
+                    args: one,
+                    cwd: cwd.clone(),
+                    extra_env: extra_env.clone(),
+                    is_custom_cmd: false,
+                    allow_zero_test_fast_path: false,
+                })
+            }
+            Self::PrebuiltBinaries {
+                label,
+                binaries,
+                _keepalive_dir,
+            } => {
+                let one: Vec<String> = if label.starts_with("go test") {
+                    // `TestName/subtest` selects by its top-level test.
+                    let top = test.split('/').next().unwrap_or(test);
+                    if top.is_empty() || !top.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                        return None;
+                    }
+                    vec![
+                        "-test.failfast".into(),
+                        "-test.run".into(),
+                        format!("^{top}$"),
+                    ]
+                } else if label.starts_with("cargo test") {
+                    // Only the standard libtest harness understands `--exact`.
+                    if test.contains(char::is_whitespace)
+                        || binaries
+                            .iter()
+                            .any(|(_, a, _, _)| a.as_slice() != ["--quiet"])
+                    {
+                        return None;
+                    }
+                    vec!["--quiet".into(), "--exact".into(), test.to_string()]
+                } else {
+                    return None;
+                };
+                Some(Self::PrebuiltBinaries {
+                    label: format!("{label} [{test}]"),
+                    binaries: binaries
+                        .iter()
+                        .map(|(bin, _, cwd, env)| {
+                            (bin.clone(), one.clone(), cwd.clone(), env.clone())
+                        })
+                        .collect(),
+                    _keepalive_dir: _keepalive_dir.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+
     pub fn has_browser_e2e(&self) -> bool {
         match self {
             Self::Shell { program, args, .. } => is_browser_e2e_step(program, args),
@@ -209,20 +292,37 @@ fn which_exists(bin: &str) -> bool {
 fn drain_bounded<R: Read + Send + 'static>(mut reader: R) -> std::sync::mpsc::Receiver<String> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        let mut collected = Vec::new();
+        let mut head: Vec<u8> = Vec::new();
+        let mut tail: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
+        let mut dropped = false;
         let mut buf = [0u8; 8192];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if collected.len() < MAX_CAPTURE_BYTES {
-                        let take = n.min(MAX_CAPTURE_BYTES - collected.len());
-                        collected.extend_from_slice(&buf[..take]);
+                    let mut chunk = &buf[..n];
+                    if head.len() < HEAD_CAPTURE_BYTES {
+                        let take = chunk.len().min(HEAD_CAPTURE_BYTES - head.len());
+                        head.extend_from_slice(&chunk[..take]);
+                        chunk = &chunk[take..];
+                    }
+                    if !chunk.is_empty() {
+                        tail.extend(chunk);
+                        if tail.len() > TAIL_CAPTURE_BYTES {
+                            let excess = tail.len() - TAIL_CAPTURE_BYTES;
+                            tail.drain(..excess);
+                            dropped = true;
+                        }
                     }
                 }
             }
         }
-        let _ = tx.send(String::from_utf8_lossy(&collected).to_string());
+        let mut text = String::from_utf8_lossy(&head).to_string();
+        if dropped {
+            text.push_str("\n[brakecheck: output truncated]\n");
+        }
+        text.push_str(&String::from_utf8_lossy(tail.make_contiguous()));
+        let _ = tx.send(text);
     });
     rx
 }
@@ -2009,6 +2109,448 @@ impl Drop for RegisteredTempFile {
     }
 }
 
+/// Best-effort `(failing test, first failure line)` from the output of a failed run.
+///
+/// The result is recorded with each kill so it can be checked by hand, and the test name picks
+/// a single test to rerun. A wrong guess is harmless: a rerun target is only trusted after it
+/// passes on its own without the mutant.
+pub fn parse_failure_details(output: &str) -> (Option<String>, Option<String>) {
+    // Runners colour their output when `CI` is set, even into a pipe.
+    let plain = strip_ansi(output);
+    let lines: Vec<&str> = plain.lines().collect();
+    let mut test: Option<String> = None;
+    let mut line: Option<String> = None;
+    let snip = |s: &str| Some(clean_snippet(s, 200));
+
+    for (idx, raw) in lines.iter().enumerate() {
+        let t = raw.trim();
+        // pytest short summary: `FAILED path::test - message`, `ERROR path::test - message`
+        if let Some(rest) = t
+            .strip_prefix("FAILED ")
+            .or_else(|| t.strip_prefix("ERROR "))
+            && rest.contains("::")
+        {
+            let (id, msg) = split_pytest_summary(rest);
+            test = Some(id.to_string());
+            if !msg.is_empty() {
+                line = snip(msg);
+            }
+            break;
+        }
+        // Go: `--- FAIL: TestName (0.00s)` followed by the `t.Errorf` output
+        if let Some(rest) = t.strip_prefix("--- FAIL: ") {
+            test = rest.split_whitespace().next().map(str::to_string);
+            // A failing subtest is listed under its parent: the innermost one has the message.
+            let mut idx = idx;
+            while let Some(sub) = lines
+                .get(idx + 1)
+                .and_then(|n| n.trim().strip_prefix("--- FAIL: "))
+            {
+                test = sub.split_whitespace().next().map(str::to_string);
+                idx += 1;
+            }
+            if let Some(next) = lines.get(idx + 1).map(|n| n.trim())
+                && !next.is_empty()
+                && !next.starts_with("--- ")
+                && next != "FAIL"
+            {
+                line = snip(next);
+            }
+            break;
+        }
+        // Rust libtest: `---- module::name stdout ----`, or `test module::name ... FAILED`
+        if let Some(name) = t
+            .strip_prefix("---- ")
+            .and_then(|r| r.strip_suffix(" stdout ----"))
+            .or_else(|| {
+                t.strip_prefix("test ")
+                    .and_then(|r| r.strip_suffix(" ... FAILED"))
+            })
+        {
+            test = Some(name.trim().to_string());
+            break;
+        }
+        // Python unittest: `FAIL: test_x (pkg.mod.Class.test_x)`
+        if let Some(rest) = t
+            .strip_prefix("FAIL: ")
+            .or_else(|| t.strip_prefix("ERROR: "))
+            && let Some((name, inside)) = rest.split_once(" (")
+        {
+            let owner = inside.trim_end_matches(')').trim();
+            let name = name.trim();
+            test = Some(if owner.ends_with(name) {
+                owner.to_string()
+            } else {
+                format!("{owner}.{name}")
+            });
+            break;
+        }
+        // Vitest and Jest: ` FAIL  file > test`; Jest: `● suite › test`; node:test: `✖ test`
+        // or TAP `not ok 1 - test`
+        if let Some(rest) = t
+            .strip_prefix("FAIL ")
+            .or_else(|| t.strip_prefix("● "))
+            .or_else(|| t.strip_prefix("× "))
+            .or_else(|| t.strip_prefix("✕ "))
+            .or_else(|| t.strip_prefix("✖ "))
+            .or_else(|| {
+                t.strip_prefix("not ok ")
+                    .and_then(|r| r.split_once(" - "))
+                    .map(|(_, name)| name)
+            })
+            && !rest.trim().is_empty()
+        {
+            test = Some(clean_snippet(without_duration(rest.trim()), 200));
+            break;
+        }
+    }
+
+    if line.is_none() {
+        // pytest prints the assertion as `E   ...`; Rust prints it after `panicked at file:line:`.
+        line = lines.iter().enumerate().find_map(|(idx, raw)| {
+            if let Some(rest) = raw.strip_prefix("E   ")
+                && !rest.trim().is_empty()
+            {
+                return snip(rest);
+            }
+            let t = raw.trim();
+            // `thread 'name' panicked at`, and since Rust 1.90 `thread 'name' (1234) panicked at`
+            if t.starts_with("thread '") && t.contains(" panicked at ") {
+                let next = lines.get(idx + 1).map(|n| n.trim()).unwrap_or("");
+                return snip(if next.is_empty() { t } else { next });
+            }
+            None
+        });
+    }
+    if line.is_none() {
+        let is_noise = |t: &str| {
+            t.is_empty() || t.starts_with("===") || t.starts_with("---") || t.starts_with("___")
+        };
+        let says_failure = |t: &str| {
+            let low = t.to_ascii_lowercase();
+            [
+                "assert",
+                "error",
+                "exception",
+                "panic",
+                "expected",
+                "failed",
+            ]
+            .iter()
+            .any(|w| low.contains(w))
+        };
+        line = lines
+            .iter()
+            .map(|l| l.trim())
+            .find(|t| !is_noise(t) && says_failure(t))
+            .or_else(|| lines.iter().rev().map(|l| l.trim()).find(|t| !is_noise(t)))
+            .and_then(snip);
+    }
+    (test, line)
+}
+
+/// Split the rest of a pytest summary line (`path::test[param] - message`) into id and message.
+/// The id ends at the first ` - ` outside its `[...]`: a parametrized id can hold ` - ` itself,
+/// and so can the message.
+fn split_pytest_summary(rest: &str) -> (&str, &str) {
+    let mut depth = 0usize;
+    for (at, c) in rest.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            ' ' if depth == 0 && rest[at..].starts_with(" - ") => {
+                return (rest[..at].trim(), rest[at + 3..].trim());
+            }
+            _ => {}
+        }
+    }
+    match rest.split_once(" - ") {
+        // Unbalanced brackets in the id: fall back to the first separator.
+        Some((id, msg)) => (id.trim(), msg.trim()),
+        None => (rest.trim(), ""),
+    }
+}
+
+/// `clamps negative (0.77ms)` -> `clamps negative`: node:test appends how long the test took,
+/// which would make the same failure read differently in two runs.
+fn without_duration(name: &str) -> &str {
+    if let Some((head, tail)) = name.rsplit_once(" (")
+        && let Some(time) = tail.strip_suffix(')')
+        && let Some(number) = time.strip_suffix("ms").or_else(|| time.strip_suffix('s'))
+        && !number.is_empty()
+        && number.chars().all(|c| c.is_ascii_digit() || c == '.')
+    {
+        return head.trim_end();
+    }
+    name
+}
+
+/// Drop ANSI colour and cursor sequences (`ESC [ ... letter`).
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for end in chars.by_ref() {
+                if ('@'..='~').contains(&end) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn is_kill(status: MutantStatus) -> bool {
+    matches!(status, MutantStatus::Killed | MutantStatus::Timeout)
+}
+
+fn record_failure(o: &mut MutantOutcome, output: &str) {
+    (o.failed_test, o.failure_line) = match o.status {
+        MutantStatus::Killed => parse_failure_details(output),
+        MutantStatus::Timeout => (None, Some(format!("timed out after {} ms", o.duration_ms))),
+        MutantStatus::Survived | MutantStatus::CompileError => (None, None),
+    };
+}
+
+fn describe_failure(o: &MutantOutcome) -> String {
+    match (&o.failed_test, &o.failure_line) {
+        (Some(t), Some(l)) => format!("{t}: {l}"),
+        (Some(t), None) => t.clone(),
+        (None, Some(l)) => l.clone(),
+        (None, None) => "the test command failed".to_string(),
+    }
+}
+
+/// Rechecks kills that were seen while other mutants were running.
+///
+/// Such a kill is not proof: copies of a suite running at once can fail on a shared port,
+/// database or temp path, or on a timing-sensitive test, and in v0.5.0 that failure was recorded
+/// as a kill for whichever mutant was active. So every one of those kills has to fail again with
+/// nothing else running before it counts. No kill is accepted because another mutant's failure
+/// looked the same: a collision and a real kill can fail the same test with the same message.
+///
+/// - When the runner can run one test (`single_test_plan`), the failing test is run alone: it
+///   must pass without the mutant and fail with it.
+/// - Otherwise, or when that test passes alone with the mutant or cannot be run alone, the whole
+///   command is rerun alone.
+///
+/// A rerun can only be trusted while the suite still passes without a mutant. That is checked
+/// before the first whole-command rerun (the parallel phase may have left something broken for
+/// a while) and again once every run is over (`suite_still_passes_clean`).
+struct KillRecheck<'a> {
+    plan: &'a ExecPlan,
+    timeout: Duration,
+    clean_timeout: Duration,
+    /// Does this test pass when run alone without any mutant?
+    passes_alone: BTreeMap<String, bool>,
+    /// Tests that passed alone with a mutant on. Running them alone again tells nothing, so
+    /// later kills that name them go straight to the whole command.
+    silent_alone: BTreeSet<String>,
+    /// Has the whole command been seen to pass without a mutant since the parallel phase?
+    suite_checked: bool,
+    after_timeout: bool,
+    /// Kills whose rerun could not start, so the parallel verdict stands unchecked.
+    unchecked: usize,
+    warnings: Vec<String>,
+}
+
+impl KillRecheck<'_> {
+    /// Returns `false` when the mutant passed alone and the kill was retracted.
+    fn recheck(&mut self, o: &mut MutantOutcome) -> Result<bool> {
+        if o.status == MutantStatus::Killed
+            && let Some(test) = o.failed_test.clone()
+            && !self.silent_alone.contains(&test)
+            && let Some(single) = self.plan.single_test_plan(&test)
+        {
+            let clean_timeout = self.clean_timeout;
+            let clean = *self.passes_alone.entry(test.clone()).or_insert_with(|| {
+                execute_plan_with_probe(&single, None, None, clean_timeout).0
+                    == MutantStatus::Survived
+            });
+            if clean {
+                let (status, _code, _ms, out) =
+                    execute_plan_with_probe(&single, Some(o.id), None, self.timeout);
+                if status == MutantStatus::Killed {
+                    (o.failed_test, o.failure_line) = parse_failure_details(&out);
+                }
+                if is_kill(status) {
+                    o.confirmed = Some(true);
+                    return Ok(true);
+                }
+                // Passed alone with the mutant on: only the whole command can settle it.
+                self.silent_alone.insert(test);
+            }
+        }
+
+        if !self.suite_checked {
+            self.warnings.extend(suite_still_passes_clean(
+                self.plan,
+                self.clean_timeout,
+                self.after_timeout,
+            )?);
+            self.suite_checked = true;
+        }
+        let (status, _code, duration_ms, out) =
+            execute_plan_with_probe(self.plan, Some(o.id), None, self.timeout);
+        Ok(match status {
+            MutantStatus::Killed | MutantStatus::Timeout => {
+                o.status = status;
+                o.duration_ms = duration_ms;
+                record_failure(o, &out);
+                o.confirmed = Some(true);
+                true
+            }
+            MutantStatus::Survived => {
+                o.unreproduced_failure = Some(describe_failure(o));
+                o.status = MutantStatus::Survived;
+                o.duration_ms = duration_ms;
+                o.failed_test = None;
+                o.failure_line = None;
+                o.confirmed = None;
+                false
+            }
+            // The rerun did not start: the parallel verdict stands, marked as not rechecked.
+            MutantStatus::CompileError => {
+                o.confirmed = Some(false);
+                self.unchecked += 1;
+                true
+            }
+        })
+    }
+}
+
+/// See `KillRecheck`. Returns the indexes of the retracted kills and how many kills could not
+/// be rechecked; `warnings` gets what the report should say about the suite itself.
+fn confirm_parallel_kills(
+    plan: &ExecPlan,
+    outcomes: &mut [MutantOutcome],
+    timeout: Duration,
+    clean_timeout: Duration,
+    warnings: &mut Vec<String>,
+) -> Result<(Vec<usize>, usize)> {
+    let mut recheck = KillRecheck {
+        plan,
+        timeout,
+        clean_timeout,
+        passes_alone: BTreeMap::new(),
+        silent_alone: BTreeSet::new(),
+        suite_checked: false,
+        after_timeout: any_timed_out(outcomes),
+        unchecked: 0,
+        warnings: Vec::new(),
+    };
+    let mut retracted: Vec<usize> = Vec::new();
+    for (idx, o) in outcomes.iter_mut().enumerate() {
+        if is_kill(o.status) && !recheck.recheck(o)? {
+            retracted.push(idx);
+        }
+    }
+    warnings.append(&mut recheck.warnings);
+    Ok((retracted, recheck.unchecked))
+}
+
+fn any_timed_out(outcomes: &[MutantOutcome]) -> bool {
+    outcomes.iter().any(|o| o.status == MutantStatus::Timeout)
+}
+
+/// A kill or a timeout is the only thing that can leave the suite broken for the runs after it,
+/// so only then is the control at the end worth a run.
+fn any_killed(outcomes: &[MutantOutcome]) -> bool {
+    outcomes.iter().any(|o| is_kill(o.status))
+}
+
+/// The tests passed before the mutants ran and fail afterwards with every mutant switched off.
+/// Whatever broke them also failed the runs after it, so no kill in this run can be trusted.
+#[derive(Debug)]
+pub struct SuiteBrokenError(String);
+
+impl std::fmt::Display for SuiteBrokenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SuiteBrokenError {}
+
+/// Runs the tests once more without any mutant, after mutants have run.
+///
+/// A test that fails can leave something behind (a lock, a file, a database row), and a run
+/// that times out is stopped before it can clean up. Every run after it then fails too, with or
+/// without a mutant, and each of those failures would be recorded as a kill, also when the run
+/// is rerun alone. If the suite still passes clean, no such leftover is there now. If it fails
+/// twice the run stops; if it fails once and then passes, a test is flaky and the report says
+/// so. A leftover that breaks exactly one later run and is gone by the time this runs is not
+/// seen.
+fn suite_still_passes_clean(
+    plan: &ExecPlan,
+    timeout: Duration,
+    after_timeout: bool,
+) -> Result<Option<String>> {
+    let mut first_failure = None;
+    for _ in 0..2 {
+        let (status, _code, _ms, out) = execute_plan_with_probe(plan, None, None, timeout);
+        if status == MutantStatus::Survived {
+            return Ok(first_failure.map(|why| {
+                format!(
+                    "the tests failed once without any mutant after the mutants ran ({why}) and passed when run again: a test is flaky here, so treat this run's kills with care."
+                )
+            }));
+        }
+        first_failure.get_or_insert_with(|| match parse_failure_details(&out) {
+            (Some(test), Some(line)) => format!("{test}: {line}"),
+            (Some(only), None) | (None, Some(only)) => only,
+            (None, None) => "no output".to_string(),
+        });
+    }
+    let (cause, advice) = if after_timeout {
+        (
+            "A run that timed out was stopped before it could clean up, or a test that failed left something behind (a lock, a file, a database row)",
+            "Make the tests clean up when they fail and clear stale state when they start",
+        )
+    } else {
+        (
+            "A test that failed left something behind (a lock, a file, a database row)",
+            "Make the tests clean up when they fail",
+        )
+    };
+    Err(SuiteBrokenError(format!(
+        "baseline tests failed after the mutants ran ({}): {}\nThey passed before the first mutant ran and now fail twice with every mutant switched off. {cause}, so the runs after it fail whatever the mutant does and no kill in this run can be trusted. {advice}, then run again.",
+        plan.label(),
+        first_failure.unwrap_or_default()
+    ))
+    .into())
+}
+
+/// What the report says about a recheck that changed or could not check a verdict.
+fn recheck_warnings(
+    outcomes: &[MutantOutcome],
+    retracted: &[usize],
+    unchecked: usize,
+    ran_at_once: usize,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Some(&first) = retracted.first() {
+        warnings.push(format!(
+            "{} mutant(s) failed while {ran_at_once} mutants were running at once but passed when rerun alone, so they are reported as survivors, not kills. Something in this suite is not safe to run in parallel (a shared port, database or temp path, or a timing-sensitive test). First failure that did not repeat: {}",
+            retracted.len(),
+            outcomes[first]
+                .unreproduced_failure
+                .as_deref()
+                .unwrap_or("unknown")
+        ));
+    }
+    if unchecked > 0 {
+        warnings.push(format!(
+            "{unchecked} kill(s) from the parallel run could not be rechecked alone because the rerun did not start; they are listed with `confirmed: false`."
+        ));
+    }
+    warnings
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_mutants(
     plan: &ExecPlan,
@@ -2049,21 +2591,10 @@ pub fn run_mutants(
         );
         let mut outcomes: Vec<MutantOutcome> = mutants
             .iter()
-            .map(|m| MutantOutcome {
-                id: m.id,
-                key: m.key.clone(),
-                file: m.file.clone(),
-                line: m.line,
-                column: m.column,
-                kind: m.kind,
-                impact: m.impact,
-                original: m.original.clone(),
-                replacement: m.display_replacement.clone(),
-                hint: m.hint.clone(),
-                status: MutantStatus::Survived,
-                duration_ms: 0,
-                covered: Some(false),
-                nearest_test: None,
+            .map(|m| {
+                let mut o = MutantOutcome::new(m, MutantStatus::Survived, 0);
+                o.covered = Some(false);
+                o
             })
             .collect();
         outcomes.sort_by_key(|o| (o.impact, o.id));
@@ -2086,8 +2617,15 @@ pub fn run_mutants(
         } else {
             ""
         };
+        let first_failure = match parse_failure_details(&base_out) {
+            (Some(test), line) if base_status == MutantStatus::Killed => match line {
+                Some(line) => format!("first failure: {test}: {line}\n"),
+                None => format!("first failure: {test}\n"),
+            },
+            _ => String::new(),
+        };
         anyhow::bail!(
-            "baseline tests failed before mutating ({}):\n{}{deno_hint}",
+            "baseline tests failed before mutating ({}):\n{first_failure}{}{deno_hint}",
             plan.label(),
             tail.trim()
         );
@@ -2111,22 +2649,9 @@ pub fn run_mutants(
             && reached_files.contains(m.file.as_str())
             && !reached_ids.contains(&m.id)
         {
-            outcomes.push(MutantOutcome {
-                id: m.id,
-                key: m.key.clone(),
-                file: m.file.clone(),
-                line: m.line,
-                column: m.column,
-                kind: m.kind,
-                impact: m.impact,
-                original: m.original.clone(),
-                replacement: m.display_replacement.clone(),
-                hint: m.hint.clone(),
-                status: MutantStatus::Survived,
-                duration_ms: 0,
-                covered: Some(false),
-                nearest_test: None,
-            });
+            let mut o = MutantOutcome::new(m, MutantStatus::Survived, 0);
+            o.covered = Some(false);
+            outcomes.push(o);
         } else {
             to_execute.push(m);
         }
@@ -2169,7 +2694,8 @@ pub fn run_mutants(
             .par_iter()
             .map(|m| {
                 let lease = PlanLease::acquire(&plan_pool, plan);
-                let (status, duration_ms, _out) = execute_plan(lease.plan(), Some(m.id), timeout);
+                let (status, _code, duration_ms, out) =
+                    execute_plan_with_probe(lease.plan(), Some(m.id), None, timeout);
                 if show_progress {
                     let done = done_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     let k = if matches!(status, MutantStatus::Killed | MutantStatus::Timeout) {
@@ -2186,27 +2712,12 @@ pub fn run_mutants(
                         let _ = std::io::stderr().flush();
                     }
                 }
-                let covered = if reached_files.contains(m.file.as_str()) {
-                    Some(reached_ids.contains(&m.id))
-                } else {
-                    None
-                };
-                MutantOutcome {
-                    id: m.id,
-                    key: m.key.clone(),
-                    file: m.file.clone(),
-                    line: m.line,
-                    column: m.column,
-                    kind: m.kind,
-                    impact: m.impact,
-                    original: m.original.clone(),
-                    replacement: m.display_replacement.clone(),
-                    hint: m.hint.clone(),
-                    status,
-                    duration_ms,
-                    covered,
-                    nearest_test: None,
+                let mut o = MutantOutcome::new(m, status, duration_ms);
+                if reached_files.contains(m.file.as_str()) {
+                    o.covered = Some(reached_ids.contains(&m.id));
                 }
+                record_failure(&mut o, &out);
+                o
             })
             .collect()
     });
@@ -2217,10 +2728,35 @@ pub fn run_mutants(
         let _ = std::io::stderr().flush();
     }
 
+    let mut warnings = Vec::new();
+    let ran_at_once = effective_workers.min(total);
+    if ran_at_once > 1 {
+        executed_outcomes.sort_by_key(|o| o.id);
+        let (retracted, unchecked) = confirm_parallel_kills(
+            plan,
+            &mut executed_outcomes,
+            timeout,
+            Duration::from_secs(baseline_timeout_secs.max(5)),
+            &mut warnings,
+        )?;
+        warnings.extend(recheck_warnings(
+            &executed_outcomes,
+            &retracted,
+            unchecked,
+            ran_at_once,
+        ));
+    }
+    if any_killed(&executed_outcomes) {
+        warnings.extend(suite_still_passes_clean(
+            plan,
+            Duration::from_secs(baseline_timeout_secs.max(5)),
+            any_timed_out(&executed_outcomes),
+        )?);
+    }
+
     outcomes.append(&mut executed_outcomes);
     outcomes.sort_by_key(|o| (o.impact, o.id));
 
-    let mut warnings = Vec::new();
     let all_survived =
         !outcomes.is_empty() && outcomes.iter().all(|o| o.status == MutantStatus::Survived);
     if reached_ids.is_empty() && all_survived {
@@ -2377,5 +2913,716 @@ mod tests {
             "expected npm/pnpm test for chained script, got {}",
             chained.label()
         );
+    }
+
+    #[test]
+    fn failure_details_name_the_test_and_first_line_for_each_runner() {
+        let pytest = "F\n___ test_neg ___\n    def test_neg():\n>       assert f(-5) == -1\nE       assert None == -1\n\ntests/test_calc.py:5: AssertionError\n=== short test summary info ===\nFAILED tests/test_calc.py::test_neg - assert None == -1\n1 failed in 0.02s\n";
+        assert_eq!(
+            parse_failure_details(pytest),
+            (
+                Some("tests/test_calc.py::test_neg".into()),
+                Some("assert None == -1".into())
+            )
+        );
+        // A summary line with no message falls back to the `E` line.
+        let pytest_bare = "E   ValueError: boom\nFAILED tests/test_calc.py::T::test_neg\n";
+        assert_eq!(
+            parse_failure_details(pytest_bare),
+            (
+                Some("tests/test_calc.py::T::test_neg".into()),
+                Some("ValueError: boom".into())
+            )
+        );
+
+        let go = "--- FAIL: TestClamp/negative (0.00s)\n    calc_test.go:9: got 5, want 0\nFAIL\nFAIL\texample.com/demo\t0.003s\n";
+        assert_eq!(
+            parse_failure_details(go),
+            (
+                Some("TestClamp/negative".into()),
+                Some("calc_test.go:9: got 5, want 0".into())
+            )
+        );
+
+        // A parametrized id that contains the separator itself.
+        assert_eq!(
+            parse_failure_details(
+                "FAILED tests/test_calc.py::test_b[neg - one] - assert -5 == -1\n"
+            ),
+            (
+                Some("tests/test_calc.py::test_b[neg - one]".into()),
+                Some("assert -5 == -1".into())
+            )
+        );
+
+        // The message can hold `] - ` too, and so can a bracket inside the id.
+        assert_eq!(
+            parse_failure_details(
+                "FAILED tests/test_calc.py::TestScale::test_big - AssertionError: list [1] - broke\n"
+            ),
+            (
+                Some("tests/test_calc.py::TestScale::test_big".into()),
+                Some("AssertionError: list [1] - broke".into())
+            )
+        );
+        assert_eq!(
+            parse_failure_details("FAILED t.py::test_b[pos [x] - y] - boom\n")
+                .0
+                .as_deref(),
+            Some("t.py::test_b[pos [x] - y]")
+        );
+        assert_eq!(
+            parse_failure_details("FAILED t.py::test_b[open - boom\n"),
+            (Some("t.py::test_b[open".into()), Some("boom".into()))
+        );
+
+        // Go lists a failing subtest under its parent; the message follows the innermost one.
+        let go_sub = "--- FAIL: TestClamp (0.00s)\n    --- FAIL: TestClamp/negative (0.00s)\n        calc_test.go:9: got 5, want 0\nFAIL\n";
+        assert_eq!(
+            parse_failure_details(go_sub),
+            (
+                Some("TestClamp/negative".into()),
+                Some("calc_test.go:9: got 5, want 0".into())
+            )
+        );
+
+        // Current Rust prints the thread id after the name; older Rust did not.
+        let rust = "running 2 tests\n.F\nfailures:\n\n---- tests::clamps stdout ----\nretrying: the worker panicked at step 2\nthread pool ready\nthread 'tests::clamps' (4821) panicked at src/lib.rs:12:9:\nassertion `left == right` failed\n  left: 5\n right: 0\n";
+        assert_eq!(
+            parse_failure_details(&rust.replace(" (4821)", "")),
+            parse_failure_details(rust)
+        );
+        assert_eq!(
+            parse_failure_details(rust),
+            (
+                Some("tests::clamps".into()),
+                Some("assertion `left == right` failed".into())
+            )
+        );
+
+        let unittest = "======\nFAIL: test_neg (tests.test_calc.T.test_neg)\n------\nTraceback (most recent call last):\nAssertionError: None != -1\n";
+        let (test, line) = parse_failure_details(unittest);
+        assert_eq!(test.as_deref(), Some("tests.test_calc.T.test_neg"));
+        assert_eq!(line.as_deref(), Some("AssertionError: None != -1"));
+        // Older Pythons print only the class in the parentheses.
+        assert_eq!(
+            parse_failure_details("ERROR: test_neg (tests.test_calc.T)\n")
+                .0
+                .as_deref(),
+            Some("tests.test_calc.T.test_neg")
+        );
+
+        // Vitest colours its output under `CI=1`; the colour codes must not hide the test.
+        let vitest = " \u{1b}[41m\u{1b}[1m FAIL \u{1b}[22m\u{1b}[49m src/calc.test.ts > clamps negative\n\u{1b}[31mAssertionError: expected 5 to be 0\u{1b}[39m\n";
+        let (test, line) = parse_failure_details(vitest);
+        assert_eq!(test.as_deref(), Some("src/calc.test.ts > clamps negative"));
+        assert_eq!(line.as_deref(), Some("AssertionError: expected 5 to be 0"));
+
+        let node = "\u{2716} clamps negative (1.2ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n";
+        assert_eq!(
+            parse_failure_details(node).0.as_deref(),
+            Some("clamps negative")
+        );
+        // Only a duration is dropped, not any trailing bracket.
+        assert_eq!(without_duration("adds (int)"), "adds (int)");
+        assert_eq!(without_duration("waits (2s)"), "waits");
+        assert_eq!(without_duration("waits (s)"), "waits (s)");
+
+        // Unknown output: no test name, and the last line stands in for the failure.
+        assert_eq!(
+            parse_failure_details("building\n\nexit status 3\n"),
+            (None, Some("exit status 3".into()))
+        );
+        // Rules and separators are not a failure line, wherever they sit.
+        for noise in ["=====", "-----", "_____"] {
+            assert_eq!(
+                parse_failure_details(&format!("it went wrong\n{noise}\n"))
+                    .1
+                    .as_deref(),
+                Some("it went wrong"),
+                "{noise}"
+            );
+        }
+        // A panic line that ends the output stands for itself.
+        assert_eq!(
+            parse_failure_details("thread 'main' panicked at src/lib.rs:1:1:\n")
+                .1
+                .as_deref(),
+            Some("thread 'main' panicked at src/lib.rs:1:1:")
+        );
+        assert_eq!(parse_failure_details(""), (None, None));
+    }
+
+    fn shell_plan(args: &[&str], custom: bool) -> ExecPlan {
+        ExecPlan::Shell {
+            label: "t".into(),
+            program: "python3".into(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            cwd: PathBuf::from("."),
+            extra_env: Vec::new(),
+            is_custom_cmd: custom,
+            allow_zero_test_fast_path: false,
+        }
+    }
+
+    fn prebuilt_plan(label: &str, args: &[&str]) -> ExecPlan {
+        ExecPlan::PrebuiltBinaries {
+            label: label.into(),
+            binaries: vec![(
+                PathBuf::from("bin"),
+                args.iter().map(|a| a.to_string()).collect(),
+                PathBuf::from("."),
+                Vec::new(),
+            )],
+            _keepalive_dir: None,
+        }
+    }
+
+    fn plan_args(plan: &ExecPlan) -> Vec<String> {
+        match plan {
+            ExecPlan::Shell { args, .. } => args.clone(),
+            ExecPlan::PrebuiltBinaries { binaries, .. } => binaries[0].1.clone(),
+            ExecPlan::ShellChain { .. } => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn single_test_plans_exist_only_where_one_test_can_be_selected() {
+        // pytest: the matched test files are replaced by the one node id.
+        let pytest = shell_plan(&["-m", "pytest", "-q", "-x", "tests/test_a.py"], false);
+        let one = pytest
+            .single_test_plan("tests/test_b.py::test_neg")
+            .unwrap();
+        assert_eq!(
+            plan_args(&one),
+            ["-m", "pytest", "-q", "-x", "tests/test_b.py::test_neg"]
+        );
+        // Not a node id, a custom command, or unittest: nothing to select.
+        assert!(pytest.single_test_plan("tests.test_b.T.test_neg").is_none());
+        assert!(pytest.single_test_plan("  ").is_none());
+        let custom = shell_plan(&["-m", "pytest", "-q", "-x"], true);
+        assert!(
+            custom
+                .single_test_plan("tests/test_b.py::test_neg")
+                .is_none()
+        );
+        let not_pytest = shell_plan(&["-m", "nose2", "-x"], false);
+        assert!(
+            not_pytest
+                .single_test_plan("tests/test_b.py::test_neg")
+                .is_none()
+        );
+        let unittest = shell_plan(&["-m", "unittest", "discover", "-f"], false);
+        assert!(
+            unittest
+                .single_test_plan("tests/test_b.py::test_neg")
+                .is_none()
+        );
+
+        // Go: a subtest is selected through its top-level test, anchored.
+        let go = prebuilt_plan("go test (compiled once: 1 pkg)", &["-test.failfast"]);
+        let one = go.single_test_plan("TestClamp/negative").unwrap();
+        assert_eq!(
+            plan_args(&one),
+            ["-test.failfast", "-test.run", "^TestClamp$"]
+        );
+        assert!(go.single_test_plan("Test.*").is_none());
+
+        // Rust: only when every binary is a libtest harness.
+        let rust = prebuilt_plan("cargo test (compiled once: 1 bin)", &["--quiet"]);
+        let one = rust.single_test_plan("tests::clamps").unwrap();
+        assert_eq!(plan_args(&one), ["--quiet", "--exact", "tests::clamps"]);
+        assert!(rust.single_test_plan("two words").is_none());
+        assert!(rust.single_test_plan("").is_none());
+        let custom_harness = prebuilt_plan("cargo test (compiled once: 1 bin)", &[]);
+        assert!(custom_harness.single_test_plan("tests::clamps").is_none());
+        assert!(
+            prebuilt_plan("other", &["--quiet"])
+                .single_test_plan("x")
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    mod confirm {
+        use super::*;
+
+        /// A command that fails exactly for the mutant ids in `real`.
+        fn plan_failing_for(real: &[usize]) -> ExecPlan {
+            let mut cases = real
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join("|");
+            if cases.is_empty() {
+                cases = "none".into();
+            }
+            ExecPlan::Shell {
+                label: "sh".into(),
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    format!("case \"$__BC_M\" in {cases}) echo 'FAIL: real'; exit 1;; esac"),
+                ],
+                cwd: std::env::temp_dir(),
+                extra_env: Vec::new(),
+                is_custom_cmd: true,
+                allow_zero_test_fast_path: false,
+            }
+        }
+
+        fn parallel_kill(id: usize, failure: &str) -> MutantOutcome {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "file": "calc.py", "line": id, "column": 1,
+                "kind": "guard-delete", "impact": "critical",
+                "original": "", "replacement": "", "hint": "",
+                "status": "killed", "duration_ms": 1,
+                "failure_line": failure,
+            }))
+            .unwrap()
+        }
+
+        fn confirm(plan: &ExecPlan, outcomes: &mut [MutantOutcome]) -> Vec<usize> {
+            let t = Duration::from_secs(20);
+            let mut warnings = Vec::new();
+            let (retracted, unchecked) =
+                confirm_parallel_kills(plan, outcomes, t, t, &mut warnings).unwrap();
+            assert_eq!(unchecked, 0);
+            assert!(warnings.is_empty(), "{warnings:?}");
+            retracted
+        }
+
+        #[test]
+        fn a_kill_that_passes_alone_becomes_a_survivor_and_remembers_why() {
+            let plan = plan_failing_for(&[2]);
+            let mut outcomes = vec![
+                parallel_kill(1, "address already in use"),
+                parallel_kill(2, "assert f(-5) == -1"),
+            ];
+            let retracted = confirm(&plan, &mut outcomes);
+            assert_eq!(retracted, [0]);
+            assert_eq!(outcomes[0].status, MutantStatus::Survived);
+            assert_eq!(
+                outcomes[0].unreproduced_failure.as_deref(),
+                Some("address already in use")
+            );
+            assert_eq!(outcomes[0].failure_line, None);
+            assert_eq!(outcomes[0].confirmed, None);
+            // The real kill failed again alone and now carries the rerun's own failure line.
+            assert_eq!(outcomes[1].status, MutantStatus::Killed);
+            assert_eq!(outcomes[1].confirmed, Some(true));
+            assert_eq!(outcomes[1].failure_line.as_deref(), Some("FAIL: real"));
+            assert_eq!(outcomes[1].unreproduced_failure, None);
+        }
+
+        #[test]
+        fn a_kill_is_never_accepted_because_another_one_failed_the_same_way() {
+            // Three parallel kills report the very same failure. Two are real; mutant 2 only
+            // collided with them. Each gets its own rerun, so mutant 2 is found out.
+            let plan = plan_failing_for(&[1, 3]);
+            let mut outcomes = vec![
+                parallel_kill(1, "FAIL: real"),
+                parallel_kill(2, "FAIL: real"),
+                parallel_kill(3, "FAIL: real"),
+            ];
+            assert_eq!(confirm(&plan, &mut outcomes), [1]);
+            assert_eq!(
+                outcomes.iter().map(|o| o.confirmed).collect::<Vec<_>>(),
+                [Some(true), None, Some(true)]
+            );
+            assert_eq!(
+                outcomes.iter().map(|o| o.status).collect::<Vec<_>>(),
+                [
+                    MutantStatus::Killed,
+                    MutantStatus::Survived,
+                    MutantStatus::Killed
+                ]
+            );
+        }
+
+        #[test]
+        fn survivors_and_unviable_mutants_are_left_alone() {
+            let plan = plan_failing_for(&[1, 2]);
+            let mut survivor = parallel_kill(1, "x");
+            survivor.status = MutantStatus::Survived;
+            survivor.failure_line = None;
+            let mut unviable = parallel_kill(2, "x");
+            unviable.status = MutantStatus::CompileError;
+            let mut outcomes = vec![survivor, unviable];
+            assert!(confirm(&plan, &mut outcomes).is_empty());
+            assert_eq!(outcomes[0].status, MutantStatus::Survived);
+            assert_eq!(outcomes[1].status, MutantStatus::CompileError);
+            assert!(outcomes.iter().all(|o| o.confirmed.is_none()));
+        }
+
+        #[test]
+        fn every_timeout_gets_its_own_rerun() {
+            // Mutant 1 really hangs. Mutant 2 only ran out of time in company.
+            let plan = ExecPlan::Shell {
+                label: "sh".into(),
+                program: "sh".into(),
+                args: vec!["-c".into(), "case \"$__BC_M\" in 1) sleep 30;; esac".into()],
+                cwd: std::env::temp_dir(),
+                extra_env: Vec::new(),
+                is_custom_cmd: true,
+                allow_zero_test_fast_path: false,
+            };
+            let timed_out = |id| {
+                let mut o = parallel_kill(id, "timed out after 9 ms");
+                o.status = MutantStatus::Timeout;
+                o
+            };
+            let mut outcomes = vec![timed_out(1), timed_out(2)];
+            let (retracted, _) = confirm_parallel_kills(
+                &plan,
+                &mut outcomes,
+                Duration::from_millis(500),
+                Duration::from_secs(20),
+                &mut Vec::new(),
+            )
+            .unwrap();
+            assert_eq!(retracted, [1]);
+            assert_eq!(outcomes[0].status, MutantStatus::Timeout);
+            assert_eq!(outcomes[0].confirmed, Some(true));
+            assert_eq!(outcomes[1].status, MutantStatus::Survived);
+            assert_eq!(
+                outcomes[1].unreproduced_failure.as_deref(),
+                Some("timed out after 9 ms")
+            );
+        }
+
+        /// A plan shaped like the built-in pytest one (`... pytest -x [test]`), so it has a
+        /// single-test form. `$2` is the selected test, empty for the whole suite. Every run is
+        /// logged as `mutant|test`, and fails when that pair is listed in `failing`.
+        fn pytest_like_plan(log: &Path, failing: &[&str]) -> ExecPlan {
+            let script = format!(
+                "echo \"$__BC_M|$2\" >> '{}'; case \"$__BC_M|$2\" in {}) echo 'FAILED t.py::test_x - boom'; exit 1;; esac",
+                log.display(),
+                if failing.is_empty() {
+                    "none".to_string()
+                } else {
+                    failing
+                        .iter()
+                        .map(|f| format!("'{f}'"))
+                        .collect::<Vec<_>>()
+                        .join("|")
+                }
+            );
+            ExecPlan::Shell {
+                label: "sh".into(),
+                program: "sh".into(),
+                args: vec!["-c".into(), script, "pytest".into(), "-x".into()],
+                cwd: std::env::temp_dir(),
+                extra_env: Vec::new(),
+                is_custom_cmd: false,
+                allow_zero_test_fast_path: false,
+            }
+        }
+
+        fn killed_by_test_x(id: usize) -> MutantOutcome {
+            let mut o = parallel_kill(id, "boom");
+            o.failed_test = Some("t.py::test_x".into());
+            o
+        }
+
+        fn runs(log: &Path) -> Vec<String> {
+            std::fs::read_to_string(log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        #[test]
+        fn the_failing_test_is_rerun_alone_for_every_kill() {
+            let tmp = tempfile::tempdir().unwrap();
+            let log = tmp.path().join("runs");
+            // Mutant 1 makes `test_x` fail; mutant 2 does not.
+            let plan = pytest_like_plan(&log, &["1|t.py::test_x", "1|"]);
+            let mut outcomes = vec![killed_by_test_x(1), killed_by_test_x(2)];
+            outcomes[0].failure_line = Some("lock is held".into());
+            assert_eq!(confirm(&plan, &mut outcomes), [1]);
+            // What the test said when it failed alone replaces what it said in company.
+            assert_eq!(outcomes[0].failure_line.as_deref(), Some("boom"));
+            // The test passes alone without a mutant (checked once), fails alone with mutant 1,
+            // passes alone with mutant 2. Then the whole command decides for mutant 2, after it
+            // has been seen to pass without a mutant.
+            assert_eq!(
+                runs(&log),
+                [
+                    "|t.py::test_x",
+                    "1|t.py::test_x",
+                    "2|t.py::test_x",
+                    "|",
+                    "2|"
+                ]
+            );
+            assert_eq!(outcomes[0].status, MutantStatus::Killed);
+            assert_eq!(outcomes[0].confirmed, Some(true));
+            assert_eq!(outcomes[1].status, MutantStatus::Survived);
+            assert_eq!(
+                outcomes[1].unreproduced_failure.as_deref(),
+                Some("t.py::test_x: boom")
+            );
+        }
+
+        #[test]
+        fn a_test_that_fails_alone_without_the_mutant_is_not_evidence() {
+            // `test_x` needs something the rest of the suite sets up: alone it fails with or
+            // without a mutant. Only the whole command can speak for these kills, and it fails
+            // for mutant 1 only.
+            let tmp = tempfile::tempdir().unwrap();
+            let log = tmp.path().join("runs");
+            let plan = pytest_like_plan(
+                &log,
+                &["|t.py::test_x", "1|t.py::test_x", "2|t.py::test_x", "1|"],
+            );
+            let mut outcomes = vec![killed_by_test_x(1), killed_by_test_x(2)];
+            assert_eq!(confirm(&plan, &mut outcomes), [1]);
+            assert_eq!(runs(&log), ["|t.py::test_x", "|", "1|", "2|"]);
+            assert_eq!(outcomes[0].confirmed, Some(true));
+            assert_eq!(outcomes[1].status, MutantStatus::Survived);
+        }
+
+        #[test]
+        fn a_kill_that_only_shows_in_the_whole_suite_is_still_a_kill() {
+            let tmp = tempfile::tempdir().unwrap();
+            let log = tmp.path().join("runs");
+            // Order-dependent: `test_x` passes alone with the mutant, the suite does not.
+            let plan = pytest_like_plan(&log, &["1|"]);
+            let mut outcomes = vec![killed_by_test_x(1)];
+            assert!(confirm(&plan, &mut outcomes).is_empty());
+            assert_eq!(runs(&log), ["|t.py::test_x", "1|t.py::test_x", "|", "1|"]);
+            assert_eq!(outcomes[0].status, MutantStatus::Killed);
+            assert_eq!(outcomes[0].confirmed, Some(true));
+        }
+
+        #[test]
+        fn a_rerun_that_cannot_start_leaves_the_kill_marked_unchecked() {
+            let tmp = tempfile::tempdir().unwrap();
+            let plan = ExecPlan::Shell {
+                label: "run-tests".into(),
+                program: tmp.path().join("gone").to_string_lossy().into_owned(),
+                args: Vec::new(),
+                cwd: tmp.path().to_path_buf(),
+                extra_env: Vec::new(),
+                is_custom_cmd: true,
+                allow_zero_test_fast_path: false,
+            };
+            let mut outcomes = vec![parallel_kill(1, "assert f(-5) == -1")];
+            let t = Duration::from_secs(20);
+            // A command that cannot start cannot pass clean either: the recheck stops there.
+            let err =
+                confirm_parallel_kills(&plan, &mut outcomes, t, t, &mut Vec::new()).unwrap_err();
+            assert!(err.is::<SuiteBrokenError>(), "{err:#}");
+            assert_eq!(outcomes[0].confirmed, None);
+
+            // Without the control in the way: the kill stands, marked as not rechecked.
+            let mut recheck = KillRecheck {
+                plan: &plan,
+                timeout: t,
+                clean_timeout: t,
+                passes_alone: BTreeMap::new(),
+                silent_alone: BTreeSet::new(),
+                suite_checked: true,
+                after_timeout: false,
+                unchecked: 0,
+                warnings: Vec::new(),
+            };
+            assert!(recheck.recheck(&mut outcomes[0]).unwrap());
+            let (retracted, unchecked) = (Vec::new(), recheck.unchecked);
+            assert_eq!(unchecked, 1);
+            assert_eq!(outcomes[0].status, MutantStatus::Killed);
+            assert_eq!(outcomes[0].confirmed, Some(false));
+            assert_eq!(
+                outcomes[0].failure_line.as_deref(),
+                Some("assert f(-5) == -1")
+            );
+
+            let warnings = recheck_warnings(&outcomes, &retracted, unchecked, 4);
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(
+                warnings[0].starts_with("1 kill(s) from the parallel run could not be rechecked")
+            );
+        }
+
+        #[test]
+        fn a_recheck_that_changes_nothing_warns_about_nothing() {
+            let plan = plan_failing_for(&[1]);
+            let mut outcomes = vec![parallel_kill(1, "FAIL: real")];
+            let retracted = confirm(&plan, &mut outcomes);
+            assert!(recheck_warnings(&outcomes, &retracted, 0, 4).is_empty());
+
+            let plan = plan_failing_for(&[]);
+            let mut outcomes = vec![parallel_kill(1, "address already in use")];
+            let retracted = confirm(&plan, &mut outcomes);
+            let warnings = recheck_warnings(&outcomes, &retracted, 0, 4);
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(
+                warnings[0].starts_with("1 mutant(s) failed while 4 mutants were running at once")
+                    && warnings[0].ends_with("did not repeat: address already in use"),
+                "{warnings:?}"
+            );
+        }
+
+        #[test]
+        fn a_test_that_said_nothing_alone_is_not_asked_again() {
+            // `test_x` is where the collisions show. It passes alone with mutant 1, so for the
+            // later kills that name it only the whole command is run: once each, not twice.
+            let tmp = tempfile::tempdir().unwrap();
+            let log = tmp.path().join("runs");
+            let plan = pytest_like_plan(&log, &["3|"]);
+            let mut outcomes = vec![
+                killed_by_test_x(1),
+                killed_by_test_x(2),
+                killed_by_test_x(3),
+            ];
+            assert_eq!(confirm(&plan, &mut outcomes), [0, 1]);
+            assert_eq!(
+                runs(&log),
+                ["|t.py::test_x", "1|t.py::test_x", "|", "1|", "2|", "3|"]
+            );
+            assert_eq!(outcomes[2].status, MutantStatus::Killed);
+            assert_eq!(outcomes[2].confirmed, Some(true));
+        }
+
+        /// Fails the first `failures` times it runs, then passes.
+        fn plan_failing_at_first(dir: &Path, failures: usize) -> ExecPlan {
+            let script = format!(
+                "n=$(cat count 2>/dev/null || echo 0); echo $((n + 1)) > count; if [ \"$n\" -lt {failures} ]; then echo 'FAILED t.py::test_x - lock is held'; exit 1; fi"
+            );
+            ExecPlan::Shell {
+                label: "sh".into(),
+                program: "sh".into(),
+                args: vec!["-c".into(), script],
+                cwd: dir.to_path_buf(),
+                extra_env: Vec::new(),
+                is_custom_cmd: true,
+                allow_zero_test_fast_path: false,
+            }
+        }
+
+        fn times_run(dir: &Path) -> String {
+            std::fs::read_to_string(dir.join("count"))
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        }
+
+        #[test]
+        fn a_suite_that_fails_clean_after_the_run_stops_it() {
+            // A killed mutant's test left a lock behind: the tests now fail with no mutant at
+            // all, so the kills after it prove nothing.
+            let tmp = tempfile::tempdir().unwrap();
+            let plan = plan_failing_at_first(tmp.path(), 2);
+            let err = suite_still_passes_clean(&plan, Duration::from_secs(20), false).unwrap_err();
+            assert!(err.is::<SuiteBrokenError>(), "{err:#}");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.starts_with(
+                    "baseline tests failed after the mutants ran (sh): t.py::test_x: lock is held\n"
+                ),
+                "{msg}"
+            );
+            assert!(msg.contains("clean up when they fail"), "{msg}");
+            assert!(!msg.contains("timed out"), "{msg}");
+            assert_eq!(times_run(tmp.path()), "2");
+
+            // After a timeout the cause may be the run that was stopped, not a careless test.
+            std::fs::remove_file(tmp.path().join("count")).unwrap();
+            let err = suite_still_passes_clean(&plan, Duration::from_secs(20), true).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("A run that timed out was stopped before it could clean up"),
+                "{msg}"
+            );
+        }
+
+        #[test]
+        fn the_whole_command_is_not_rerun_against_a_suite_that_fails_clean() {
+            // The parallel phase left the suite broken. Rerunning a kill now would "confirm"
+            // it for the wrong reason, also if the breakage is gone by the end of the run.
+            let tmp = tempfile::tempdir().unwrap();
+            let log = tmp.path().join("runs");
+            let plan = pytest_like_plan(&log, &["|", "1|"]);
+            let mut outcomes = vec![parallel_kill(1, "lock is held")];
+            let t = Duration::from_secs(20);
+            let err =
+                confirm_parallel_kills(&plan, &mut outcomes, t, t, &mut Vec::new()).unwrap_err();
+            assert!(err.is::<SuiteBrokenError>(), "{err:#}");
+            // Two tries without a mutant; the mutant was never rerun and its verdict not touched.
+            assert_eq!(runs(&log), ["|", "|"]);
+            assert_eq!(outcomes[0].confirmed, None);
+        }
+
+        #[test]
+        fn the_control_at_the_end_runs_after_kills_and_timeouts_only() {
+            let with = |status| {
+                let mut o = parallel_kill(1, "x");
+                o.status = status;
+                vec![o]
+            };
+            assert!(any_killed(&with(MutantStatus::Killed)));
+            assert!(any_killed(&with(MutantStatus::Timeout)));
+            assert!(!any_killed(&with(MutantStatus::Survived)));
+            assert!(!any_killed(&with(MutantStatus::CompileError)));
+            assert!(!any_killed(&[]));
+            assert!(any_timed_out(&with(MutantStatus::Timeout)));
+            assert!(!any_timed_out(&with(MutantStatus::Killed)));
+        }
+
+        #[test]
+        fn a_suite_that_fails_clean_once_is_called_flaky() {
+            let tmp = tempfile::tempdir().unwrap();
+            let plan = plan_failing_at_first(tmp.path(), 1);
+            let warning = suite_still_passes_clean(&plan, Duration::from_secs(20), false)
+                .unwrap()
+                .expect("a warning");
+            assert!(
+                warning.starts_with(
+                    "the tests failed once without any mutant after the mutants ran (t.py::test_x: lock is held) and passed when run again"
+                ),
+                "{warning}"
+            );
+            assert_eq!(times_run(tmp.path()), "2");
+        }
+
+        #[test]
+        fn a_suite_that_still_passes_clean_is_run_once_and_says_nothing() {
+            let tmp = tempfile::tempdir().unwrap();
+            let plan = plan_failing_at_first(tmp.path(), 0);
+            assert_eq!(
+                suite_still_passes_clean(&plan, Duration::from_secs(20), false).unwrap(),
+                None
+            );
+            assert_eq!(times_run(tmp.path()), "1");
+        }
+
+        #[test]
+        fn noisy_output_keeps_its_end() {
+            // 400 KB of noise, then the line that matters.
+            let plan = ExecPlan::Shell {
+                label: "sh".into(),
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "head -c 400000 /dev/zero | tr '\\0' 'x'; echo; echo 'FAILED t.py::test_end - boom'; exit 1".into(),
+                ],
+                cwd: std::env::temp_dir(),
+                extra_env: Vec::new(),
+                is_custom_cmd: true,
+                allow_zero_test_fast_path: false,
+            };
+            let (status, _, _, out) =
+                execute_plan_with_probe(&plan, None, None, Duration::from_secs(20));
+            assert_eq!(status, MutantStatus::Killed);
+            assert!(out.starts_with("xxxx"));
+            assert!(out.contains("[brakecheck: output truncated]"));
+            assert!(out.len() < 300_000, "kept {} bytes", out.len());
+            assert_eq!(
+                parse_failure_details(&out),
+                (Some("t.py::test_end".into()), Some("boom".into()))
+            );
+        }
     }
 }
