@@ -27,6 +27,14 @@ pub struct Cli {
     #[arg(long)]
     pub files: Vec<String>,
 
+    /// Diff mode: only mutate changed files under this path or glob, resolved like --files (repeatable). Changed tests are audited wherever they are
+    #[arg(long, value_name = "PATH", conflicts_with = "files")]
+    pub include: Vec<String>,
+
+    /// Diff mode: skip changed files under this path or glob, resolved like --files (repeatable)
+    #[arg(long, value_name = "PATH", conflicts_with = "files")]
+    pub exclude: Vec<String>,
+
     /// Diff only staged changes (--cached)
     #[arg(long)]
     pub staged: bool,
@@ -240,6 +248,8 @@ pub struct FileConfig {
     pub in_place: Option<bool>,
     pub no_default_ignore: Option<bool>,
     pub no_cache: Option<bool>,
+    /// Python interpreter for pytest/unittest runs (absolute, repo-relative, or a name on PATH)
+    pub python: Option<String>,
     #[serde(default)]
     pub ignore: Vec<String>,
 }
@@ -373,6 +383,11 @@ pub struct RunOptions {
     pub no_cache: bool,
     pub no_hollow: bool,
     pub ignore_globs: Vec<String>,
+    /// Diff-mode path filters (`--include` / `--exclude`), resolved to repo-relative paths/globs.
+    pub include_paths: Vec<String>,
+    pub exclude_paths: Vec<String>,
+    /// `python` from `.brakecheck.toml`.
+    pub python: Option<String>,
 }
 
 /// Per https://no-color.org/, NO_COLOR disables color only when present AND non-empty.
@@ -477,6 +492,130 @@ fn split_commas_outside_braces(raw_files: &[String]) -> Vec<String> {
     out
 }
 
+/// One `--files` / `--include` / `--exclude` entry resolved against the repo root.
+enum ScopeEntry {
+    /// Repo-relative glob (a leading `./` stripped), already known to match a source file.
+    Glob(String),
+    /// Existing file or directory inside the repo; `rel` is repo-relative (empty for the root).
+    Path {
+        canon: PathBuf,
+        rel: String,
+        is_dir: bool,
+    },
+}
+
+/// Shared resolution for path arguments given on the command line: globs are tried relative to
+/// the start directory (`-C` or the cwd) first and then to the repo root; plain paths resolve from
+/// the start directory first, then the repo root. Errors name the entry that matched nothing.
+struct ScopeResolver<'a> {
+    start_dir: &'a Path,
+    repo_root: &'a Path,
+    repo_canon: PathBuf,
+    start_rel: Option<String>,
+    ignore_globs: &'a [String],
+    no_default_ignore: bool,
+    pool: Option<BTreeSet<String>>,
+}
+
+impl<'a> ScopeResolver<'a> {
+    fn new(
+        start_dir: &'a Path,
+        repo_root: &'a Path,
+        ignore_globs: &'a [String],
+        no_default_ignore: bool,
+    ) -> Self {
+        let repo_canon =
+            std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        let start_canon =
+            std::fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
+        let start_rel = start_canon
+            .strip_prefix(&repo_canon)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .filter(|s| !s.is_empty());
+        Self {
+            start_dir,
+            repo_root,
+            repo_canon,
+            start_rel,
+            ignore_globs,
+            no_default_ignore,
+            pool: None,
+        }
+    }
+
+    /// Every supported source file in the repo (computed once).
+    fn pool(&mut self) -> Result<&BTreeSet<String>> {
+        if self.pool.is_none() {
+            let mut s = BTreeSet::new();
+            collect_source_files_under_dir(
+                &self.repo_canon,
+                &self.repo_canon,
+                self.ignore_globs,
+                self.no_default_ignore,
+                &mut s,
+            )?;
+            self.pool = Some(s);
+        }
+        Ok(self.pool.as_ref().unwrap())
+    }
+
+    fn resolve(&mut self, trimmed: &str) -> Result<ScopeEntry> {
+        if trimmed.contains('*') || trimmed.contains('?') || trimmed.contains('{') {
+            let norm_pat = trimmed
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_string();
+            let sub_pat = self
+                .start_rel
+                .as_ref()
+                .filter(|sub| !norm_pat.starts_with(&format!("{sub}/")) && norm_pat != **sub)
+                .map(|sub| format!("{sub}/{norm_pat}"));
+            let pool = self.pool()?;
+            // Try cwd-relative glob first when run from a subdirectory, then fall back to repo-root-relative.
+            for pat in sub_pat.into_iter().chain([norm_pat]) {
+                if pool.iter().any(|rel| crate::glob_matches(&pat, rel)) {
+                    return Ok(ScopeEntry::Glob(pat));
+                }
+            }
+            anyhow::bail!(
+                "glob pattern '{}' matched 0 supported source files",
+                trimmed
+            );
+        }
+
+        let p = Path::new(trimmed);
+        let candidate = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            let from_start = self.start_dir.join(p);
+            if from_start.exists() {
+                from_start
+            } else {
+                self.repo_root.join(p)
+            }
+        };
+        if !candidate.exists() {
+            anyhow::bail!("file or directory not found: {}", candidate.display());
+        }
+        let canon = std::fs::canonicalize(&candidate)
+            .with_context(|| format!("resolve {}", candidate.display()))?;
+        let rel = canon
+            .strip_prefix(&self.repo_canon)
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "path '{}' is outside repository root '{}'",
+                    trimmed,
+                    self.repo_canon.display()
+                )
+            })?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let is_dir = canon.is_dir();
+        Ok(ScopeEntry::Path { canon, rel, is_dir })
+    }
+}
+
 /// Resolve explicit `--files` entries supporting regular files, directories (recursively expanded),
 /// and glob patterns (including cwd-relative globs and brace globs like `src/**/*.{ts,py}`).
 fn resolve_explicit_files(
@@ -486,108 +625,82 @@ fn resolve_explicit_files(
     ignore_globs: &[String],
     no_default_ignore: bool,
 ) -> Result<Vec<String>> {
-    let repo_canon = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
-    let start_canon = std::fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
-    let start_rel = start_canon
-        .strip_prefix(&repo_canon)
-        .ok()
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .filter(|s| !s.is_empty());
+    let mut resolver = ScopeResolver::new(start_dir, repo_root, ignore_globs, no_default_ignore);
     let mut resolved = BTreeSet::new();
-    let mut all_repo_source_files: Option<BTreeSet<String>> = None;
 
     for trimmed in split_commas_outside_braces(raw_files) {
-        if trimmed.contains('*') || trimmed.contains('?') || trimmed.contains('{') {
-            let norm_pat = trimmed
-                .replace('\\', "/")
-                .trim_start_matches("./")
-                .to_string();
-            let pool = match &all_repo_source_files {
-                Some(p) => p,
-                None => {
-                    let mut s = BTreeSet::new();
-                    collect_source_files_under_dir(
-                        &repo_canon,
-                        &repo_canon,
-                        ignore_globs,
-                        no_default_ignore,
-                        &mut s,
-                    )?;
-                    all_repo_source_files = Some(s);
-                    all_repo_source_files.as_ref().unwrap()
-                }
-            };
-            // Try cwd-relative glob first when run from a subdirectory, then fall back to repo-root-relative.
-            let mut matched_any = false;
-            if let Some(ref sub) = start_rel
-                && !norm_pat.starts_with(&format!("{sub}/"))
-                && norm_pat != *sub
-            {
-                let sub_pat = format!("{sub}/{norm_pat}");
-                for rel in pool {
-                    if crate::glob_matches(&sub_pat, rel) {
+        match resolver.resolve(&trimmed)? {
+            ScopeEntry::Glob(pat) => {
+                for rel in resolver.pool()? {
+                    if crate::glob_matches(&pat, rel) {
                         resolved.insert(rel.clone());
-                        matched_any = true;
                     }
                 }
             }
-            if !matched_any {
-                for rel in pool {
-                    if crate::glob_matches(&norm_pat, rel) {
-                        resolved.insert(rel.clone());
-                        matched_any = true;
-                    }
+            ScopeEntry::Path {
+                canon,
+                is_dir: true,
+                ..
+            } => {
+                let before = resolved.len();
+                collect_source_files_under_dir(
+                    &canon,
+                    &resolver.repo_canon,
+                    ignore_globs,
+                    no_default_ignore,
+                    &mut resolved,
+                )?;
+                if resolved.len() == before {
+                    anyhow::bail!("directory '{}' contains 0 supported source files", trimmed);
                 }
             }
-            if !matched_any {
-                anyhow::bail!(
-                    "glob pattern '{}' matched 0 supported source files",
-                    trimmed
-                );
+            ScopeEntry::Path { rel, .. } => {
+                resolved.insert(rel);
             }
-            continue;
-        }
-
-        let p = Path::new(&trimmed);
-        let candidate = if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            let from_start = start_dir.join(p);
-            if from_start.exists() {
-                from_start
-            } else {
-                repo_root.join(p)
-            }
-        };
-        if !candidate.exists() {
-            anyhow::bail!("file or directory not found: {}", candidate.display());
-        }
-        let canon = std::fs::canonicalize(&candidate)
-            .with_context(|| format!("resolve {}", candidate.display()))?;
-        let rel = canon.strip_prefix(&repo_canon).map_err(|_| {
-            anyhow::anyhow!(
-                "path '{}' is outside repository root '{}'",
-                trimmed,
-                repo_canon.display()
-            )
-        })?;
-        if canon.is_dir() {
-            let before = resolved.len();
-            collect_source_files_under_dir(
-                &canon,
-                &repo_canon,
-                ignore_globs,
-                no_default_ignore,
-                &mut resolved,
-            )?;
-            if resolved.len() == before {
-                anyhow::bail!("directory '{}' contains 0 supported source files", trimmed);
-            }
-        } else {
-            resolved.insert(rel.to_string_lossy().replace('\\', "/"));
         }
     }
     Ok(resolved.into_iter().collect())
+}
+
+/// Resolve `--include` / `--exclude` entries the same way `--files` resolves its entries, into
+/// repo-relative paths or globs for matching changed files (a directory matches everything below it).
+fn resolve_path_filters(
+    start_dir: &Path,
+    repo_root: &Path,
+    raw: &[String],
+    ignore_globs: &[String],
+    no_default_ignore: bool,
+    must_hold_sources: bool,
+) -> Result<Vec<String>> {
+    let mut resolver = ScopeResolver::new(start_dir, repo_root, ignore_globs, no_default_ignore);
+    let mut out = Vec::new();
+    for trimmed in split_commas_outside_braces(raw) {
+        out.push(match resolver.resolve(&trimmed)? {
+            ScopeEntry::Glob(pat) => pat,
+            // `--include docs` must fail like `--files docs`, not pass as an empty scope.
+            ScopeEntry::Path {
+                canon,
+                is_dir: true,
+                ..
+            } if must_hold_sources && {
+                let mut found = BTreeSet::new();
+                collect_source_files_under_dir(
+                    &canon,
+                    &resolver.repo_canon,
+                    ignore_globs,
+                    no_default_ignore,
+                    &mut found,
+                )?;
+                found.is_empty()
+            } =>
+            {
+                anyhow::bail!("directory '{}' contains 0 supported source files", trimmed)
+            }
+            ScopeEntry::Path { rel, .. } if rel.is_empty() => "**".to_string(),
+            ScopeEntry::Path { rel, .. } => rel,
+        });
+    }
+    Ok(out)
 }
 
 impl RunOptions {
@@ -603,6 +716,22 @@ impl RunOptions {
             &cli.files,
             &fc.ignore,
             no_default_ignore,
+        )?;
+        let include_paths = resolve_path_filters(
+            &start_dir,
+            &repo_root,
+            &cli.include,
+            &fc.ignore,
+            no_default_ignore,
+            true,
+        )?;
+        let exclude_paths = resolve_path_filters(
+            &start_dir,
+            &repo_root,
+            &cli.exclude,
+            &fc.ignore,
+            no_default_ignore,
+            false,
         )?;
 
         let default_workers = std::thread::available_parallelism()
@@ -682,6 +811,9 @@ impl RunOptions {
             no_cache: cli.no_cache || fc.no_cache.unwrap_or(false),
             no_hollow: cli.no_hollow,
             ignore_globs: fc.ignore,
+            include_paths,
+            exclude_paths,
+            python: fc.python,
         })
     }
 
@@ -758,6 +890,9 @@ impl RunOptions {
             no_cache: fc.no_cache.unwrap_or(false),
             no_hollow: false,
             ignore_globs: fc.ignore,
+            include_paths: Vec::new(),
+            exclude_paths: Vec::new(),
+            python: fc.python,
         })
     }
 }

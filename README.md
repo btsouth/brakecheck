@@ -67,6 +67,9 @@ brakecheck main...HEAD --fail-under 80 --fail-on-hollow
 brakecheck --files src/auth/
 brakecheck --files "src/billing/**/*.{ts,py}"
 
+# Limit a diff run to part of the repo (paths or globs resolved like --files; keys stay the same)
+brakecheck main...HEAD --include services/api --exclude services/api/windows
+
 # Re-verify a single fixed survivor by its 8-char stable key
 brakecheck --only a1b2c3d4
 
@@ -207,6 +210,7 @@ fail_under = 80
 fail_on_hollow = true
 all_tests = false
 baseline_timeout_secs = 120
+python = "../venvs/app/bin/python"  # pytest/unittest interpreter; default: .venv, uv, poetry, then python3
 ignore = ["src/generated/", "**/*.stories.tsx"]
 ```
 

@@ -220,6 +220,14 @@ impl ExecPlan {
         }
     }
 
+    /// True when the command was given the shadow copy's vitest wrapper config.
+    pub fn uses_vitest_shadow_config(&self) -> bool {
+        match self {
+            Self::Shell { args, .. } => args.iter().any(|a| a.contains(VITEST_SHADOW_CONFIG)),
+            _ => false,
+        }
+    }
+
     pub fn has_browser_e2e(&self) -> bool {
         match self {
             Self::Shell { program, args, .. } => is_browser_e2e_step(program, args),
@@ -285,6 +293,64 @@ impl ExecPlan {
             },
         }
     }
+}
+
+/// The unmutated baseline did not finish within `--baseline-timeout-secs`.
+#[derive(Debug)]
+pub struct BaselineTimeout {
+    pub secs: u64,
+    pub label: String,
+}
+
+impl BaselineTimeout {
+    pub(crate) fn new(requested_secs: u64, label: &str) -> Self {
+        Self {
+            // Same floor as the timeout actually applied to the baseline run.
+            secs: requested_secs.max(5),
+            label: label.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for BaselineTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "baseline tests failed before mutating ({}): exceeded {}s; raise the limit with --baseline-timeout-secs <seconds> (or baseline_timeout_secs in .brakecheck.toml)",
+            self.label, self.secs
+        )
+    }
+}
+
+impl std::error::Error for BaselineTimeout {}
+
+/// The unmutated baseline exited with a failure. `Display` is the message shown to the user.
+#[derive(Debug)]
+pub struct BaselineFailed {
+    message: String,
+    /// Vite refused a file outside its allowed roots (`Denied ID ...`), which happens in a
+    /// shadow copy whose `node_modules` is a symlink into the real repo.
+    pub vite_denied_id: bool,
+}
+
+impl std::fmt::Display for BaselineFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for BaselineFailed {}
+
+/// Vite's refusal to serve a file outside `server.fs.allow`.
+fn output_has_vite_denied_id(out: &str) -> bool {
+    out.lines()
+        .any(|l| l.contains("Denied ID ") && l.contains("node_modules"))
+}
+
+/// True when the baseline failed because Vite denied a path under a linked `node_modules`.
+pub fn baseline_hit_vite_denied_id(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<BaselineFailed>()
+        .is_some_and(|b| b.vite_denied_id)
 }
 
 fn which_exists(bin: &str) -> bool {
@@ -687,6 +753,8 @@ pub fn prepare_plan_for_group(
     mutants: &[Mutant],
     explicit_cmds: &[String],
     all_tests: bool,
+    python: Option<&str>,
+    vite_fs_allow: bool,
 ) -> Result<ExecPlan> {
     if explicit_cmds.len() == 1 {
         let cmd_str = &explicit_cmds[0];
@@ -722,13 +790,20 @@ pub fn prepare_plan_for_group(
         .collect();
 
     match family {
-        "js" => detect_js_plan(work_dir, project_root, &changed_files, all_tests),
+        "js" => detect_js_plan(
+            work_dir,
+            project_root,
+            &changed_files,
+            all_tests,
+            vite_fs_allow && work_dir != orig_repo_dir,
+        ),
         "python" => detect_python_plan(
             orig_repo_dir,
             work_dir,
             project_root,
             &changed_files,
             all_tests,
+            python,
         ),
         "go" => prepare_go_compile_once(work_dir, project_root, &changed_files, all_tests),
         "rust" => prepare_rust_compile_once(orig_repo_dir, work_dir, project_root, all_tests),
@@ -738,6 +813,7 @@ pub fn prepare_plan_for_group(
             project_root,
             &changed_files,
             all_tests,
+            python,
         ),
     }
 }
@@ -936,11 +1012,161 @@ fn parse_js_test_script(pkg_raw: &str, chosen_runner: &str) -> JsTestScriptHints
     hints
 }
 
+pub const VITEST_SHADOW_CONFIG: &str = ".brakecheck.vitest.config.mjs";
+
+/// The config file vitest would load from `project_root`: an explicit `--config`/`-c`, else the
+/// first `vitest.config.*` / `vite.config.*` found walking up to `work_dir` (vitest searches
+/// upward the same way). Returns the path relative to `project_root`.
+fn vitest_config_rel(work_dir: &Path, project_root: &Path, args: &[String]) -> Option<PathBuf> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if let Some(v) = a.strip_prefix("--config=") {
+            return Some(PathBuf::from(v));
+        }
+        if (a == "--config" || a == "-c") && i + 1 < args.len() {
+            return Some(PathBuf::from(&args[i + 1]));
+        }
+        i += 1;
+    }
+    let mut up = PathBuf::new();
+    let mut dir = project_root;
+    loop {
+        for name in ["vitest.config", "vite.config"] {
+            for ext in ["ts", "mts", "cts", "js", "mjs", "cjs"] {
+                let file = format!("{name}.{ext}");
+                if dir.join(&file).is_file() {
+                    return Some(up.join(file));
+                }
+            }
+        }
+        if dir == work_dir {
+            return None;
+        }
+        dir = dir.parent()?;
+        up.push("..");
+    }
+}
+
+/// In a shadow copy `node_modules` is a symlink into the real repo, so Vite resolves packages to
+/// real paths outside its allowed root and refuses asset imports such as
+/// `Denied ID .../node_modules/pkg/font.woff2?url`. Write a wrapper next to the project's vitest
+/// config, in the temporary copy only, that loads that config and adds the copy's root plus the
+/// real `node_modules` targets to `server.fs.allow`, then point vitest at the wrapper. The real
+/// repo and its config are never written. Only used as a retry after a baseline that Vite denied
+/// (`Denied ID`): an `.mjs` wrapper makes Vite load the user's config as ESM, which breaks configs
+/// that call `require()`. Leaves `args` alone when nothing needs allowing or the
+/// layout is one it does not handle (`--root`, a config outside the copy).
+fn add_shadow_vite_fs_allow(work_dir: &Path, project_root: &Path, args: &mut Vec<String>) {
+    if args
+        .iter()
+        .any(|a| a == "--root" || a == "-r" || a.starts_with("--root="))
+    {
+        return;
+    }
+    let mut real_node_modules = Vec::new();
+    let mut dir = Some(project_root);
+    while let Some(d) = dir {
+        let nm = d.join("node_modules");
+        if std::fs::symlink_metadata(&nm).is_ok_and(|m| m.file_type().is_symlink())
+            && let Ok(real) = std::fs::canonicalize(&nm)
+        {
+            real_node_modules.push(real.to_string_lossy().to_string());
+        }
+        if d == work_dir {
+            break;
+        }
+        dir = d.parent();
+    }
+    if real_node_modules.is_empty() {
+        return;
+    }
+
+    let base_rel = vitest_config_rel(work_dir, project_root, args);
+    if base_rel.as_ref().is_some_and(|p| p.is_absolute()) {
+        return;
+    }
+    let wrapper_dir_rel = base_rel
+        .as_ref()
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let Ok(wrapper_dir) = std::fs::canonicalize(project_root.join(&wrapper_dir_rel)) else {
+        return;
+    };
+    let Ok(work_canon) = std::fs::canonicalize(work_dir) else {
+        return;
+    };
+    let Ok(inside) = wrapper_dir.strip_prefix(&work_canon) else {
+        return;
+    };
+    let to_copy_root = if inside.as_os_str().is_empty() {
+        ".".to_string()
+    } else {
+        vec![".."; inside.components().count()].join("/")
+    };
+
+    let import_line = match base_rel.as_ref().and_then(|p| p.file_name()) {
+        Some(name) => format!(
+            "import base from {};\n",
+            serde_json::json!(format!("./{}", name.to_string_lossy()))
+        ),
+        None => "const base = {};\n".to_string(),
+    };
+    let wrapper = format!(
+        "// Written by brakecheck into a temporary test copy; not part of the project.\n\
+         import {{ dirname, resolve }} from \"node:path\";\n\
+         import {{ fileURLToPath }} from \"node:url\";\n\
+         {import_line}\
+         const here = dirname(fileURLToPath(import.meta.url));\n\
+         const extra = [resolve(here, {root}), ...{real}];\n\
+         const withAllow = (cfg) => {{\n\
+         \x20 const c = {{ ...(cfg ?? {{}}) }};\n\
+         \x20 const server = {{ ...(c.server ?? {{}}) }};\n\
+         \x20 const fs = {{ ...(server.fs ?? {{}}) }};\n\
+         \x20 fs.allow = [...(fs.allow ?? []), ...extra];\n\
+         \x20 return {{ ...c, server: {{ ...server, fs }} }};\n\
+         }};\n\
+         export default async (env) =>\n\
+         \x20 withAllow(await (typeof base === \"function\" ? base(env) : base));\n",
+        root = serde_json::json!(to_copy_root),
+        real = serde_json::json!(real_node_modules),
+    );
+    if std::fs::write(wrapper_dir.join(VITEST_SHADOW_CONFIG), wrapper).is_err() {
+        return;
+    }
+
+    let mut out = Vec::with_capacity(args.len() + 2);
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a.starts_with("--config=") {
+            i += 1;
+            continue;
+        }
+        if (a == "--config" || a == "-c") && i + 1 < args.len() {
+            i += 2;
+            continue;
+        }
+        out.push(a.clone());
+        i += 1;
+    }
+    out.push("--config".into());
+    out.push(
+        wrapper_dir_rel
+            .join(VITEST_SHADOW_CONFIG)
+            .to_string_lossy()
+            .replace('\\', "/"),
+    );
+    *args = out;
+}
+
 fn detect_js_plan(
     work_dir: &Path,
     project_root: &Path,
     changed_files: &[String],
     all_tests: bool,
+    vite_fs_allow: bool,
 ) -> Result<ExecPlan> {
     let pkg_raw = std::fs::read_to_string(project_root.join("package.json")).unwrap_or_default();
     let root_pkg_raw = if project_root != work_dir {
@@ -1094,6 +1320,9 @@ fn detect_js_plan(
             };
 
         args.extend(script_hints.extra_flags.iter().cloned());
+        if vite_fs_allow {
+            add_shadow_vite_fs_allow(work_dir, project_root, &mut args);
+        }
         if use_npx {
             args.insert(0, "vitest".into());
             args.insert(0, "--no-install".into());
@@ -1367,7 +1596,11 @@ fn detect_python_plan(
     project_root: &Path,
     changed_files: &[String],
     all_tests: bool,
+    python: Option<&str>,
 ) -> Result<ExecPlan> {
+    let configured_py = python
+        .map(|p| resolve_configured_python(orig_repo_dir, p))
+        .transpose()?;
     let extra_env = python_shadow_env(orig_repo_dir, work_dir, project_root);
     let related = if all_tests {
         None
@@ -1395,6 +1628,16 @@ fn detect_python_plan(
             allow_zero_test_fast_path: false,
         }
     };
+
+    // A configured interpreter skips venv/uv/poetry detection entirely.
+    if let Some(py) = configured_py {
+        return Ok(python_interpreter_plan(
+            &py,
+            project_root,
+            extra_env.clone(),
+            build_pytest,
+        ));
+    }
 
     for venv_py in [
         ".venv/bin/python",
@@ -1500,6 +1743,21 @@ fn detect_python_plan(
     } else {
         "python"
     };
+    Ok(python_interpreter_plan(
+        py,
+        project_root,
+        extra_env.clone(),
+        build_pytest,
+    ))
+}
+
+/// `<py> -m pytest` when pytest is importable, else `<py> -m unittest discover`.
+fn python_interpreter_plan(
+    py: &str,
+    project_root: &Path,
+    extra_env: Vec<(String, String)>,
+    build_pytest: impl Fn(String, String) -> ExecPlan,
+) -> ExecPlan {
     let has_pytest = Command::new(py)
         .args(["-m", "pytest", "--version"])
         .stdout(Stdio::null())
@@ -1508,7 +1766,7 @@ fn detect_python_plan(
         .map(|s| s.success())
         .unwrap_or(false);
     if has_pytest {
-        return Ok(build_pytest(py.into(), format!("{py} -m pytest")));
+        return build_pytest(py.into(), format!("{py} -m pytest"));
     }
 
     let mut args = vec![
@@ -1521,7 +1779,7 @@ fn detect_python_plan(
         args.push("-s".into());
         args.push("tests".into());
     }
-    Ok(ExecPlan::Shell {
+    ExecPlan::Shell {
         label: format!("{py} -m unittest"),
         program: py.into(),
         args,
@@ -1529,7 +1787,29 @@ fn detect_python_plan(
         extra_env,
         is_custom_cmd: false,
         allow_zero_test_fast_path: true,
-    })
+    }
+}
+
+/// Resolve `python = "..."` from `.brakecheck.toml`: absolute paths as given, paths with a
+/// separator relative to the real repo root (never the shadow copy, which only links `.venv`),
+/// bare names through PATH. Not canonicalized: a venv's `bin/python` must keep its venv path.
+fn resolve_configured_python(orig_repo_dir: &Path, raw: &str) -> Result<String> {
+    let raw = raw.trim();
+    let p = Path::new(raw);
+    let found = if p.is_absolute() {
+        p.is_file().then(|| p.to_path_buf())
+    } else if raw.contains('/') || raw.contains('\\') {
+        let joined = orig_repo_dir.join(p);
+        joined.is_file().then_some(joined)
+    } else {
+        (!raw.is_empty() && which_exists(raw)).then(|| PathBuf::from(raw))
+    };
+    match found {
+        Some(path) => Ok(path.to_string_lossy().to_string()),
+        None => anyhow::bail!(
+            "python = {raw:?} in .brakecheck.toml: interpreter not found (absolute path, path relative to the repo root, or a name on PATH)"
+        ),
+    }
 }
 
 fn prepare_go_compile_once(
@@ -2725,6 +3005,10 @@ pub fn run_mutants(
         return Ok((base_ms, outcomes, Vec::new()));
     }
 
+    if base_status == MutantStatus::Timeout {
+        return Err(BaselineTimeout::new(baseline_timeout_secs, plan.label()).into());
+    }
+
     if base_status != MutantStatus::Survived {
         let tail: String = base_out
             .chars()
@@ -2748,11 +3032,15 @@ pub fn run_mutants(
             },
             _ => String::new(),
         };
-        anyhow::bail!(
-            "baseline tests failed before mutating ({}):\n{first_failure}{}{deno_hint}",
-            plan.label(),
-            tail.trim()
-        );
+        return Err(BaselineFailed {
+            message: format!(
+                "baseline tests failed before mutating ({}):\n{first_failure}{}{deno_hint}",
+                plan.label(),
+                tail.trim()
+            ),
+            vite_denied_id: output_has_vite_denied_id(&base_out),
+        }
+        .into());
     }
 
     let reached_ids = probe_path.map(read_probe_reached_ids).unwrap_or_default();
@@ -3017,8 +3305,14 @@ mod tests {
         .unwrap();
         std::fs::write(pkg.join("src/a.ts"), "export const x = 1;\n").unwrap();
 
-        let plan =
-            detect_js_plan(root, &pkg, &["packages/legacy/src/a.ts".to_string()], false).unwrap();
+        let plan = detect_js_plan(
+            root,
+            &pkg,
+            &["packages/legacy/src/a.ts".to_string()],
+            false,
+            false,
+        )
+        .unwrap();
         assert!(
             plan.label().starts_with("jest"),
             "expected jest for legacy package, got {}",
@@ -3055,8 +3349,14 @@ mod tests {
         .unwrap();
         std::fs::write(pkg.join("src/app.ts"), "export const ok = true;\n").unwrap();
 
-        let plan =
-            detect_js_plan(root, &pkg, &["apps/server/src/app.ts".to_string()], false).unwrap();
+        let plan = detect_js_plan(
+            root,
+            &pkg,
+            &["apps/server/src/app.ts".to_string()],
+            false,
+            false,
+        )
+        .unwrap();
         assert!(
             plan.label().starts_with("vp test related"),
             "expected vp test related, got {}",
@@ -3081,7 +3381,7 @@ mod tests {
             r#"{"devDependencies":{"vitest":"^3.0.0"}}"#,
         )
         .unwrap();
-        let plan = detect_js_plan(root, root, &["src/a.ts".to_string()], false).unwrap();
+        let plan = detect_js_plan(root, root, &["src/a.ts".to_string()], false, false).unwrap();
         if let ExecPlan::Shell { args, .. } = plan {
             assert_eq!(args[0], "--no-install");
         } else {
@@ -3105,7 +3405,7 @@ mod tests {
         )
         .unwrap();
 
-        let plan = detect_js_plan(root, root, &["src/a.ts".to_string()], false).unwrap();
+        let plan = detect_js_plan(root, root, &["src/a.ts".to_string()], false, false).unwrap();
         if let ExecPlan::Shell {
             args, extra_env, ..
         } = plan
@@ -3124,7 +3424,7 @@ mod tests {
             r#"{"scripts":{"test":"npm run build && vitest run"},"devDependencies":{"vitest":"^3.0.0"}}"#,
         )
         .unwrap();
-        let chained = detect_js_plan(root, root, &["src/a.ts".to_string()], false).unwrap();
+        let chained = detect_js_plan(root, root, &["src/a.ts".to_string()], false, false).unwrap();
         assert!(
             chained.label() == "npm test" || chained.label() == "pnpm test",
             "expected npm/pnpm test for chained script, got {}",
@@ -3839,6 +4139,200 @@ mod tests {
             assert_eq!(
                 parse_failure_details(&out),
                 (Some("t.py::test_end".into()), Some("boom".into()))
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shadow_vitest_gets_fs_allow_wrapper_and_real_repo_is_untouched() {
+        let real_tmp = tempfile::tempdir().unwrap();
+        let shadow_tmp = tempfile::tempdir().unwrap();
+        let real = real_tmp.path();
+        let shadow = shadow_tmp.path();
+        // Real repo: installed packages and the user's config at the root, an app one level down.
+        std::fs::create_dir_all(real.join("node_modules/demo-font")).unwrap();
+        std::fs::write(real.join("node_modules/demo-font/a.woff2"), "x").unwrap();
+        let user_cfg =
+            "export default ({ mode }) => ({ mode, server: { fs: { allow: ['/custom'] } } });\n";
+        std::fs::write(real.join("vite.config.mjs"), user_cfg).unwrap();
+        // Shadow copy as prepare_isolated_copy makes it: files copied, node_modules linked.
+        std::fs::create_dir_all(shadow.join("app")).unwrap();
+        std::fs::write(shadow.join("vite.config.mjs"), user_cfg).unwrap();
+        std::os::unix::fs::symlink(real.join("node_modules"), shadow.join("node_modules")).unwrap();
+        let app = shadow.join("app");
+
+        let mut args = vec!["run".to_string(), "--reporter=dot".to_string()];
+        add_shadow_vite_fs_allow(shadow, &app, &mut args);
+        assert_eq!(
+            args,
+            [
+                "run",
+                "--reporter=dot",
+                "--config",
+                "../.brakecheck.vitest.config.mjs"
+            ]
+        );
+        let wrapper = shadow.join(VITEST_SHADOW_CONFIG);
+        assert!(wrapper.is_file());
+        assert!(!real.join(VITEST_SHADOW_CONFIG).exists());
+        assert_eq!(
+            std::fs::read_to_string(real.join("vite.config.mjs")).unwrap(),
+            user_cfg
+        );
+
+        // An explicit config from the test script is wrapped in place of the found one.
+        std::fs::create_dir_all(app.join("cfg")).unwrap();
+        std::fs::write(app.join("cfg/unit.mjs"), user_cfg).unwrap();
+        let mut explicit = vec!["run".to_string(), "-c".into(), "cfg/unit.mjs".into()];
+        add_shadow_vite_fs_allow(shadow, &app, &mut explicit);
+        assert_eq!(
+            explicit,
+            ["run", "--config", "cfg/.brakecheck.vitest.config.mjs"]
+        );
+
+        // `--config=` form, and `--root` (layout not handled) leaves args alone.
+        let mut eq_form = vec!["run".to_string(), "--config=cfg/unit.mjs".into()];
+        add_shadow_vite_fs_allow(shadow, &app, &mut eq_form);
+        assert_eq!(
+            eq_form,
+            ["run", "--config", "cfg/.brakecheck.vitest.config.mjs"]
+        );
+        for root_flag in [["--root", "x"], ["-r", "x"], ["--root=x", "--bail=1"]] {
+            let mut rooted = vec!["run".to_string(), root_flag[0].into(), root_flag[1].into()];
+            let before = rooted.clone();
+            add_shadow_vite_fs_allow(shadow, &app, &mut rooted);
+            assert_eq!(rooted, before);
+        }
+
+        // The plan builder applies it to vitest runs in a shadow copy only.
+        std::fs::write(
+            app.join("package.json"),
+            r#"{"devDependencies":{"vitest":"^3.0.0"}}"#,
+        )
+        .unwrap();
+        let shadow_plan = detect_js_plan(shadow, &app, &[], true, true).unwrap();
+        let ExecPlan::Shell { args: sargs, .. } = shadow_plan else {
+            panic!("expected shell plan");
+        };
+        assert!(sargs.ends_with(&["--config".into(), "../.brakecheck.vitest.config.mjs".into()]));
+        let real_plan = detect_js_plan(shadow, &app, &[], true, false).unwrap();
+        let ExecPlan::Shell { args: rargs, .. } = real_plan else {
+            panic!("expected shell plan");
+        };
+        assert!(!rargs.iter().any(|a| a == "--config"), "{rargs:?}");
+
+        // Search and node_modules lookup stop at the copy's root: a config and a linked
+        // node_modules above it belong to something else.
+        let outer = tempfile::tempdir().unwrap();
+        std::fs::write(outer.path().join("vite.config.mjs"), user_cfg).unwrap();
+        std::os::unix::fs::symlink(real.join("node_modules"), outer.path().join("node_modules"))
+            .unwrap();
+        let inner = outer.path().join("copy");
+        std::fs::create_dir_all(&inner).unwrap();
+        assert_eq!(vitest_config_rel(&inner, &inner, &[]), None);
+        let mut inner_args = vec!["run".to_string()];
+        add_shadow_vite_fs_allow(&inner, &inner, &mut inner_args);
+        assert_eq!(inner_args, ["run"]);
+        assert!(!inner.join(VITEST_SHADOW_CONFIG).exists());
+
+        // Nothing linked (in-place layout): args stay as they were and nothing is written.
+        let plain = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(plain.path().join("node_modules")).unwrap();
+        let mut untouched = vec!["run".to_string()];
+        add_shadow_vite_fs_allow(plain.path(), plain.path(), &mut untouched);
+        assert_eq!(untouched, ["run"]);
+        assert!(!plain.path().join(VITEST_SHADOW_CONFIG).exists());
+
+        // Load the wrapper with node the way vite does (default export called with the env).
+        if !which_exists("node") {
+            eprintln!("node not found; skipping wrapper evaluation");
+            return;
+        }
+        let canon = |p: &Path| {
+            std::fs::canonicalize(p)
+                .unwrap()
+                .to_string_lossy()
+                .to_string()
+        };
+        let eval_allow = |wrapper: &Path| -> Vec<String> {
+            let out = Command::new("node")
+                .args([
+                    "--input-type=module",
+                    "-e",
+                    &format!(
+                        "const m = await import({:?}); console.log(JSON.stringify(await m.default({{ mode: 'test' }})));",
+                        format!("file://{}", wrapper.display())
+                    ),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "node: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let cfg: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(cfg["mode"], "test", "user config not applied: {cfg}");
+            cfg["server"]["fs"]["allow"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect()
+        };
+        let expected = vec![
+            "/custom".to_string(),
+            canon(shadow),
+            canon(&real.join("node_modules")),
+        ];
+        // The wrapper two levels down must still allow the copy's root, not its own folder.
+        assert_eq!(
+            eval_allow(&app.join("cfg").join(VITEST_SHADOW_CONFIG)),
+            expected
+        );
+        let allow = eval_allow(&wrapper);
+        assert_eq!(
+            allow,
+            vec![
+                "/custom".to_string(),
+                canon(shadow),
+                canon(&real.join("node_modules"))
+            ]
+        );
+    }
+
+    #[test]
+    fn vite_denied_id_needs_the_refusal_of_a_node_modules_path() {
+        assert!(output_has_vite_denied_id(
+            "x\nError: Denied ID /r/node_modules/demo-font/a.woff2?url\n"
+        ));
+        assert!(!output_has_vite_denied_id(
+            "Error: Denied ID /r/src/a.woff2?url\n"
+        ));
+        assert!(!output_has_vite_denied_id(
+            "FAIL node_modules/demo/x.test.js: expected 1, got 2\n"
+        ));
+    }
+
+    #[test]
+    fn configured_python_resolves_paths_against_the_real_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        std::fs::create_dir_all(repo.join("tools")).unwrap();
+        std::fs::write(repo.join("tools/py"), "").unwrap();
+        let abs = repo.join("tools/py").to_string_lossy().to_string();
+
+        assert_eq!(resolve_configured_python(repo, "tools/py").unwrap(), abs);
+        assert_eq!(resolve_configured_python(repo, &abs).unwrap(), abs);
+        assert!(resolve_configured_python(repo, "tools/missing").is_err());
+        assert!(resolve_configured_python(repo, "/no/such/bin/python").is_err());
+        assert!(resolve_configured_python(repo, "no-such-python-brakecheck").is_err());
+        assert!(resolve_configured_python(repo, "  ").is_err());
+        if which_exists("python3") {
+            assert_eq!(
+                resolve_configured_python(repo, "python3").unwrap(),
+                "python3"
             );
         }
     }
