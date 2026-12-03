@@ -3894,6 +3894,61 @@ fn kills_seen_only_while_mutants_run_in_parallel_are_retracted_for_a_custom_comm
     parallel_run_matches_serial_run(&["--cmd", &cmd], true);
 }
 
+/// The recheck of parallel kills reports progress on stderr by the same rules as the mutation
+/// phase: a plain line at the start and at the end when there is more than one to run, and
+/// nothing for a single one.
+#[test]
+fn rechecking_parallel_kills_reports_progress_like_the_mutation_phase() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let shared = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    write_python_suite_with_a_shared_lock(&root);
+
+    let (report, stderr) = run_json(&root, &shared, &["--workers", "4"]);
+    let tested = report["tested"].as_u64().unwrap();
+    let killed = report["killed_mutants"].as_array().unwrap().len();
+    let retracted = report["survivors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s.get("unreproduced_failure").is_some())
+        .count();
+    let rechecked = killed + retracted;
+    assert!(rechecked > 1, "{report}");
+    assert!(
+        stderr.contains(&format!("brakecheck: running 0/{tested} mutants")),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "brakecheck: rechecking kills alone: 0/{rechecked}..."
+        )),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "brakecheck: rechecking kills alone: {rechecked}/{rechecked} ({killed} failed again, {retracted} passed alone, ETA 0s)"
+        )),
+        "{stderr}"
+    );
+    assert!(!stderr.contains('\r'), "no TTY redraws in a log: {stderr}");
+    // The recheck line comes after the mutation phase is done.
+    let mutants_done = stderr
+        .find(&format!("{tested}/{tested} mutants"))
+        .unwrap_or_else(|| panic!("{stderr}"));
+    let recheck_start = stderr.find("rechecking kills alone: 0/").unwrap();
+    assert!(mutants_done < recheck_start, "{stderr}");
+
+    // One kill on its own: no mutation progress, and no recheck progress.
+    let key = report["killed_mutants"][0]["key"].as_str().unwrap();
+    let (one, one_err) = run_json(&root, &shared, &["--workers", "4", "--only", key]);
+    assert_eq!(one["tested"].as_u64(), Some(1), "{one}");
+    assert!(!one_err.contains("mutants ("), "{one_err}");
+    assert!(!one_err.contains("rechecking kills alone"), "{one_err}");
+}
+
 #[test]
 fn go_kills_seen_only_while_mutants_run_in_parallel_are_retracted() {
     let has_go = StdCmd::new("go")
@@ -5264,4 +5319,152 @@ exit 0
     );
     assert!(stderr.contains("Denied ID"), "stderr: {stderr}");
     assert!(!stderr.contains("Dynamic require"), "stderr: {stderr}");
+}
+
+/// Entries 13, 15, 16 and 17 of the field notes: dry-run JSON keeps `survivors` and
+/// `score_pct: 100.0` for v0.5.0 scripts but adds `candidates`, survivors carry a nested
+/// `nearest_test`, progress reaches stderr when it is not a TTY, and the sample rule is shown.
+#[test]
+fn reports_show_candidates_sample_rule_progress_and_nearest_test() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for dir in ["pkg/app", "pkg/tests/unit"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for init in [
+        "pkg/__init__.py",
+        "pkg/app/__init__.py",
+        "pkg/tests/__init__.py",
+        "pkg/tests/unit/__init__.py",
+    ] {
+        std::fs::write(root.join(init), "").unwrap();
+    }
+    std::fs::write(
+        root.join("pkg/app/calc.py"),
+        "\
+def price(x, y):
+    if x < 0:
+        return -1
+    if y < 0:
+        return -2
+    if x == y:
+        return 0
+    return x + y
+",
+    )
+    .unwrap();
+    // Reaches both picked mutants but checks nothing, so every mutant survives.
+    std::fs::write(
+        root.join("pkg/tests/unit/test_calc.py"),
+        "import unittest\nfrom pkg.app.calc import price\nclass T(unittest.TestCase):\n    def test_runs(self):\n        price(2, 3)\n        price(-1, 3)\n        self.assertIsNotNone(price)\n",
+    )
+    .unwrap();
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    let cmd = format!("{py} -m unittest discover -s pkg/tests -t .");
+    let base = [
+        "-C",
+        root.to_str().unwrap(),
+        "--files",
+        "pkg/app/calc.py",
+        "--max-mutants",
+        "2",
+        "--no-cache",
+        "--no-hollow",
+        "--cmd",
+        &cmd,
+    ];
+    let run = |extra: &[&str]| {
+        let out = Command::cargo_bin("brakecheck")
+            .unwrap()
+            .args(base)
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+
+    // Entry 13: dry-run JSON.
+    let dry: serde_json::Value =
+        serde_json::from_slice(&run(&["--dry-run", "--format", "json"]).stdout).unwrap();
+    assert_eq!(dry["score_pct"].as_f64(), Some(100.0), "{dry}");
+    assert_eq!(dry["dry_run"].as_bool(), Some(true), "{dry}");
+    let survivor_keys: Vec<&str> = dry["survivors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        survivor_keys.len(),
+        2,
+        "v0.5.0 scripts read survivors[].key"
+    );
+    let candidates = dry["candidates"].as_array().unwrap();
+    let candidate_keys: Vec<&str> = candidates
+        .iter()
+        .map(|c| c["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(candidate_keys, survivor_keys);
+    assert!(candidates.iter().all(|c| c.get("status").is_none()));
+
+    // Entry 17: the sample rule, in JSON and in the text report.
+    let sel = &dry["selection"];
+    assert_eq!(sel["max_mutants"].as_u64(), Some(2), "{dry}");
+    assert_eq!(sel["selected"]["critical"].as_u64(), Some(2), "{dry}");
+    assert!(sel["available"]["critical"].as_u64().unwrap() > 2, "{dry}");
+    let text = String::from_utf8(run(&["--dry-run", "--no-color"]).stdout).unwrap();
+    let crit = sel["available"]["critical"].as_u64().unwrap();
+    assert!(
+        text.contains(&format!("sample picked 2 of {crit} critical")),
+        "{text}"
+    );
+
+    // Entry 16: progress on stderr with `--format json -o file`, stdout untouched.
+    let report_path = root.join("report.json");
+    let out = run(&["--format", "json", "-o", report_path.to_str().unwrap()]);
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("brakecheck: running 0/2 mutants"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("brakecheck: 2/2 mutants (0 killed, 2 survived, ETA 0s)"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains('\r'), "no TTY redraws in a log: {stderr}");
+    assert!(
+        !stderr.contains("1/2 mutants"),
+        "plain progress is sparse: {stderr}"
+    );
+    // A single mutant gets no progress lines, and `--only` has no sample rule.
+    let one = run(&["--only", survivor_keys[0], "--format", "json"]);
+    let one_err = String::from_utf8_lossy(&one.stderr);
+    assert!(!one_err.contains("mutants ("), "{one_err}");
+    let one_report: serde_json::Value = serde_json::from_slice(&one.stdout).unwrap();
+    assert_eq!(one_report["tested"].as_u64(), Some(1), "{one_report}");
+    assert!(one_report["selection"].is_null(), "{one_report}");
+
+    // Entry 15: the nested test is found. (`covered: null` for unknown coverage is checked by
+    // the `mutant` unit tests; every survivor here has known coverage.)
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert!(
+        report["candidates"].is_null(),
+        "real runs have no candidates"
+    );
+    let survivors = report["survivors"].as_array().unwrap();
+    assert_eq!(survivors.len(), 2, "{report}");
+    for s in survivors {
+        assert_eq!(
+            s["nearest_test"].as_str(),
+            Some("pkg/tests/unit/test_calc.py"),
+            "{s}"
+        );
+    }
 }

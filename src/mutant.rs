@@ -188,10 +188,13 @@ pub struct MutantOutcome {
     pub status: MutantStatus,
     pub duration_ms: u64,
     /// Whether the baseline test run executed this mutant site (`Some(false)` = uncovered code).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `None` (always serialized as `null`) = no site in this file was observed by the baseline
+    /// probe, so coverage is unknown.
+    #[serde(default)]
     pub covered: Option<bool>,
-    /// Nearest matching test file for this source file, if discovered.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Test file in the same package whose name matches this source file by convention, if one
+    /// exists. Filled for survivors only; `null` on every other entry.
+    #[serde(default)]
     pub nearest_test: Option<String>,
     /// The test that failed with this mutant active, as the runner printed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -231,6 +234,106 @@ impl MutantOutcome {
             confirmed: None,
             unreproduced_failure: None,
         }
+    }
+}
+
+/// A mutant listed in `candidates` on `--dry-run`: no tests ran, so it carries no verdict.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlannedMutant {
+    pub id: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: String,
+    pub file: String,
+    pub line: usize,
+    pub column: usize,
+    pub kind: MutantKind,
+    pub impact: Impact,
+    pub original: String,
+    pub replacement: String,
+    pub hint: String,
+    #[serde(default)]
+    pub nearest_test: Option<String>,
+}
+
+impl From<&MutantOutcome> for PlannedMutant {
+    fn from(o: &MutantOutcome) -> Self {
+        Self {
+            id: o.id,
+            key: o.key.clone(),
+            file: o.file.clone(),
+            line: o.line,
+            column: o.column,
+            kind: o.kind,
+            impact: o.impact,
+            original: o.original.clone(),
+            replacement: o.replacement.clone(),
+            hint: o.hint.clone(),
+            nearest_test: o.nearest_test.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImpactCounts {
+    pub critical: usize,
+    pub high: usize,
+    pub medium: usize,
+    pub low: usize,
+}
+
+impl ImpactCounts {
+    fn count<'a>(mutants: impl IntoIterator<Item = &'a Mutant>) -> Self {
+        let mut c = Self::default();
+        for m in mutants {
+            match m.impact {
+                Impact::Critical => c.critical += 1,
+                Impact::High => c.high += 1,
+                Impact::Medium => c.medium += 1,
+                Impact::Low => c.low += 1,
+            }
+        }
+        c
+    }
+
+    fn total(&self) -> usize {
+        self.critical + self.high + self.medium + self.low
+    }
+}
+
+/// How the run's mutants were picked from the deduplicated candidates (`available`).
+/// Selection takes every `critical` mutant before any `high`, then `medium`, then `low`,
+/// round-robin across files, until `max_mutants` (0 = no cap) is reached.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SelectionSummary {
+    pub available: ImpactCounts,
+    pub selected: ImpactCounts,
+    pub max_mutants: usize,
+}
+
+impl SelectionSummary {
+    /// True when the cap left some available mutants out of the run.
+    pub fn capped(&self) -> bool {
+        self.selected.total() < self.available.total()
+    }
+
+    /// One line such as `picked 100 of 645 critical, 0 of 1059 high (--max-mutants 100, ...)`.
+    pub fn format_line(&self) -> String {
+        let tiers = [
+            ("critical", self.selected.critical, self.available.critical),
+            ("high", self.selected.high, self.available.high),
+            ("medium", self.selected.medium, self.available.medium),
+            ("low", self.selected.low, self.available.low),
+        ];
+        let parts: Vec<String> = tiers
+            .iter()
+            .filter(|(_, _, avail)| *avail > 0)
+            .map(|(name, sel, avail)| format!("{sel} of {avail} {name}"))
+            .collect();
+        format!(
+            "picked {} (--max-mutants {}, highest impact first, round-robin across files)",
+            parts.join(", "),
+            self.max_mutants
+        )
     }
 }
 
@@ -354,6 +457,17 @@ pub fn select_mutants_filtered(
     max_mutants: usize,
     only_filters: &[String],
 ) -> (Vec<Mutant>, usize) {
+    let (chosen, total, _) = select_mutants_with_summary(candidates, max_mutants, only_filters);
+    (chosen, total)
+}
+
+/// Like `select_mutants_filtered`, plus a `SelectionSummary` of the sample rule. The summary is
+/// `None` when `--only` picked the mutants, since no sampling happened then.
+pub fn select_mutants_with_summary(
+    candidates: Vec<Mutant>,
+    max_mutants: usize,
+    only_filters: &[String],
+) -> (Vec<Mutant>, usize, Option<SelectionSummary>) {
     let total_candidates = candidates.len();
 
     let mut by_file: BTreeMap<String, Vec<Mutant>> = BTreeMap::new();
@@ -476,6 +590,12 @@ pub fn select_mutants_filtered(
         m.id = idx + 1;
     }
 
+    let selection = only_filters.is_empty().then(|| SelectionSummary {
+        available: ImpactCounts::count(compatible_by_file.iter().flatten().map(|(_, m)| m)),
+        selected: ImpactCounts::count(&chosen),
+        max_mutants,
+    });
+
     if !only_filters.is_empty() {
         let norms: Vec<String> = only_filters
             .iter()
@@ -494,7 +614,7 @@ pub fn select_mutants_filtered(
         }
     }
 
-    (chosen, total_candidates)
+    (chosen, total_candidates, selection)
 }
 
 #[cfg(test)]
@@ -590,5 +710,76 @@ mod tests {
         let before = keys(Impact::Critical);
         assert_eq!(before.len(), 1, "the two mutants must conflict");
         assert_eq!(keys(Impact::Low), before);
+    }
+
+    #[test]
+    fn unknown_coverage_and_nearest_test_serialize_as_null() {
+        let m = mk_expr(0, 5, MutantKind::BoundaryFlip, "r");
+        let o = MutantOutcome::new(&m, MutantStatus::Survived, 0);
+        let v = serde_json::to_value(&o).unwrap();
+        assert!(v.get("covered").is_some_and(|c| c.is_null()), "{v}");
+        assert!(v.get("nearest_test").is_some_and(|c| c.is_null()), "{v}");
+    }
+
+    #[test]
+    fn selection_summary_counts_the_sample_rule() {
+        // Three non-overlapping critical mutants, one high and one medium, capped at 2.
+        let mut ms = Vec::new();
+        for i in 0..5 {
+            let mut m = mk_expr(
+                i * 10,
+                i * 10 + 5,
+                MutantKind::BoundaryFlip,
+                &format!("r{i}"),
+            );
+            m.line = i + 1;
+            m.impact = match i {
+                0..=2 => Impact::Critical,
+                3 => Impact::High,
+                _ => Impact::Medium,
+            };
+            ms.push(m);
+        }
+        let (chosen, total, sel) = select_mutants_with_summary(ms.clone(), 2, &[]);
+        assert_eq!((chosen.len(), total), (2, 5));
+        let sel = sel.unwrap();
+        assert_eq!(
+            (
+                sel.available.critical,
+                sel.available.high,
+                sel.available.medium
+            ),
+            (3, 1, 1)
+        );
+        assert_eq!(
+            (
+                sel.selected.critical,
+                sel.selected.high,
+                sel.selected.medium
+            ),
+            (2, 0, 0)
+        );
+        assert!(sel.capped());
+        assert_eq!(
+            sel.format_line(),
+            "picked 2 of 3 critical, 0 of 1 high, 0 of 1 medium (--max-mutants 2, highest impact first, round-robin across files)"
+        );
+
+        // No cap: everything selected, nothing left out.
+        let (_, _, sel) = select_mutants_with_summary(ms.clone(), 0, &[]);
+        let sel = sel.unwrap();
+        assert!(!sel.capped());
+        assert_eq!(
+            (
+                sel.selected.critical,
+                sel.selected.high,
+                sel.selected.medium
+            ),
+            (3, 1, 1)
+        );
+
+        // `--only` picks by key, so there is no sample rule to report.
+        let (_, _, sel) = select_mutants_with_summary(ms, 2, &["1".to_string()]);
+        assert!(sel.is_none());
     }
 }
