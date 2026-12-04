@@ -1,11 +1,12 @@
 use crate::hollow::{FileAuditResult, FindingKind, FindingSeverity, HollowFinding};
 use crate::lang::{
-    call_node_delete_impact, has_ancestor_kind, node_col, node_line, node_text,
-    starts_on_changed_line, touches_changed_lines,
+    AuditContext, call_node_delete_impact, context, has_ancestor_kind, node_col, node_line,
+    node_text, starts_on_changed_line, touches_changed_lines,
 };
 use crate::mutant::{Impact, LanguageId, Mutant, MutantKind, WrapMode, clean_snippet};
 use anyhow::{Context, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use tree_sitter::{Node, Parser};
 
 const LOG_MACROS: &[&str] = &[
@@ -883,6 +884,276 @@ fn classify_rust_ignore_attr(attr_item: Node<'_>, source: &str) -> Option<Findin
     None
 }
 
+/// Asserting helpers a test reaches through a `mod name;` file beside it: calls written
+/// `name::helper(...)`, and `helper(...)` brought in by a top-level `use name::helper;` or
+/// `use name::{helper, ...};`.
+#[derive(Default)]
+struct RustModuleHelpers {
+    /// `name::helper`
+    qualified: BTreeSet<String>,
+    /// `helper` (imported by name)
+    imported: BTreeSet<String>,
+}
+
+/// The module helpers one test can reach. Names imported by a file-level `use` count only for a
+/// test at the file root (a test in a nested `mod` does not see that `use`), and not when the test
+/// body rebinds the name (a nested `fn`, a `let` binding or a closure parameter).
+struct RustTestModuleView<'a> {
+    helpers: &'a RustModuleHelpers,
+    imported_in_scope: bool,
+    rebound: BTreeSet<String>,
+}
+
+impl<'a> RustTestModuleView<'a> {
+    fn for_test(
+        helpers: &'a RustModuleHelpers,
+        test_fn: Node<'_>,
+        body: Node<'_>,
+        source: &str,
+    ) -> Self {
+        let imported_in_scope = test_fn.parent().is_some_and(|p| p.kind() == "source_file");
+        let mut rebound = BTreeSet::new();
+        if imported_in_scope && !helpers.imported.is_empty() {
+            rust_rebound_names(body, source, &mut rebound);
+        }
+        Self {
+            helpers,
+            imported_in_scope,
+            rebound,
+        }
+    }
+
+    fn is_helper_call(&self, func_node: Node<'_>, source: &str) -> bool {
+        match func_node.kind() {
+            "identifier" => {
+                let name = node_text(func_node, source);
+                self.imported_in_scope
+                    && self.helpers.imported.contains(name)
+                    && !self.rebound.contains(name)
+            }
+            _ => self.helpers.is_qualified_call(func_node, source),
+        }
+    }
+}
+
+/// Names a function body binds itself: nested `fn` items, identifiers in `let` patterns and in
+/// closure parameters.
+fn rust_rebound_names(node: Node<'_>, source: &str, out: &mut BTreeSet<String>) {
+    fn pattern_idents(node: Node<'_>, source: &str, out: &mut BTreeSet<String>) {
+        if node.kind() == "identifier" {
+            out.insert(node_text(node, source).to_string());
+        }
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) {
+            pattern_idents(ch, source, out);
+        }
+    }
+    match node.kind() {
+        "function_item" => {
+            if let Some(name) = node.child_by_field_name("name") {
+                out.insert(node_text(name, source).to_string());
+            }
+        }
+        "let_declaration" => {
+            if let Some(pat) = node.child_by_field_name("pattern") {
+                pattern_idents(pat, source, out);
+            }
+        }
+        "closure_expression" => {
+            if let Some(params) = node.child_by_field_name("parameters") {
+                let mut c = params.walk();
+                for p in params.named_children(&mut c) {
+                    // `|x: i32|` is a `parameter` whose pattern is `x`; skip the type.
+                    let pat = if p.kind() == "parameter" {
+                        p.child_by_field_name("pattern")
+                    } else {
+                        Some(p)
+                    };
+                    if let Some(pat) = pat {
+                        pattern_idents(pat, source, out);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut c = node.walk();
+    for ch in node.named_children(&mut c) {
+        rust_rebound_names(ch, source, out);
+    }
+}
+
+impl RustModuleHelpers {
+    fn is_qualified_call(&self, func_node: Node<'_>, source: &str) -> bool {
+        match func_node.kind() {
+            "scoped_identifier" => {
+                let compact: String = node_text(func_node, source)
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                self.qualified.contains(&compact)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The file a `mod name;` declared in `rel_path` loads, following Rust's lookup: from a crate
+/// root (`lib.rs`, `main.rs`, a file directly in a package's `tests/`) or a `mod.rs`, it is
+/// `name.rs` or `name/mod.rs` beside it; from any other `a.rs`, `a/name.rs` or `a/name/mod.rs`.
+fn rust_module_file(rel_path: &str, name: &str, ctx: &AuditContext) -> Option<String> {
+    let dir = context::parent_dir(rel_path);
+    let file = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    let stem = file.strip_suffix(".rs")?;
+    let is_crate_test_root = dir.rsplit('/').next() == Some("tests")
+        && ctx.exists(&context::join(context::parent_dir(dir), "Cargo.toml"));
+    let base = if matches!(file, "lib.rs" | "main.rs" | "mod.rs") || is_crate_test_root {
+        dir.to_string()
+    } else {
+        context::join(dir, stem)
+    };
+    [
+        context::join(&base, &format!("{name}.rs")),
+        context::join(&base, &format!("{name}/mod.rs")),
+    ]
+    .into_iter()
+    .find(|p| ctx.exists(p))
+}
+
+/// Names of the top-level functions of a module file that assert in their own body, by the rule
+/// used for same-file helpers (an assertion macro, in test code). `module_is_test` says the
+/// module is test code as a whole (a test path, or declared from test code).
+fn rust_module_file_helpers(text: &str, module_is_test: bool) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let Ok(mut parser) = make_parser() else {
+        return out;
+    };
+    let Some(tree) = parser.parse(text, None) else {
+        return out;
+    };
+    let root = tree.root_node();
+    let mut c = root.walk();
+    for item in root.named_children(&mut c) {
+        if item.kind() == "function_item"
+            && (module_is_test || is_in_any_cfg_test_scope(item, text))
+            && let Some(name) = item.child_by_field_name("name")
+            && let Some(body) = item.child_by_field_name("body")
+            && rust_has_test_assertion_macro(body, text)
+        {
+            out.insert(node_text(name, text).to_string());
+        }
+    }
+    out
+}
+
+fn rust_item_has_path_attr(item: Node<'_>, source: &str) -> bool {
+    let mut prev = item.prev_sibling();
+    while let Some(sib) = prev {
+        match sib.kind() {
+            "attribute_item" => {
+                let mut c = sib.walk();
+                let is_path = sib.named_children(&mut c).any(|a| {
+                    a.kind() == "attribute"
+                        && a.named_child(0)
+                            .is_some_and(|id| node_text(id, source).trim() == "path")
+                });
+                if is_path {
+                    return true;
+                }
+            }
+            "line_comment" | "block_comment" => {}
+            _ => return false,
+        }
+        prev = sib.prev_sibling();
+    }
+    false
+}
+
+fn collect_rust_module_helpers(
+    root: Node<'_>,
+    rel_path: &str,
+    source: &str,
+    ctx: &AuditContext,
+) -> RustModuleHelpers {
+    let mut out = RustModuleHelpers::default();
+    let file_is_test = is_rust_test_file_path(rel_path);
+    // `name` -> asserting helpers of its file, for each top-level `mod name;` that resolves.
+    let mut modules: BTreeMap<String, Arc<BTreeSet<String>>> = BTreeMap::new();
+    let mut c = root.walk();
+    let items: Vec<Node<'_>> = root.named_children(&mut c).collect();
+    for item in &items {
+        if item.kind() != "mod_item" || item.child_by_field_name("body").is_some() {
+            continue;
+        }
+        let Some(name) = item.child_by_field_name("name") else {
+            continue;
+        };
+        let name = node_text(name, source).trim();
+        if rust_item_has_path_attr(*item, source) {
+            continue;
+        }
+        let Some(path) = rust_module_file(rel_path, name, ctx) else {
+            continue;
+        };
+        let module_is_test = file_is_test
+            || is_rust_test_file_path(&path)
+            || is_in_any_cfg_test_scope(*item, source);
+        let key = format!("{path}\0{module_is_test}");
+        let helpers = ctx.cached("rust-module-helpers", &key, || {
+            ctx.read(&path)
+                .map(|text| rust_module_file_helpers(&text, module_is_test))
+                .unwrap_or_default()
+        });
+        modules.insert(name.to_string(), helpers);
+    }
+    for (name, helpers) in &modules {
+        for h in helpers.iter() {
+            out.qualified.insert(format!("{name}::{h}"));
+        }
+    }
+    for item in &items {
+        if item.kind() != "use_declaration" {
+            continue;
+        }
+        let Some(arg) = item.child_by_field_name("argument") else {
+            continue;
+        };
+        let (path, names): (Node<'_>, Vec<Node<'_>>) = match arg.kind() {
+            "scoped_identifier" => match (
+                arg.child_by_field_name("path"),
+                arg.child_by_field_name("name"),
+            ) {
+                (Some(p), Some(n)) => (p, vec![n]),
+                _ => continue,
+            },
+            "scoped_use_list" => {
+                let (Some(p), Some(list)) = (
+                    arg.child_by_field_name("path"),
+                    arg.child_by_field_name("list"),
+                ) else {
+                    continue;
+                };
+                let mut lc = list.walk();
+                (p, list.named_children(&mut lc).collect())
+            }
+            _ => continue,
+        };
+        if path.kind() != "identifier" {
+            continue;
+        }
+        let Some(helpers) = modules.get(node_text(path, source).trim()) else {
+            continue;
+        };
+        for n in names {
+            let n_txt = node_text(n, source).trim();
+            if n.kind() == "identifier" && helpers.contains(n_txt) {
+                out.imported.insert(n_txt.to_string());
+            }
+        }
+    }
+    out
+}
+
 pub fn audit_hollow_tests(
     rel_path: &str,
     source: &str,
@@ -897,28 +1168,51 @@ pub fn audit_hollow_tests_detailed(
     changed_lines: &BTreeSet<usize>,
     audit_skips: bool,
 ) -> Result<FileAuditResult> {
+    audit_hollow_tests_with_ctx(
+        rel_path,
+        source,
+        changed_lines,
+        audit_skips,
+        &AuditContext::none(),
+    )
+}
+
+/// Like `audit_hollow_tests_detailed`, with read access to the files around `rel_path`.
+pub fn audit_hollow_tests_with_ctx(
+    rel_path: &str,
+    source: &str,
+    changed_lines: &BTreeSet<usize>,
+    audit_skips: bool,
+    ctx: &AuditContext,
+) -> Result<FileAuditResult> {
     let mut parser = make_parser()?;
     let tree = parser
         .parse(source, None)
         .context("failed to parse Rust file for test audit")?;
     let assertion_helpers = collect_rust_assertion_helpers(tree.root_node(), rel_path, source);
+    let module_helpers = collect_rust_module_helpers(tree.root_node(), rel_path, source, ctx);
     let mut findings = Vec::new();
     let mut tests_scanned = 0usize;
     let mut inline_test_lines = 0usize;
 
-    fn has_rust_assertion(node: Node<'_>, source: &str, helpers: &RustTestHelpers) -> bool {
+    fn has_rust_assertion(
+        node: Node<'_>,
+        source: &str,
+        helpers: &RustTestHelpers,
+        module_helpers: &RustTestModuleView<'_>,
+    ) -> bool {
         if rust_has_direct_assertion(node, source) {
             return true;
         }
         if node.kind() == "call_expression"
             && let Some(f) = node.child_by_field_name("function")
-            && rust_is_helper_call(f, source, helpers)
+            && (rust_is_helper_call(f, source, helpers) || module_helpers.is_helper_call(f, source))
         {
             return true;
         }
         let mut cursor = node.walk();
         for ch in node.children(&mut cursor) {
-            if has_rust_assertion(ch, source, helpers) {
+            if has_rust_assertion(ch, source, helpers, module_helpers) {
                 return true;
             }
         }
@@ -932,6 +1226,7 @@ pub fn audit_hollow_tests_detailed(
         source: &str,
         changed_lines: &BTreeSet<usize>,
         helpers: &RustTestHelpers,
+        module_helpers: &RustModuleHelpers,
         audit_skips: bool,
         tests_scanned: &mut usize,
         inline_test_lines: &mut usize,
@@ -1005,7 +1300,12 @@ pub fn audit_hollow_tests_detailed(
                         .unwrap_or(false);
                     if !has_result_ret
                         && let Some(body) = node.child_by_field_name("body")
-                        && !has_rust_assertion(body, source, helpers)
+                        && !has_rust_assertion(
+                            body,
+                            source,
+                            helpers,
+                            &RustTestModuleView::for_test(module_helpers, node, body, source),
+                        )
                     {
                         findings.push(HollowFinding {
                             file: rel_path.to_string(),
@@ -1032,6 +1332,7 @@ pub fn audit_hollow_tests_detailed(
                 source,
                 changed_lines,
                 helpers,
+                module_helpers,
                 audit_skips,
                 tests_scanned,
                 inline_test_lines,
@@ -1046,6 +1347,7 @@ pub fn audit_hollow_tests_detailed(
         source,
         changed_lines,
         &assertion_helpers,
+        &module_helpers,
         audit_skips,
         &mut tests_scanned,
         &mut inline_test_lines,
@@ -1148,5 +1450,276 @@ fn truly_hollow() {
         let findings = audit_hollow_tests("tests/a.rs", src, &lines).unwrap();
         assert_eq!(findings.len(), 1, "findings: {findings:?}");
         assert_eq!(findings[0].test_name, "truly_hollow");
+    }
+
+    fn rust_zero_assertion_tests(files: &[(&str, &str)], audited: &str) -> Vec<String> {
+        let ctx = AuditContext::in_memory(files.iter().copied());
+        let src = files
+            .iter()
+            .find(|(p, _)| *p == audited)
+            .map(|(_, s)| *s)
+            .unwrap();
+        let lines: BTreeSet<usize> = (1..=src.lines().count() + 1).collect();
+        let mut names: Vec<String> = audit_hollow_tests_with_ctx(audited, src, &lines, false, &ctx)
+            .unwrap()
+            .findings
+            .into_iter()
+            .filter(|f| f.kind == FindingKind::ZeroAssertions)
+            .map(|f| f.test_name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    const COMMON: &str = r#"
+pub fn check(x: i32) {
+    assert_eq!(x, 1);
+}
+pub fn setup() -> i32 {
+    1
+}
+pub fn check_twice(x: i32) {
+    check(x);
+}
+pub mod inner {
+    pub fn quiet(x: i32) {
+        assert_eq!(x, 1);
+    }
+}
+pub fn quiet(_x: i32) {}
+"#;
+
+    #[test]
+    fn rust_helpers_in_a_mod_file_count_as_asserts() {
+        let test_file = r#"
+mod common;
+use common::check;
+use common::{setup, check_twice};
+use common::check as verify;
+
+#[test]
+fn qualified_helper() {
+    common::check(setup());
+}
+#[test]
+fn imported_helper() {
+    check(1);
+}
+#[test]
+fn helper_without_assert() {
+    common::setup();
+}
+#[test]
+fn two_hops_away() {
+    check_twice(1);
+}
+#[test]
+fn aliased_import() {
+    verify(1);
+}
+#[test]
+fn nested_module_path() {
+    common::inner::quiet(1);
+}
+#[test]
+fn same_name_in_a_nested_module() {
+    common::quiet(1);
+}
+"#;
+        let expected = vec![
+            "aliased_import",
+            "helper_without_assert",
+            "nested_module_path",
+            "same_name_in_a_nested_module",
+            "two_hops_away",
+        ];
+        for module_path in ["tests/common/mod.rs", "tests/common.rs"] {
+            let files = [
+                ("Cargo.toml", "[package]"),
+                ("tests/it.rs", test_file),
+                (module_path, COMMON),
+            ];
+            assert_eq!(
+                rust_zero_assertion_tests(&files, "tests/it.rs"),
+                expected,
+                "{module_path}"
+            );
+        }
+        // Without the module file every test is flagged.
+        let files = [("Cargo.toml", "[package]"), ("tests/it.rs", test_file)];
+        assert_eq!(rust_zero_assertion_tests(&files, "tests/it.rs").len(), 7);
+    }
+
+    #[test]
+    fn rust_imported_helper_counts_only_at_the_file_root_and_unshadowed() {
+        let test_file = r#"
+mod common;
+use common::check;
+
+#[test]
+fn imported_helper() {
+    check(1);
+}
+#[test]
+fn shadowed_by_a_nested_fn() {
+    fn check(_x: i32) {}
+    check(2);
+}
+#[test]
+fn shadowed_by_a_closure() {
+    let check = |_x: i32| {};
+    check(2);
+}
+#[test]
+fn shadowed_by_a_closure_parameter() {
+    let run = |check: fn(i32)| check(2);
+    run(common::setup_fn());
+}
+#[test]
+fn shadowed_by_a_tuple_let() {
+    let (check, _y) = (|_x: i32| {}, 1);
+    check(2);
+}
+#[test]
+fn qualified_call_is_not_shadowed() {
+    fn check(_x: i32) {}
+    common::check(1);
+}
+mod inner {
+    fn check(_x: i32) {}
+    #[test]
+    fn nested_module_test() {
+        check(2);
+    }
+    #[test]
+    fn nested_module_qualified() {
+        super::common::check(1);
+    }
+}
+"#;
+        let files = [
+            ("Cargo.toml", "[package]"),
+            ("tests/it.rs", test_file),
+            ("tests/common.rs", COMMON),
+        ];
+        assert_eq!(
+            rust_zero_assertion_tests(&files, "tests/it.rs"),
+            vec![
+                "nested_module_qualified",
+                "nested_module_test",
+                "shadowed_by_a_closure",
+                "shadowed_by_a_closure_parameter",
+                "shadowed_by_a_nested_fn",
+                "shadowed_by_a_tuple_let",
+            ]
+        );
+    }
+
+    #[test]
+    fn rust_mod_file_lookup_follows_rust_rules_and_not_path_attrs() {
+        let call = |decl: &str| {
+            format!("{decl}\n#[test]\nfn uses_helper() {{\n    helpers::check(1);\n}}\n")
+        };
+        let plain = call("mod helpers;");
+        let cfg_test = call("#[cfg(test)]\nmod helpers;");
+        let with_path = call("#[path = \"helpers.rs\"]\nmod helpers;");
+        let flagged = vec!["uses_helper".to_string()];
+        let none: Vec<String> = Vec::new();
+        type Case<'a> = (Vec<(&'a str, &'a str)>, &'a str, &'a Vec<String>);
+        let cases: Vec<Case<'_>> = vec![
+            // A non-root file `a.rs` loads `a/name.rs`.
+            (
+                vec![("src/net.rs", &cfg_test), ("src/net/helpers.rs", COMMON)],
+                "src/net.rs",
+                &none,
+            ),
+            (
+                vec![("src/net.rs", &cfg_test), ("src/helpers.rs", COMMON)],
+                "src/net.rs",
+                &flagged,
+            ),
+            // A `mod.rs` loads beside itself.
+            (
+                vec![
+                    ("src/net/mod.rs", &cfg_test),
+                    ("src/net/helpers.rs", COMMON),
+                ],
+                "src/net/mod.rs",
+                &none,
+            ),
+            // `tests/sub/x.rs` is not a crate root.
+            (
+                vec![
+                    ("Cargo.toml", "[package]"),
+                    ("tests/sub/x.rs", &plain),
+                    ("tests/sub/helpers.rs", COMMON),
+                ],
+                "tests/sub/x.rs",
+                &flagged,
+            ),
+            // `tests/` is a crate-test folder only beside a Cargo.toml.
+            (
+                vec![("src/tests/x.rs", &plain), ("src/tests/helpers.rs", COMMON)],
+                "src/tests/x.rs",
+                &flagged,
+            ),
+            (
+                vec![
+                    ("crates/a/Cargo.toml", "[package]"),
+                    ("crates/a/tests/x.rs", &plain),
+                    ("crates/a/tests/helpers/mod.rs", COMMON),
+                ],
+                "crates/a/tests/x.rs",
+                &none,
+            ),
+            // `#[path]` is not followed.
+            (
+                vec![
+                    ("Cargo.toml", "[package]"),
+                    ("tests/x.rs", &with_path),
+                    ("tests/helpers.rs", COMMON),
+                ],
+                "tests/x.rs",
+                &flagged,
+            ),
+            // Production code with an assert is not a test helper.
+            (
+                vec![("src/lib.rs", &plain), ("src/helpers.rs", COMMON)],
+                "src/lib.rs",
+                &flagged,
+            ),
+            (
+                vec![("src/lib.rs", &cfg_test), ("src/helpers.rs", COMMON)],
+                "src/lib.rs",
+                &none,
+            ),
+        ];
+        for (files, audited, expected) in cases {
+            assert_eq!(
+                &rust_zero_assertion_tests(&files, audited),
+                expected,
+                "{audited}: {:?}",
+                files.iter().map(|(p, _)| *p).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn rust_mod_files_are_read_once_per_audit() {
+        let ctx = AuditContext::in_memory([
+            ("Cargo.toml", "[package]".to_string()),
+            ("tests/common/mod.rs", COMMON.to_string()),
+            (
+                "tests/a.rs",
+                "mod common;\n#[test]\nfn t() { common::check(1); }\n".to_string(),
+            ),
+        ]);
+        let src = "mod common;\n#[test]\nfn t() { common::check(1); }\n";
+        let lines: BTreeSet<usize> = (1..=4).collect();
+        for _ in 0..50 {
+            let res = audit_hollow_tests_with_ctx("tests/a.rs", src, &lines, false, &ctx).unwrap();
+            assert!(res.findings.is_empty());
+        }
+        assert_eq!(ctx.files_read(), 1);
     }
 }

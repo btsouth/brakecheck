@@ -1,7 +1,7 @@
 use crate::hollow::{FileAuditResult, FindingKind, FindingSeverity, HollowFinding};
 use crate::lang::{
-    call_node_delete_impact, has_ancestor_kind, in_cleanup_block, node_col, node_line, node_text,
-    starts_on_changed_line, touches_changed_lines,
+    AuditContext, call_node_delete_impact, has_ancestor_kind, in_cleanup_block, node_col,
+    node_line, node_text, starts_on_changed_line, touches_changed_lines,
 };
 use crate::mutant::{Impact, LanguageId, Mutant, MutantKind, WrapMode, clean_snippet};
 use anyhow::{Context, Result};
@@ -600,6 +600,23 @@ pub fn audit_hollow_tests_detailed(
     source: &str,
     changed_lines: &BTreeSet<usize>,
     audit_skips: bool,
+) -> Result<FileAuditResult> {
+    audit_hollow_tests_with_ctx(
+        rel_path,
+        source,
+        changed_lines,
+        audit_skips,
+        &AuditContext::none(),
+    )
+}
+
+/// Like `audit_hollow_tests_detailed`, with read access to the files around `rel_path`.
+pub fn audit_hollow_tests_with_ctx(
+    rel_path: &str,
+    source: &str,
+    changed_lines: &BTreeSet<usize>,
+    audit_skips: bool,
+    _ctx: &AuditContext,
 ) -> Result<FileAuditResult> {
     let mut parser = make_parser()?;
     let tree = parser

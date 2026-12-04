@@ -467,6 +467,7 @@ pub fn run_whole_repo_audit(opts: &WholeRepoAuditOptions) -> Result<AuditReport>
         .filter(|(rel, _, _)| path_matches_audit_filter(rel, &effective_filters))
         .collect();
 
+    let audit_ctx = lang::AuditContext::on_disk(&repo_root);
     let per_file: Vec<(usize, usize, usize, Vec<HollowFinding>)> = candidate_files
         .par_iter()
         .filter_map(|(rel, lang_id, is_test)| {
@@ -483,7 +484,9 @@ pub fn run_whole_repo_audit(opts: &WholeRepoAuditOptions) -> Result<AuditReport>
             {
                 return None;
             }
-            let res = lang::audit_file_full(rel, *lang_id, &src, opts.include_suppressions).ok()?;
+            let res =
+                lang::audit_file_full(rel, *lang_id, &src, opts.include_suppressions, &audit_ctx)
+                    .ok()?;
             let has_tests_or_findings =
                 *is_test || res.tests_scanned > 0 || !res.findings.is_empty();
             if !has_tests_or_findings {
@@ -578,6 +581,7 @@ pub fn run_static_audit_only(repo_dir: &Path, range: Option<&str>) -> Result<Vec
     let fc = FileConfig::load(&repo_root).unwrap_or_default();
     let scope = resolve_diff(&repo_root, range, false, false)?;
     let mut findings = scope.tampering_findings;
+    let audit_ctx = lang::AuditContext::on_disk(&repo_root);
 
     for (rel_path, lines) in &scope.changed_lines {
         if lines.is_empty() || is_ignored(rel_path, &fc.ignore) {
@@ -591,7 +595,8 @@ pub fn run_static_audit_only(repo_dir: &Path, range: Option<&str>) -> Result<Vec
         }
         let full = repo_root.join(rel_path);
         if let Ok(src) = std::fs::read_to_string(&full)
-            && let Ok(mut file_findings) = lang::audit_hollow_tests(rel_path, lang_id, &src, lines)
+            && let Ok(mut file_findings) =
+                lang::audit_hollow_tests(rel_path, lang_id, &src, lines, &audit_ctx)
         {
             findings.append(&mut file_findings);
         }
@@ -1463,6 +1468,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
 
     let mut path_filtered = 0usize;
     let mut path_kept_sources = 0usize;
+    let audit_ctx = lang::AuditContext::on_disk(&opts.repo_dir);
     for (rel_path, lines) in &scope.changed_lines {
         if lines.is_empty() || is_ignored(rel_path, &opts.ignore_globs) {
             continue;
@@ -1492,8 +1498,9 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         if is_test {
             test_files += 1;
             if !opts.no_hollow
-                && let Ok(mut audit_res) =
-                    lang::audit_hollow_tests_detailed(rel_path, lang_id, &src, lines, false)
+                && let Ok(mut audit_res) = lang::audit_hollow_tests_detailed(
+                    rel_path, lang_id, &src, lines, false, &audit_ctx,
+                )
             {
                 tests_audited += audit_res.tests_scanned;
                 hollow_findings.append(&mut audit_res.findings);
@@ -1511,8 +1518,9 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                     if lang_id == LanguageId::Rust
                         && !opts.no_hollow
                         && !is_on_default_ignore_list(rel_path)
-                        && let Ok(mut inline_res) =
-                            lang::audit_hollow_tests_detailed(rel_path, lang_id, &src, lines, false)
+                        && let Ok(mut inline_res) = lang::audit_hollow_tests_detailed(
+                            rel_path, lang_id, &src, lines, false, &audit_ctx,
+                        )
                     {
                         tests_audited += inline_res.tests_scanned;
                         hollow_findings.append(&mut inline_res.findings);
@@ -1525,8 +1533,9 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             }
             if lang_id == LanguageId::Rust
                 && !opts.no_hollow
-                && let Ok(mut inline_res) =
-                    lang::audit_hollow_tests_detailed(rel_path, lang_id, &src, lines, false)
+                && let Ok(mut inline_res) = lang::audit_hollow_tests_detailed(
+                    rel_path, lang_id, &src, lines, false, &audit_ctx,
+                )
             {
                 tests_audited += inline_res.tests_scanned;
                 hollow_findings.append(&mut inline_res.findings);

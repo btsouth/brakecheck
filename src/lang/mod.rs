@@ -1,3 +1,4 @@
+pub mod context;
 pub mod go;
 pub mod python;
 pub mod rust_lang;
@@ -6,6 +7,7 @@ pub mod typescript;
 use crate::hollow::{FileAuditResult, FindingKind, FindingSeverity, HollowFinding};
 use crate::mutant::{Impact, LanguageId, Mutant};
 use anyhow::Result;
+pub use context::AuditContext;
 use std::collections::BTreeSet;
 use tree_sitter::Node;
 
@@ -179,16 +181,19 @@ pub fn audit_hollow_tests(
     lang: LanguageId,
     source: &str,
     changed_lines: &BTreeSet<usize>,
+    ctx: &AuditContext,
 ) -> Result<Vec<HollowFinding>> {
-    Ok(audit_hollow_tests_detailed(rel_path, lang, source, changed_lines, false)?.findings)
+    Ok(audit_hollow_tests_detailed(rel_path, lang, source, changed_lines, false, ctx)?.findings)
 }
 
+/// `ctx` gives read access to the tree `source` was read from, for rules that look at other files.
 pub fn audit_hollow_tests_detailed(
     rel_path: &str,
     lang: LanguageId,
     source: &str,
     changed_lines: &BTreeSet<usize>,
     audit_skips: bool,
+    ctx: &AuditContext,
 ) -> Result<FileAuditResult> {
     if is_file_suppressed(source) {
         return Ok(FileAuditResult::default());
@@ -207,11 +212,15 @@ pub fn audit_hollow_tests_detailed(
             python::audit_hollow_tests_detailed(rel_path, source, changed_lines, audit_skips)
         }
         LanguageId::Go => {
-            go::audit_hollow_tests_detailed(rel_path, source, changed_lines, audit_skips)
+            go::audit_hollow_tests_with_ctx(rel_path, source, changed_lines, audit_skips, ctx)
         }
-        LanguageId::Rust => {
-            rust_lang::audit_hollow_tests_detailed(rel_path, source, changed_lines, audit_skips)
-        }
+        LanguageId::Rust => rust_lang::audit_hollow_tests_with_ctx(
+            rel_path,
+            source,
+            changed_lines,
+            audit_skips,
+            ctx,
+        ),
     }
 }
 
@@ -223,13 +232,14 @@ pub fn audit_file_full(
     lang: LanguageId,
     source: &str,
     include_suppressions: bool,
+    ctx: &AuditContext,
 ) -> Result<FileAuditResult> {
     let line_count = source.lines().count();
     let all_lines: BTreeSet<usize> = (1..=line_count).collect();
     let mut res = if is_file_suppressed(source) {
         FileAuditResult::default()
     } else {
-        audit_hollow_tests_detailed(rel_path, lang, source, &all_lines, true)?
+        audit_hollow_tests_detailed(rel_path, lang, source, &all_lines, true, ctx)?
     };
     if include_suppressions {
         for (idx, line) in source.lines().enumerate() {

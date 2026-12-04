@@ -5,7 +5,7 @@ use crate::lang::{
 };
 use crate::mutant::{Impact, LanguageId, Mutant, MutantKind, WrapMode, clean_snippet};
 use anyhow::{Context, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tree_sitter::{Node, Parser};
 
 const LOG_CALLS: &[&str] = &["print", "logging", "logger", "log", "warnings"];
@@ -798,8 +798,9 @@ fn is_python_expected_exception_raise(
 }
 
 /// True when an `except` clause names only specific exception types that cannot catch a test
-/// failure: each type is a plain or dotted name (alone or in a tuple) whose root is not bound by
-/// an assignment in the file, with no dunder part, and not `Exception`, `BaseException` or
+/// failure: each type is a plain or dotted name (alone or in a tuple) whose root is not bound in
+/// the file by an assignment or an import alias (`assigned`), with no dunder part, no part named
+/// `failureException`, `Failed` or `OutcomeException`, and not `Exception`, `BaseException` or
 /// `AssertionError`. A bare `except:` or any other expression gives `false`.
 fn py_except_cannot_catch_failure(
     except_node: Node<'_>,
@@ -833,7 +834,10 @@ fn py_except_cannot_catch_failure(
                 let txt = node_text(node, source);
                 let parts: Vec<&str> = txt.split('.').map(str::trim).collect();
                 !assigned.contains(node_text(cur, source))
-                    && !parts.iter().any(|p| p.starts_with("__"))
+                    && !parts.iter().any(|p| {
+                        p.starts_with("__")
+                            || matches!(*p, "failureException" | "Failed" | "OutcomeException")
+                    })
                     && !matches!(
                         parts.last().copied(),
                         Some("Exception" | "BaseException" | "AssertionError")
@@ -851,7 +855,8 @@ fn py_except_cannot_catch_failure(
 }
 
 /// Names bound by an assignment anywhere in the file (`ERRORS = (Exception,)`, `a, b = ...`,
-/// `x += ...`, `(y := ...)`, `for z in ...`).
+/// `x += ...`, `(y := ...)`, `for z in ...`) or by an import alias (`import m as N`,
+/// `from m import X as N`).
 fn collect_py_assigned_names(root: Node<'_>, source: &str) -> BTreeSet<String> {
     fn targets(node: Node<'_>, source: &str, out: &mut BTreeSet<String>) {
         match node.kind() {
@@ -879,6 +884,7 @@ fn collect_py_assigned_names(root: Node<'_>, source: &str) -> BTreeSet<String> {
                 node.child_by_field_name("left")
             }
             "named_expression" => node.child_by_field_name("name"),
+            "aliased_import" => node.child_by_field_name("alias"),
             _ => None,
         };
         if let Some(t) = target {
@@ -902,37 +908,91 @@ struct PyTestCtx<'a> {
     body_id: usize,
     /// `X.cancel()` statements at the top level of the test body: (`X`, end byte).
     cancels: Vec<(String, usize)>,
+    /// The same for nested `async def` bodies, keyed by body id, filled on demand.
+    nested_cancels: std::cell::RefCell<BTreeMap<usize, Vec<(String, usize)>>>,
+    /// For each statement of a block scanned by `strong_assertion_after` (keyed by statement id):
+    /// a strong assertion follows it in its block. Each block is scanned once.
+    strong_after: std::cell::RefCell<HashMap<usize, bool>>,
+    /// Ids of the blocks already scanned into `strong_after`.
+    scanned_blocks: std::cell::RefCell<HashSet<usize>>,
 }
 
 impl<'a> PyTestCtx<'a> {
     fn new(body: Node<'_>, source: &str, assigned: &'a BTreeSet<String>) -> Self {
-        #[cfg(test)]
-        CANCEL_SCANS.with(|c| c.set(c.get() + 1));
-        let cancels = py_block_stmts(body)
-            .into_iter()
-            .filter(|st| st.kind() == "expression_statement")
-            .filter_map(|st| {
-                let call = st.named_child(0).filter(|e| e.kind() == "call")?;
-                let f = call
-                    .child_by_field_name("function")
-                    .filter(|f| f.kind() == "attribute")?;
-                f.child_by_field_name("attribute")
-                    .filter(|a| node_text(*a, source) == "cancel")?;
-                let obj = f.child_by_field_name("object")?;
-                Some((node_text(obj, source).trim().to_string(), st.end_byte()))
-            })
-            .collect();
         PyTestCtx {
             assigned,
             body_id: body.id(),
-            cancels,
+            cancels: py_cancel_stmts(body, source),
+            nested_cancels: std::cell::RefCell::new(BTreeMap::new()),
+            strong_after: std::cell::RefCell::new(HashMap::new()),
+            scanned_blocks: std::cell::RefCell::new(HashSet::new()),
         }
     }
+
+    /// True when a statement after `stmt` in its block is a strong assertion
+    /// (`py_strong_assertion_stmt`) and no statement between them has a `return`, `raise`,
+    /// `break` or `continue` at any depth. The block is scanned once, from its end, for all the
+    /// statements in it.
+    fn strong_assertion_after(&self, stmt: Node<'_>, source: &str) -> bool {
+        let Some(block) = stmt.parent().filter(|p| p.kind() == "block") else {
+            return false;
+        };
+        if self.scanned_blocks.borrow_mut().insert(block.id()) {
+            #[cfg(test)]
+            BLOCK_SCANS.with(|c| c.set(c.get() + 1));
+            let mut map = self.strong_after.borrow_mut();
+            let mut follows = false;
+            for st in py_block_stmts(block).into_iter().rev() {
+                map.insert(st.id(), follows);
+                if py_strong_assertion_stmt(st, source) {
+                    follows = true;
+                } else if py_has_exit(st, true) {
+                    follows = false;
+                }
+            }
+        }
+        self.strong_after
+            .borrow()
+            .get(&stmt.id())
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// `X.cancel()` statements at the top level of a nested function's body, scanned once per
+    /// function.
+    fn cancels_in(&self, body: Node<'_>, source: &str) -> Vec<(String, usize)> {
+        self.nested_cancels
+            .borrow_mut()
+            .entry(body.id())
+            .or_insert_with(|| py_cancel_stmts(body, source))
+            .clone()
+    }
+}
+
+/// `X.cancel()` statements at the top level of a function body: (`X`, end byte).
+fn py_cancel_stmts(body: Node<'_>, source: &str) -> Vec<(String, usize)> {
+    #[cfg(test)]
+    CANCEL_SCANS.with(|c| c.set(c.get() + 1));
+    py_block_stmts(body)
+        .into_iter()
+        .filter(|st| st.kind() == "expression_statement")
+        .filter_map(|st| {
+            let call = st.named_child(0).filter(|e| e.kind() == "call")?;
+            let f = call
+                .child_by_field_name("function")
+                .filter(|f| f.kind() == "attribute")?;
+            f.child_by_field_name("attribute")
+                .filter(|a| node_text(*a, source) == "cancel")?;
+            let obj = f.child_by_field_name("object")?;
+            Some((node_text(obj, source).trim().to_string(), st.end_byte()))
+        })
+        .collect()
 }
 
 #[cfg(test)]
 thread_local! {
     static CANCEL_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BLOCK_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn is_python_fail_call(node: Node<'_>, source: &str) -> bool {
@@ -1015,8 +1075,10 @@ fn py_awaited_targets(node: Node<'_>, source: &str, out: &mut Vec<String>) {
 /// - the `else:` block has a fail statement (the error was required);
 /// - the last statement of the `try` is a fail statement and the clause names specific types that
 ///   cannot catch that failure (not bare, not `Exception`/`BaseException`/`AssertionError`);
-/// - the clause catches only `CancelledError` and the test calls `.cancel()` on what the `try`
-///   awaits before the `try`.
+/// - every handler of the `try` names such specific types and a statement after the `try` in the
+///   same block is a strong assertion (`py_strong_assertion_follows`);
+/// - the clause catches only `CancelledError` and the function the `try` is in (the test, or an
+///   `async def` nested in it) calls `.cancel()` on what the `try` awaits before the `try`.
 fn is_python_swallowed_except(except_node: Node<'_>, source: &str, ctx: &PyTestCtx<'_>) -> bool {
     let mut cursor = except_node.walk();
     let block = except_node
@@ -1075,8 +1137,14 @@ fn is_python_swallowed_except(except_node: Node<'_>, source: &str, ctx: &PyTestC
     if try_ends_in_fail && py_except_cannot_catch_failure(except_node, source, ctx.assigned) {
         return false;
     }
-    if !ctx.cancels.is_empty() && types.iter().all(|t| t == "CancelledError") {
-        // The `try` belongs to the test function itself, not a nested function.
+    if py_try_handlers_all_specific(try_stmt, source, ctx.assigned)
+        && py_strong_assertion_follows(try_stmt, source, ctx)
+    {
+        return false;
+    }
+    if types.iter().all(|t| t == "CancelledError") {
+        // The `X.cancel()` must be a top-level statement of the function the `try` is in: the
+        // test itself, or an `async def` nested in it (`asyncio.run(main())`).
         let mut func = try_stmt.parent();
         while let Some(f) = func {
             if f.kind() == "function_definition" {
@@ -1084,16 +1152,21 @@ fn is_python_swallowed_except(except_node: Node<'_>, source: &str, ctx: &PyTestC
             }
             func = f.parent();
         }
-        let in_test = func
-            .and_then(|f| f.child_by_field_name("body"))
-            .is_some_and(|b| b.id() == ctx.body_id);
+        let func_body = func.and_then(|f| f.child_by_field_name("body"));
+        let cancels = match (func, func_body) {
+            (_, Some(b)) if b.id() == ctx.body_id => ctx.cancels.clone(),
+            (Some(f), Some(b)) if py_is_async_def(f) => ctx.cancels_in(b, source),
+            _ => Vec::new(),
+        };
         let mut awaited = Vec::new();
-        if in_test && let Some(b) = try_stmt.child_by_field_name("body") {
+        if !cancels.is_empty()
+            && let Some(b) = try_stmt.child_by_field_name("body")
+        {
             py_awaited_targets(b, source, &mut awaited);
         }
         let before = try_stmt.start_byte();
         if awaited.iter().any(|t| {
-            ctx.cancels
+            cancels
                 .iter()
                 .any(|(target, end)| target == t && *end <= before)
         }) {
@@ -1101,6 +1174,176 @@ fn is_python_swallowed_except(except_node: Node<'_>, source: &str, ctx: &PyTestC
         }
     }
     true
+}
+
+fn py_is_async_def(func: Node<'_>) -> bool {
+    func.kind() == "function_definition" && func.child(0).is_some_and(|c| c.kind() == "async")
+}
+
+/// True when every handler of a `try` names only specific exception types that cannot catch a
+/// test failure (see `py_except_cannot_catch_failure`).
+fn py_try_handlers_all_specific(
+    try_stmt: Node<'_>,
+    source: &str,
+    assigned: &BTreeSet<String>,
+) -> bool {
+    let mut c = try_stmt.walk();
+    let handlers: Vec<Node<'_>> = try_stmt
+        .named_children(&mut c)
+        .filter(|ch| ch.kind().contains("except"))
+        .collect();
+    !handlers.is_empty()
+        && handlers.iter().all(|h| {
+            h.kind() == "except_clause" && py_except_cannot_catch_failure(*h, source, assigned)
+        })
+}
+
+/// True when a statement after `try_stmt` in the same block is a strong assertion
+/// (`py_strong_assertion_stmt`) and it is reached: no `return`, `break` or `continue` in the `try`,
+/// no `return`, `raise`, `break` or `continue` at any depth between the `try` and it, and no
+/// enclosing `with` in the function whose context expression is a `suppress(...)` call.
+///
+/// Limit: code that never returns (`os._exit(0)`, `while True: pass`) between the `try` and the
+/// assertion is not detected; this is not a reachability analysis.
+fn py_strong_assertion_follows(try_stmt: Node<'_>, source: &str, ctx: &PyTestCtx<'_>) -> bool {
+    if py_has_exit(try_stmt, false) || py_inside_suppress(try_stmt, source) {
+        return false;
+    }
+    ctx.strong_assertion_after(try_stmt, source)
+}
+
+/// True when `node` has a `return`, `break` or `continue` (and `raise` when `with_raise`) at any
+/// depth, outside nested functions, classes and lambdas.
+fn py_has_exit(node: Node<'_>, with_raise: bool) -> bool {
+    match node.kind() {
+        "function_definition" | "class_definition" | "lambda" => false,
+        "return_statement" | "break_statement" | "continue_statement" => true,
+        "raise_statement" if with_raise => true,
+        _ => {
+            let mut c = node.walk();
+            node.named_children(&mut c)
+                .any(|ch| py_has_exit(ch, with_raise))
+        }
+    }
+}
+
+/// True when a `with` statement around `node`, inside its function, has a `suppress(...)` or
+/// `x.suppress(...)` call as a context expression (`contextlib.suppress(AssertionError)`).
+fn py_inside_suppress(node: Node<'_>, source: &str) -> bool {
+    fn is_suppress_item(item: Node<'_>, source: &str) -> bool {
+        let mut value = item.child_by_field_name("value");
+        while let Some(v) =
+            value.filter(|v| matches!(v.kind(), "as_pattern" | "parenthesized_expression"))
+        {
+            value = v.named_child(0);
+        }
+        value
+            .filter(|v| v.kind() == "call")
+            .and_then(|call| call.child_by_field_name("function"))
+            .is_some_and(|f| {
+                let name = node_text(f, source);
+                let last = name.rsplit('.').next().unwrap_or(name).trim();
+                last == "suppress"
+            })
+    }
+    fn any_item(node: Node<'_>, source: &str) -> bool {
+        if node.kind() == "with_item" {
+            return is_suppress_item(node, source);
+        }
+        if node.kind() == "block" {
+            return false;
+        }
+        let mut c = node.walk();
+        node.named_children(&mut c).any(|ch| any_item(ch, source))
+    }
+    let mut cur = node.parent();
+    while let Some(p) = cur {
+        match p.kind() {
+            "function_definition" | "class_definition" | "lambda" => return false,
+            "with_statement" if any_item(p, source) => return true,
+            _ => {}
+        }
+        cur = p.parent();
+    }
+    false
+}
+
+/// An assertion statement the other rules do not call weak: an `assert` whose condition
+/// (`py_assert_condition_is_strong`) is not constant, not `X is not None` and not `X == X`, or a
+/// strong `self.assert*` / `assert_*` call.
+fn py_strong_assertion_stmt(stmt: Node<'_>, source: &str) -> bool {
+    match stmt.kind() {
+        "assert_statement" => {
+            !is_python_tautological_assert(stmt, source)
+                && stmt
+                    .named_child(0)
+                    .is_some_and(|cond| py_assert_condition_is_strong(cond, source))
+        }
+        "expression_statement" => stmt
+            .named_child(0)
+            .filter(|e| e.kind() == "call")
+            .and_then(|call| call.child_by_field_name("function"))
+            .is_some_and(|f| is_python_assert_call(node_text(f, source)) == (true, true)),
+        _ => false,
+    }
+}
+
+/// Judges an `assert` condition on its syntax tree, with parentheses stripped: a condition with no
+/// name and no call is constant and not strong (`True`, `[1]`, `not False`); an `or` with such an
+/// operand is not strong; `X is not None` is not strong.
+fn py_assert_condition_is_strong(cond: Node<'_>, source: &str) -> bool {
+    fn strip(mut n: Node<'_>) -> Node<'_> {
+        while n.kind() == "parenthesized_expression" {
+            match n.named_child(0) {
+                Some(inner) => n = inner,
+                None => break,
+            }
+        }
+        n
+    }
+    fn is_constant(n: Node<'_>) -> bool {
+        if matches!(n.kind(), "identifier" | "call") {
+            return false;
+        }
+        let mut c = n.walk();
+        n.named_children(&mut c).all(is_constant)
+    }
+    fn or_operands<'t>(n: Node<'t>, source: &str, out: &mut Vec<Node<'t>>) {
+        let n = strip(n);
+        let is_or = n.kind() == "boolean_operator"
+            && n.child_by_field_name("operator")
+                .is_some_and(|op| node_text(op, source).trim() == "or");
+        if is_or {
+            for field in ["left", "right"] {
+                if let Some(side) = n.child_by_field_name(field) {
+                    or_operands(side, source, out);
+                }
+            }
+        } else {
+            out.push(n);
+        }
+    }
+    let cond = strip(cond);
+    let mut operands = Vec::new();
+    or_operands(cond, source, &mut operands);
+    if operands.iter().any(|o| is_constant(*o)) {
+        return false;
+    }
+    let is_not_none = cond.kind() == "comparison_operator"
+        && cond.named_child_count() == 2
+        && cond
+            .named_child(1)
+            .is_some_and(|r| strip(r).kind() == "none")
+        && {
+            let mut c = cond.walk();
+            let ops: Vec<&str> = cond
+                .children(&mut c)
+                .filter(|ch| !ch.is_named())
+                .flat_map(|op| node_text(op, source).split_whitespace())
+                .collect();
+            ops == ["is", "not"]
+        };
+    !is_not_none
 }
 
 fn py_node_contains_assertion(node: Node<'_>, source: &str) -> bool {
@@ -2779,7 +3022,6 @@ def test_bare_false_is_not_a_fail():
         False
     except ValueError:
         pass
-    assert done()
 
 async def test_cancelled_other_task():
     other = start()
@@ -2788,7 +3030,6 @@ async def test_cancelled_other_task():
         await work()
     except asyncio.CancelledError:
         pass
-    assert done()
 
 async def test_cancel_after_the_await():
     task = start()
@@ -2797,14 +3038,12 @@ async def test_cancel_after_the_await():
     except asyncio.CancelledError:
         pass
     task.cancel()
-    assert done()
 
 async def test_cancelled_without_cancel():
     try:
         await work()
     except asyncio.CancelledError:
         pass
-    assert done()
 "#;
         let lines: BTreeSet<usize> = (1..=src.lines().count() + 1).collect();
         let findings = audit_hollow_tests("test_errors.py", src, &lines).unwrap();
@@ -2829,16 +3068,26 @@ async def test_cancelled_without_cancel():
                 "test_cancelled_other_task",
                 "test_cancelled_without_cancel",
                 "test_fail_not_last_in_try",
-                "test_specific_swallow_without_fail",
             ],
             "findings: {findings:?}"
         );
-        // The expected-exception tests assert through their fail statement.
-        assert!(
-            !findings
-                .iter()
-                .any(|f| f.kind == FindingKind::ZeroAssertions),
-            "unexpected zero-assertions: {findings:?}"
+        // The expected-exception tests assert through their fail statement; only the four
+        // cancel and bare-`False` shapes have no assertion at all.
+        let mut zero: Vec<&str> = findings
+            .iter()
+            .filter(|f| f.kind == FindingKind::ZeroAssertions)
+            .map(|f| f.test_name.as_str())
+            .collect();
+        zero.sort();
+        assert_eq!(
+            zero,
+            vec![
+                "test_bare_false_is_not_a_fail",
+                "test_cancel_after_the_await",
+                "test_cancelled_other_task",
+                "test_cancelled_without_cancel",
+            ],
+            "findings: {findings:?}"
         );
     }
 
@@ -3130,7 +3379,6 @@ async def test_cancel_in_dead_branch():
         await task
     except asyncio.CancelledError:
         pass
-    assert done()
 
 async def test_cancel_in_a_nested_function():
     task = asyncio.create_task(run())
@@ -3140,7 +3388,6 @@ async def test_cancel_in_a_nested_function():
         await task
     except asyncio.CancelledError:
         pass
-    assert done()
 
 async def test_try_in_a_nested_function():
     task = asyncio.create_task(run())
@@ -3186,7 +3433,7 @@ async def test_cancel_then_await():
                     "    t{i} = start()\n    t{i}.cancel()\n    try:\n        await t{i}\n    except asyncio.CancelledError:\n        pass\n"
                 ));
             }
-            src.push_str("    try:\n        await other()\n    except asyncio.CancelledError:\n        pass\n    assert done()\n");
+            src.push_str("    try:\n        await other()\n    except asyncio.CancelledError:\n        pass\n");
             src
         }
         let small = py_findings_by_name(&file_with(2));
@@ -3196,12 +3443,559 @@ async def test_cancel_then_await():
         assert_eq!(big, small);
         assert_eq!(
             small,
-            vec![(
-                "test_many".to_string(),
-                FindingKind::SwallowedError,
-                FindingSeverity::High
-            )]
+            vec![
+                (
+                    "test_many".to_string(),
+                    FindingKind::SwallowedError,
+                    FindingSeverity::High
+                ),
+                (
+                    "test_many".to_string(),
+                    FindingKind::ZeroAssertions,
+                    FindingSeverity::High
+                ),
+            ]
         );
+    }
+
+    #[test]
+    fn python_specific_except_pass_followed_by_a_real_assert_is_not_swallowed() {
+        let src = r#"
+import asyncio
+import os
+
+Broad = Exception
+
+def test_setup_error_tolerated():
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    assert load(path) == []
+
+def test_tuple_of_specific_types():
+    try:
+        os.remove(path)
+    except (FileNotFoundError, PermissionError):
+        pass
+    except KeyError:
+        pass
+    total = count()
+    self.assertEqual(total, 0)
+
+def test_return_in_a_callback():
+    try:
+        def on_done(x):
+            return x
+        lambda: 1
+        run(on_done)
+    except ValueError:
+        pass
+    assert load(path) == []
+
+def test_nothing_after():
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+def test_only_assert_true_after():
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    assert True
+
+def test_except_assertion_error():
+    try:
+        check(path)
+    except AssertionError:
+        pass
+    assert load(path) == []
+
+def test_bare_except():
+    try:
+        check(path)
+    except:
+        pass
+    assert load(path) == []
+
+def test_except_exception():
+    try:
+        check(path)
+    except Exception:
+        pass
+    assert load(path) == []
+
+def test_one_broad_handler():
+    try:
+        check(path)
+    except ValueError:
+        pass
+    except BaseException:
+        pass
+    assert load(path) == []
+
+def test_rebound_name():
+    try:
+        check(path)
+    except Broad:
+        pass
+    assert load(path) == []
+
+def test_is_not_none_after():
+    try:
+        check(path)
+    except ValueError:
+        pass
+    assert load(path) is not None
+
+def test_weak_call_after():
+    try:
+        check(path)
+    except ValueError:
+        pass
+    sender.assert_called()
+
+def test_assert_nested_after():
+    try:
+        check(path)
+    except ValueError:
+        pass
+    if ready():
+        assert load(path) == []
+
+def test_assert_before_only():
+    assert load(path) == []
+    try:
+        check(path)
+    except ValueError:
+        pass
+
+def test_return_in_try():
+    try:
+        return check(path)
+    except ValueError:
+        pass
+    assert load(path) == []
+
+def test_return_between():
+    try:
+        check(path)
+    except ValueError:
+        pass
+    return
+    assert load(path) == []
+
+def test_break_in_try():
+    for item in items:
+        try:
+            use(item)
+            break
+        except KeyError:
+            pass
+        assert item == 1
+
+def test_assert_in_other_function():
+    try:
+        check(path)
+    except ValueError:
+        pass
+    def later():
+        assert load(path) == []
+    later
+"#;
+        let swallowed: Vec<String> = py_findings_by_name(src)
+            .into_iter()
+            .filter(|(_, k, _)| *k == FindingKind::SwallowedError)
+            .map(|(n, _, _)| n)
+            .collect();
+        assert_eq!(
+            swallowed,
+            vec![
+                "test_assert_before_only",
+                "test_assert_in_other_function",
+                "test_assert_nested_after",
+                "test_bare_except",
+                "test_break_in_try",
+                "test_except_assertion_error",
+                "test_except_exception",
+                "test_is_not_none_after",
+                "test_nothing_after",
+                "test_one_broad_handler",
+                "test_only_assert_true_after",
+                "test_rebound_name",
+                "test_return_between",
+                "test_return_in_try",
+                "test_weak_call_after",
+            ]
+        );
+    }
+
+    #[test]
+    fn python_except_pass_exemption_needs_a_real_reachable_assert_and_a_plain_handler() {
+        let src = r#"
+import contextlib
+import os
+from contextlib import suppress
+from builtins import AssertionError as AE
+from _pytest.outcomes import Failed
+import numpy as np
+
+def test_assert_true_with_message():
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    assert True, "ok"
+
+def test_assert_true_in_parens():
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    assert (True)
+
+def test_assert_not_false():
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    assert not False
+
+def test_assert_non_empty_list():
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    assert [1]
+
+def test_assert_or_true():
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    assert load(path) == [] or True
+
+def test_assert_or_true_nested():
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    assert (load(path) == [] or (1 or check(path)))
+
+def test_is_not_none_with_message():
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    assert x is not None, "m"
+
+def test_is_not_none_in_parens():
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    assert (x is not None)
+
+def test_return_in_an_if_between():
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    if True:
+        return
+    assert load(path) == []
+
+def test_raise_deep_between():
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    for p in [path]:
+        if p:
+            raise SystemExit
+    assert load(path) == []
+
+def test_real_assert():
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    assert load(path) == []
+
+def test_real_assert_with_message():
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    assert load(path) == [], "left over"
+
+def test_real_assert_in_parens():
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    assert (load(path) == [])
+
+def test_not_over_a_call():
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    assert not exists(path)
+
+def test_is_none():
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    assert x is None
+
+def test_assert_call():
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    self.assertEqual(load(path), [])
+
+def test_inside_suppress():
+    with suppress(AssertionError):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        assert load(path) == []
+
+def test_inside_contextlib_suppress():
+    with open(path) as f, contextlib.suppress(AssertionError) as s:
+        if f:
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+            assert load(path) == []
+
+def test_suppress_in_a_sibling_with():
+    with open(path):
+        with suppress(AssertionError):
+            pass
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        assert load(path) == []
+
+def test_inside_other_with():
+    with open(path):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        assert load(path) == []
+
+def test_import_alias_handler():
+    try:
+        os.remove(path)
+    except AE:
+        pass
+    assert load(path) == []
+
+def test_module_alias_handler():
+    try:
+        os.remove(path)
+    except np.LinAlgError:
+        pass
+    assert load(path) == []
+
+def test_failure_exception_handler():
+    try:
+        os.remove(path)
+    except self.failureException:
+        pass
+    assert load(path) == []
+
+def test_bare_failure_exception_handler():
+    try:
+        os.remove(path)
+    except (KeyError, failureException):
+        pass
+    assert load(path) == []
+
+def test_pytest_failed_handler():
+    try:
+        os.remove(path)
+    except Failed:
+        pass
+    assert load(path) == []
+
+def test_outcome_exception_handler():
+    try:
+        os.remove(path)
+    except outcomes.OutcomeException:
+        pass
+    assert load(path) == []
+"#;
+        let swallowed: Vec<String> = py_findings_by_name(src)
+            .into_iter()
+            .filter(|(_, k, _)| *k == FindingKind::SwallowedError)
+            .map(|(n, _, _)| n)
+            .collect();
+        assert_eq!(
+            swallowed,
+            vec![
+                "test_assert_non_empty_list",
+                "test_assert_not_false",
+                "test_assert_or_true",
+                "test_assert_or_true_nested",
+                "test_assert_true_in_parens",
+                "test_assert_true_with_message",
+                "test_bare_failure_exception_handler",
+                "test_failure_exception_handler",
+                "test_import_alias_handler",
+                "test_inside_contextlib_suppress",
+                "test_inside_suppress",
+                "test_is_not_none_in_parens",
+                "test_is_not_none_with_message",
+                "test_module_alias_handler",
+                "test_outcome_exception_handler",
+                "test_pytest_failed_handler",
+                "test_raise_deep_between",
+                "test_return_in_an_if_between",
+            ]
+        );
+    }
+
+    #[test]
+    fn python_many_try_blocks_before_one_assert_scan_the_block_once() {
+        fn file_with(n: usize) -> String {
+            let mut src = String::from("def test_many():\n");
+            for i in 0..n {
+                src.push_str(&format!(
+                    "    try:\n        del cache[{i}]\n    except KeyError:\n        pass\n"
+                ));
+            }
+            src.push_str("    assert load() == []\n");
+            src
+        }
+        BLOCK_SCANS.with(|c| c.set(0));
+        assert!(py_findings_by_name(&file_with(3)).is_empty());
+        assert_eq!(BLOCK_SCANS.with(|c| c.get()), 1);
+
+        let n = 10_000;
+        let src = file_with(n);
+        BLOCK_SCANS.with(|c| c.set(0));
+        let start = std::time::Instant::now();
+        let found = py_findings_by_name(&src);
+        let elapsed = start.elapsed();
+        assert!(found.is_empty(), "findings: {found:?}");
+        assert_eq!(BLOCK_SCANS.with(|c| c.get()), 1);
+        // Rescanning the block for each `try` is n * n statement visits (10^8 here) and takes
+        // minutes in a debug build; one scan is a few seconds at most.
+        assert!(
+            elapsed < std::time::Duration::from_secs(20),
+            "{n} try blocks took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn python_cancel_then_await_in_a_nested_async_def() {
+        let src = r#"
+import asyncio
+
+def test_nested_main():
+    async def main():
+        task = asyncio.create_task(run())
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        return task
+    task = asyncio.run(main())
+    assert task.cancelled() == True
+
+def test_nested_main_no_assert():
+    async def main():
+        task = asyncio.create_task(run())
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    asyncio.run(main())
+
+def test_cancel_in_another_nested_function():
+    async def stop(task):
+        task.cancel()
+    async def main():
+        task = asyncio.create_task(run())
+        await stop(task)
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    asyncio.run(main())
+
+def test_cancel_after_the_try():
+    async def main():
+        task = asyncio.create_task(run())
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        task.cancel()
+    asyncio.run(main())
+
+def test_cancel_other_task():
+    async def main():
+        task = asyncio.create_task(run())
+        other = asyncio.create_task(run())
+        other.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    asyncio.run(main())
+
+def test_cancel_in_sync_nested_def():
+    def main(loop):
+        task = loop.create_task(run())
+        task.cancel()
+        try:
+            loop.run_until_complete(task)
+        except asyncio.CancelledError:
+            pass
+    main(asyncio.new_event_loop())
+
+async def test_plain_cancel_then_await():
+    task = asyncio.create_task(run())
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+"#;
+        let found = py_findings_by_name(src);
+        let names = |kind: FindingKind| -> Vec<&str> {
+            found
+                .iter()
+                .filter(|(_, k, _)| *k == kind)
+                .map(|(n, _, _)| n.as_str())
+                .collect()
+        };
+        assert_eq!(
+            names(FindingKind::SwallowedError),
+            vec![
+                "test_cancel_after_the_try",
+                "test_cancel_in_another_nested_function",
+                "test_cancel_in_sync_nested_def",
+                "test_cancel_other_task",
+            ]
+        );
+        assert!(names(FindingKind::ZeroAssertions).contains(&"test_nested_main_no_assert"));
+        assert!(names(FindingKind::ZeroAssertions).contains(&"test_plain_cancel_then_await"));
+        assert!(!names(FindingKind::ZeroAssertions).contains(&"test_nested_main"));
     }
 
     #[test]

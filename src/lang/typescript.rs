@@ -1372,6 +1372,194 @@ fn is_string_like_arg(node: Node<'_>) -> bool {
     matches!(node.kind(), "string" | "template_string")
 }
 
+/// Per-file facts the test-body rules read.
+struct TsFileFacts {
+    testing_library: TestingLibrary,
+}
+
+/// Which Testing Library query roots the file can use: `screen` / `within` imported by those
+/// names from a module whose name starts with `@testing-library/`, and never declared, assigned
+/// or used in the file other than as `screen.<query>` / `within(...)`. Neither counts in a file
+/// that mocks a `@testing-library/` module (`vi.mock`, `vi.doMock`, `jest.mock`, `jest.doMock`).
+#[derive(Clone, Copy, Default)]
+struct TestingLibrary {
+    screen: bool,
+    within: bool,
+}
+
+fn collect_testing_library(root: Node<'_>, source: &str) -> TestingLibrary {
+    fn in_import(node: Node<'_>) -> bool {
+        let mut cur = node.parent();
+        while let Some(p) = cur {
+            if p.kind() == "import_statement" {
+                return true;
+            }
+            cur = p.parent();
+        }
+        false
+    }
+    fn visit(node: Node<'_>, source: &str, tl: &mut TestingLibrary, misused: &mut TestingLibrary) {
+        match node.kind() {
+            "import_statement" => {
+                let from_tl = node
+                    .child_by_field_name("source")
+                    .map(|s| node_text(s, source).trim_matches(|c| c == '\'' || c == '"'))
+                    .is_some_and(|m| m.starts_with("@testing-library/"));
+                fn specifiers(n: Node<'_>, source: &str, from_tl: bool, tl: &mut TestingLibrary) {
+                    if n.kind() == "import_specifier"
+                        && n.child_by_field_name("alias").is_none()
+                        && let Some(name) = n.child_by_field_name("name")
+                        && from_tl
+                    {
+                        match node_text(name, source) {
+                            "screen" => tl.screen = true,
+                            "within" => tl.within = true,
+                            _ => {}
+                        }
+                    }
+                    let mut c = n.walk();
+                    for ch in n.named_children(&mut c) {
+                        specifiers(ch, source, from_tl, tl);
+                    }
+                }
+                specifiers(node, source, from_tl, tl);
+                return;
+            }
+            "call_expression" if is_testing_library_mock(node, source) => {
+                misused.screen = true;
+                misused.within = true;
+            }
+            "identifier"
+            | "shorthand_property_identifier"
+            | "shorthand_property_identifier_pattern" => {
+                let txt = node_text(node, source);
+                let parent = node.parent();
+                let is_field = |field: &str| {
+                    parent
+                        .and_then(|p| p.child_by_field_name(field))
+                        .is_some_and(|f| f.id() == node.id())
+                };
+                if txt == "screen"
+                    && !(node.kind() == "identifier"
+                        && parent.is_some_and(|p| p.kind() == "member_expression")
+                        && is_field("object"))
+                    && !in_import(node)
+                {
+                    misused.screen = true;
+                }
+                if txt == "within"
+                    && !(node.kind() == "identifier"
+                        && parent.is_some_and(|p| p.kind() == "call_expression")
+                        && is_field("function"))
+                    && !in_import(node)
+                {
+                    misused.within = true;
+                }
+            }
+            _ => {}
+        }
+        let mut c = node.walk();
+        for ch in node.children(&mut c) {
+            visit(ch, source, tl, misused);
+        }
+    }
+    let mut tl = TestingLibrary::default();
+    let mut misused = TestingLibrary::default();
+    visit(root, source, &mut tl, &mut misused);
+    TestingLibrary {
+        screen: tl.screen && !misused.screen,
+        within: tl.within && !misused.within,
+    }
+}
+
+/// `vi.mock`, `vi.doMock`, `jest.mock` or `jest.doMock` whose first argument is a module specifier
+/// (a string, or `import("...")`) that starts with `@testing-library/`.
+fn is_testing_library_mock(call: Node<'_>, source: &str) -> bool {
+    let is_mock_fn = call.child_by_field_name("function").is_some_and(|f| {
+        let name: String = node_text(f, source)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        matches!(
+            name.as_str(),
+            "vi.mock" | "vi.doMock" | "jest.mock" | "jest.doMock"
+        )
+    });
+    if !is_mock_fn {
+        return false;
+    }
+    let mut first = call
+        .child_by_field_name("arguments")
+        .and_then(|a| a.named_child(0));
+    if let Some(inner) = first
+        .filter(|f| f.kind() == "call_expression")
+        .filter(|f| {
+            f.child_by_field_name("function")
+                .is_some_and(|g| g.kind() == "import")
+        })
+        .and_then(|f| f.child_by_field_name("arguments"))
+        .and_then(|a| a.named_child(0))
+    {
+        first = Some(inner);
+    }
+    first
+        .filter(|a| matches!(a.kind(), "string" | "template_string"))
+        .is_some_and(|a| {
+            node_text(a, source)
+                .trim_matches(|c| c == '\'' || c == '"' || c == '`')
+                .starts_with("@testing-library/")
+        })
+}
+
+/// `screen.getBy*(...)`, `screen.getAllBy*(...)`, `within(...).getBy*(...)`,
+/// `within(...).getAllBy*(...)`, or `await screen.findBy*(...)` / `await within(...).findBy*(...)`
+/// with the `await` in the expression itself. These queries throw when nothing matches, so
+/// `expect(<query>).toBeTruthy()` checks that the element exists.
+fn is_testing_library_lookup(expr: Node<'_>, source: &str, tl: TestingLibrary) -> bool {
+    fn query_with(name: &str, prefix: &str) -> bool {
+        name.strip_prefix(prefix)
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(|c| c.is_ascii_uppercase())
+    }
+    let (call, awaited) = if expr.kind() == "await_expression" {
+        match expr.named_child(0) {
+            Some(inner) => (inner, true),
+            None => return false,
+        }
+    } else {
+        (expr, false)
+    };
+    if call.kind() != "call_expression" {
+        return false;
+    }
+    let Some(func) = call
+        .child_by_field_name("function")
+        .filter(|f| f.kind() == "member_expression")
+    else {
+        return false;
+    };
+    let (Some(obj), Some(prop)) = (
+        func.child_by_field_name("object"),
+        func.child_by_field_name("property"),
+    ) else {
+        return false;
+    };
+    let receiver_ok =
+        (tl.screen && obj.kind() == "identifier" && node_text(obj, source) == "screen")
+            || (tl.within
+                && obj.kind() == "call_expression"
+                && obj
+                    .child_by_field_name("function")
+                    .is_some_and(|f| f.kind() == "identifier" && node_text(f, source) == "within"));
+    let name = node_text(prop, source);
+    let query_ok = if awaited {
+        query_with(name, "findBy")
+    } else {
+        query_with(name, "getBy") || query_with(name, "getAllBy")
+    };
+    receiver_ok && query_ok
+}
+
 pub fn audit_hollow_tests(
     rel_path: &str,
     lang: LanguageId,
@@ -1394,6 +1582,9 @@ pub fn audit_hollow_tests_detailed(
         .context("failed to parse TS/JS test file")?;
     let (assertion_helpers, local_defs) = collect_assertion_helpers(tree.root_node(), source);
     let subject_stem = test_subject_stem(rel_path);
+    let facts = TsFileFacts {
+        testing_library: collect_testing_library(tree.root_node(), source),
+    };
     let mut findings = Vec::new();
     let mut tests_scanned = 0usize;
 
@@ -1404,6 +1595,7 @@ pub fn audit_hollow_tests_detailed(
         assertion_helpers: &BTreeSet<String>,
         local_defs: &BTreeSet<String>,
         jest_expect: bool,
+        facts: &TsFileFacts,
         expect_count: &mut usize,
         strong_count: &mut usize,
         mock_only_count: &mut usize,
@@ -1552,7 +1744,18 @@ pub fn audit_hollow_tests_detailed(
                     *tautology_count += 1;
                 } else if base_matcher.contains("toHaveBeenCalled") {
                     *mock_only_count += 1;
-                } else if !is_weak_matcher(base_matcher, matcher_arg_count > 0) {
+                } else if !is_weak_matcher(base_matcher, matcher_arg_count > 0)
+                    || (outer_call.is_some()
+                        && matcher_arg_count == 0
+                        && matches!(
+                            matcher_parts.as_slice(),
+                            ["toBeTruthy"] | ["toBeDefined"] | ["not", "toBeNull"]
+                        )
+                        && expect_args.is_some_and(|a| a.named_child_count() == 1)
+                        && expect_args.and_then(|a| a.named_child(0)).is_some_and(|x| {
+                            is_testing_library_lookup(x, source, facts.testing_library)
+                        }))
+                {
                     *strong_count += 1;
                 }
             } else if is_direct_assert_call(fn_txt, local_defs)
@@ -1570,6 +1773,7 @@ pub fn audit_hollow_tests_detailed(
                 assertion_helpers,
                 local_defs,
                 jest_expect,
+                facts,
                 expect_count,
                 strong_count,
                 mock_only_count,
@@ -1589,6 +1793,7 @@ pub fn audit_hollow_tests_detailed(
         assertion_helpers: &BTreeSet<String>,
         local_defs: &BTreeSet<String>,
         jest_expect: bool,
+        facts: &TsFileFacts,
         subject_stem: Option<&str>,
         audit_skips: bool,
         tests_scanned: &mut usize,
@@ -1770,6 +1975,7 @@ pub fn audit_hollow_tests_detailed(
                     assertion_helpers,
                     local_defs,
                     jest_expect,
+                    facts,
                     &mut expect_count,
                     &mut strong_count,
                     &mut mock_only_count,
@@ -1865,6 +2071,7 @@ pub fn audit_hollow_tests_detailed(
                 assertion_helpers,
                 local_defs,
                 jest_expect,
+                facts,
                 subject_stem,
                 audit_skips,
                 tests_scanned,
@@ -1881,6 +2088,7 @@ pub fn audit_hollow_tests_detailed(
         &assertion_helpers,
         &local_defs,
         file_uses_jest_style_expect(tree.root_node(), source),
+        &facts,
         subject_stem.as_deref(),
         audit_skips,
         &mut tests_scanned,
@@ -2457,5 +2665,127 @@ test('true switch, later case', () => {
                 .unwrap();
             assert_eq!(ts_const_truth(cond, &src), *want, "{expr}");
         }
+    }
+
+    fn ts_flagged(src: &str, kind: FindingKind) -> Vec<String> {
+        let lines: BTreeSet<usize> = (1..=src.lines().count() + 1).collect();
+        let mut names: Vec<String> =
+            audit_hollow_tests("ui.test.tsx", LanguageId::Tsx, src, &lines)
+                .unwrap()
+                .into_iter()
+                .filter(|f| f.kind == kind)
+                .map(|f| f.test_name)
+                .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn testing_library_throwing_queries_are_not_weak() {
+        let src = r#"
+import { render, screen, within } from "@testing-library/react";
+import { getByLabelText } from "./dom-helpers";
+
+test("get by", () => { render(<App />); expect(screen.getByText("Saved")).toBeTruthy(); });
+test("get all by", () => { expect(screen.getAllByRole("row")).toBeDefined(); });
+test("within get by", () => { expect(within(screen.getByRole("table")).getByText("a")).toBeTruthy(); });
+test("awaited find by", async () => { expect(await screen.findByText("Done")).toBeTruthy(); });
+test("awaited within find by", async () => { expect(await within(list).findByRole("item")).toBeDefined(); });
+test("not null", () => { expect(screen.getByText("x")).not.toBeNull(); });
+
+test("query by", () => { expect(screen.queryByText("Saved")).toBeTruthy(); });
+test("find by without await", () => { expect(screen.findByText("Done")).toBeTruthy(); });
+test("awaited outside expect", async () => { await expect(screen.findByText("Done")).toBeTruthy(); });
+test("awaited get by is not find by", async () => { expect(await screen.getAllByText("x")).toBeTruthy(); });
+test("find all by", async () => { expect(await screen.findAllByText("Done")).toBeTruthy(); });
+test("uncalled query", () => { expect(screen.getByText).toBeTruthy(); });
+test("local helper", () => { expect(getByLabelText("Name")).toBeTruthy(); });
+test("negated", () => { expect(screen.getByText("x")).not.toBeTruthy(); });
+test("falsy", () => { expect(screen.getByText("x")).toBeFalsy(); });
+test("wrapped", () => { expect(screen.getByText("x") || fallback).toBeTruthy(); });
+"#;
+        assert_eq!(
+            ts_flagged(src, FindingKind::WeakAssertionsOnly),
+            vec![
+                "awaited get by is not find by",
+                "awaited outside expect",
+                "falsy",
+                "find all by",
+                "find by without await",
+                "local helper",
+                "negated",
+                "query by",
+                "uncalled query",
+                "wrapped",
+            ]
+        );
+    }
+
+    #[test]
+    fn testing_library_rule_is_off_when_the_library_is_mocked() {
+        let tests = r#"
+test("mocked screen", () => { render(<App />); expect(screen.getByText("hello")).toBeTruthy(); });
+test("mocked within", () => { expect(within(row).getByText("a")).toBeTruthy(); });
+"#;
+        let both = vec!["mocked screen".to_string(), "mocked within".to_string()];
+        let import = "import { screen, render, within } from \"@testing-library/react\";";
+        for mock in [
+            "vi.mock(\"@testing-library/react\", () => ({ screen: { getByText: () => ({}) }, render: () => {} }));",
+            "vi.doMock('@testing-library/dom');",
+            "jest.mock(`@testing-library/react`, () => ({}));",
+            "jest.doMock(\"@testing-library/user-event\");",
+            "vi.mock(import(\"@testing-library/react\"), () => ({}));",
+        ] {
+            let src = format!("{import}\n{mock}\n{tests}");
+            assert_eq!(
+                ts_flagged(&src, FindingKind::WeakAssertionsOnly),
+                both,
+                "{mock}"
+            );
+        }
+        // Mocking another module leaves the rule on.
+        for mock in [
+            "vi.mock(\"./api\");",
+            "jest.mock(\"testing-library-utils\");",
+            "loadFixture(\"@testing-library/react\");",
+        ] {
+            let src = format!("{import}\n{mock}\n{tests}");
+            assert!(
+                ts_flagged(&src, FindingKind::WeakAssertionsOnly).is_empty(),
+                "{mock}"
+            );
+        }
+    }
+
+    #[test]
+    fn testing_library_rule_needs_the_real_import() {
+        let tests = r#"
+test("get by", () => { expect(screen.getByText("Saved")).toBeTruthy(); });
+test("within", () => { expect(within(row).getByText("a")).toBeTruthy(); });
+"#;
+        let both = vec!["get by".to_string(), "within".to_string()];
+        for header in [
+            // Not Testing Library.
+            "import { screen, within } from \"./test-utils\";",
+            "import { screen, within } from \"testing-library\";",
+            // Renamed bindings are not followed.
+            "import { screen as s, within as w } from \"@testing-library/react\";\nconst screen = s;\nconst within = w;",
+            // Local objects and functions with the same names.
+            "const screen = { getByText: (t: string) => ({ t }) };\nfunction within(x: unknown) { return screen; }",
+            // Imported, then shadowed or reassigned somewhere in the file.
+            "import { screen, within } from \"@testing-library/react\";\nfunction setup(screen: any, within: any) { return [screen, within]; }",
+            "import { screen, within } from \"@testing-library/react\";\nconst { screen: s2 } = x;\nconst helpers = { screen, within };",
+            // CommonJS is not read.
+            "const { screen, within } = require(\"@testing-library/react\");",
+        ] {
+            let src = format!("{header}\n{tests}");
+            assert_eq!(
+                ts_flagged(&src, FindingKind::WeakAssertionsOnly),
+                both,
+                "{header}"
+            );
+        }
+        let src = format!("import {{ screen, within }} from \"@testing-library/dom\";\n{tests}");
+        assert!(ts_flagged(&src, FindingKind::WeakAssertionsOnly).is_empty());
     }
 }
