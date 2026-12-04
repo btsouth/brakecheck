@@ -4988,21 +4988,26 @@ fn go_every_mutant_unviable_on_a_passing_baseline_keeps_the_report() {
     let dry: serde_json::Value = serde_json::from_slice(&run(&["--dry-run"]).stdout).unwrap();
     let candidates = dry["candidates"].as_array().unwrap().len() as u64;
     assert!(candidates > 0, "{dry}");
-    for workers in ["1", "4"] {
-        let out = run(&["-j", workers]);
+    // The last pass runs in place: the rebuilt test binary and the state folder that held it
+    // must not stay behind in the repo.
+    for extra in [&["-j", "1"][..], &["-j", "4"], &["-j", "1", "--in-place"]] {
+        let out = run(extra);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(0), "-j {workers}: {stderr}");
+        assert_eq!(out.status.code(), Some(0), "{extra:?}: {stderr}");
         assert!(
             !stderr.contains("baseline tests failed"),
-            "-j {workers}: {stderr}"
+            "{extra:?}: {stderr}"
         );
         let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(report["unviable"], candidates, "-j {workers}: {report}");
+        assert_eq!(report["unviable"], candidates, "{extra:?}: {report}");
         assert!(
             !warnings_text(&report).contains("flaky"),
-            "-j {workers}: {report}"
+            "{extra:?}: {report}"
         );
-        assert!(!root.join(".brakecheck/go-bins").exists());
+        assert!(
+            !root.join(".brakecheck").exists(),
+            "{extra:?}: state folder left in the repo"
+        );
     }
 }
 

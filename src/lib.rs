@@ -2023,6 +2023,9 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
     let js_monorepo_in_place =
         opts.isolated && has_js_mutants && has_js_workspace_monorepo(&opts.repo_dir);
     let use_isolated = opts.isolated && !js_monorepo_in_place;
+    // Set when the isolated copy could not be made and the run fell back to in place: its
+    // result then does not belong under the isolated cache key computed below.
+    let mut fell_back_to_in_place = false;
 
     // Sound fingerprint cache lookup (invalidated whenever any source or test file changes!)
     let fingerprint = if !opts.no_cache {
@@ -2086,6 +2089,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                     "brakecheck: note: isolated shadow copy unavailable ({err:#}); falling back to atomic in-place instrumentation"
                 );
                 use_isolated = false;
+                fell_back_to_in_place = true;
                 _iso_tmp = None;
                 work_dir = opts.repo_dir.clone();
                 copied_file_count = usize::MAX;
@@ -2396,8 +2400,11 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                     let checked =
                         clean_suite_after_search(fresh.ok().as_ref(), opts.baseline_timeout_secs);
                     // Go's plan compiled its test binary under the state folder; the restores
-                    // that normally remove it are over.
-                    let _ = std::fs::remove_dir_all(work_dir.join(".brakecheck/go-bins"));
+                    // that normally remove it, and the folder once it is idle, are over. With
+                    // `--in-place` that folder is in the user's repo.
+                    let state_dir = work_dir.join(".brakecheck");
+                    let _ = std::fs::remove_dir_all(state_dir.join("go-bins"));
+                    schemata::cleanup_state_dir_if_idle(&state_dir);
                     all_warnings.extend(checked?);
                 }
                 all_warnings.push(if unviable.is_empty() {
@@ -2505,6 +2512,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         .any(|o| o.status == MutantStatus::CompileError);
     if let Some(ref fp) = fingerprint
         && !has_unviable
+        && !fell_back_to_in_place
         && !all_outcomes.is_empty()
     {
         save_cached_run(
