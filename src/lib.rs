@@ -1192,6 +1192,7 @@ fn compute_run_fingerprint(
     repo_dir: &Path,
     mutants: &[Mutant],
     opts: &RunOptions,
+    isolated: bool,
 ) -> Option<String> {
     const MAX_HASH_BYTES: usize = 32 * 1024 * 1024;
     let mut hasher = Sha256::new();
@@ -1214,6 +1215,14 @@ fn compute_run_fingerprint(
     hasher.update(opts.timeout_factor.to_bits().to_le_bytes());
     hasher.update(opts.min_timeout_ms.to_le_bytes());
     hasher.update(opts.baseline_timeout_secs.to_le_bytes());
+    hasher.update(b"\0");
+    // An isolated run leaves some mutants not run (under a linked folder, or in the wrong tree)
+    // that an in-place run tests, so the two never share a result.
+    hasher.update(if isolated {
+        b"isolated" as &[u8]
+    } else {
+        b"in-place"
+    });
     hasher.update(b"\0");
     for c in &opts.cmds {
         hasher.update(c.as_bytes());
@@ -2000,9 +2009,17 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         }));
     }
 
+    // Decide whether to use isolated shadow workspaces (default) or atomic in-place mode.
+    // JS workspace monorepos use pnpm/npm workspace symlinks inside `node_modules` that point
+    // back to the original repo, so automatically use atomic in-place mode for those.
+    let has_js_mutants = selected.iter().any(|m| m.language.family() == "js");
+    let js_monorepo_in_place =
+        opts.isolated && has_js_mutants && has_js_workspace_monorepo(&opts.repo_dir);
+    let use_isolated = opts.isolated && !js_monorepo_in_place;
+
     // Sound fingerprint cache lookup (invalidated whenever any source or test file changes!)
     let fingerprint = if !opts.no_cache {
-        compute_run_fingerprint(&opts.repo_dir, &selected, opts)
+        compute_run_fingerprint(&opts.repo_dir, &selected, opts, use_isolated)
     } else {
         None
     };
@@ -2033,21 +2050,11 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         }));
     }
 
-    // Decide whether to use isolated shadow workspaces (default) or atomic in-place mode.
-    // JS workspace monorepos use pnpm/npm workspace symlinks inside `node_modules` that point
-    // back to the original repo, so automatically use atomic in-place mode for those.
-    let has_js_mutants = selected.iter().any(|m| m.language.family() == "js");
-    let use_isolated = if opts.isolated
-        && has_js_mutants
-        && has_js_workspace_monorepo(&opts.repo_dir)
-    {
+    if js_monorepo_in_place {
         eprintln!(
             "brakecheck: note: detected JS workspace monorepo; using atomic in-place instrumentation so workspace package symlinks resolve cleanly"
         );
-        false
-    } else {
-        opts.isolated
-    };
+    }
 
     let needed_top_dirs: BTreeSet<String> = scope
         .changed_lines
@@ -2790,11 +2797,11 @@ mod tests {
             false,
         )
         .unwrap();
-        let plain = super::compute_run_fingerprint(tmp.path(), &[], &opts).unwrap();
+        let plain = super::compute_run_fingerprint(tmp.path(), &[], &opts, true).unwrap();
         opts.python = Some("/opt/venv-a/bin/python".into());
-        let a = super::compute_run_fingerprint(tmp.path(), &[], &opts).unwrap();
+        let a = super::compute_run_fingerprint(tmp.path(), &[], &opts, true).unwrap();
         opts.python = Some("/opt/venv-b/bin/python".into());
-        let b = super::compute_run_fingerprint(tmp.path(), &[], &opts).unwrap();
+        let b = super::compute_run_fingerprint(tmp.path(), &[], &opts, true).unwrap();
         assert_ne!(plain, a);
         assert_ne!(a, b);
     }

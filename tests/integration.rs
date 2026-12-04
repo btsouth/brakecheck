@@ -4436,6 +4436,79 @@ assert calc.double(3) == 6
     assert_eq!(std::fs::read_to_string(&real_calc).unwrap(), calc);
 }
 
+/// The isolated run leaves the mutants under the linked folder not run and says `--in-place`
+/// tests them. The same command with `--in-place` must run them, not replay the isolated
+/// result from the cache; a second `--in-place` run is then a cache hit with the same result.
+#[cfg(unix)]
+#[test]
+fn in_place_does_not_replay_the_isolated_result_from_the_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("venv/pkg")).unwrap();
+    let calc = "def double(x):\n    if x < 0:\n        return 0\n    return x * 2\n";
+    std::fs::write(root.join("venv/pkg/calc.py"), calc).unwrap();
+    std::fs::write(
+        root.join("check.py"),
+        "\
+import os, sys
+sys.path.insert(0, os.path.join(os.getcwd(), 'venv', 'pkg'))
+import calc
+assert calc.double(3) == 6
+assert calc.double(-1) == 0
+",
+    )
+    .unwrap();
+    let run = |extra: &[&str]| {
+        let out = brakecheck_cmd()
+            .unwrap()
+            .arg("-C")
+            .arg(root)
+            .args(["--files", "venv/pkg/calc.py", "--no-hollow"])
+            .args(["--cmd", &format!("{} check.py", py_bin())])
+            .args(["--format", "json"])
+            .args(extra)
+            .env("XDG_CACHE_HOME", cache.path())
+            .env("LOCALAPPDATA", cache.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        let report: serde_json::Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: stderr: {stderr}"));
+        report
+    };
+    let isolated = run(&[]);
+    assert_ne!(isolated["cache_hit"], true, "{isolated}");
+    let survivors = isolated["survivors"].as_array().unwrap();
+    assert!(
+        !survivors.is_empty() && survivors.iter().all(|m| m["ran"] == false),
+        "{isolated}"
+    );
+    let in_place = run(&["--in-place"]);
+    assert_ne!(in_place["cache_hit"], true, "{in_place}");
+    assert!(
+        !in_place["killed_mutants"].as_array().unwrap().is_empty(),
+        "{in_place}"
+    );
+    assert!(
+        in_place["survivors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["ran"] != false),
+        "{in_place}"
+    );
+    let again = run(&["--in-place"]);
+    assert_eq!(again["cache_hit"], true, "{again}");
+    for field in ["killed_mutants", "survivors", "tested", "survived_count"] {
+        assert_eq!(again[field], in_place[field], "{field}: {again}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join("venv/pkg/calc.py")).unwrap(),
+        calc
+    );
+}
+
 /// `test_x` takes a lock in the shared dir and removes it only when its checks pass; finding a
 /// lock already there, it removes it and fails with "stale lock" once its checks are done. So a
 /// real kill leaves the lock and the run after it fails. Without the `enabled` file in the
