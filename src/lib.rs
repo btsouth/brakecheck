@@ -867,24 +867,17 @@ fn link_shared_dep_dir(from: &Path, to: &Path) -> Result<()> {
     }
     #[cfg(windows)]
     {
-        // Use a Windows directory junction (`mklink /J`), which works without Administrator
-        // privileges or Developer Mode (unlike `symlink_dir`).
-        let status = std::process::Command::new("cmd")
-            .args([
-                "/C",
-                "mklink",
-                "/J",
-                &to.to_string_lossy(),
-                &from.to_string_lossy(),
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .with_context(|| format!("create directory junction for {}", from.display()))?;
-        if !status.success() {
-            anyhow::bail!("mklink /J failed for {}", from.display());
-        }
+        // A directory junction works without Administrator privileges or Developer Mode
+        // (unlike `symlink_dir`). It is made directly rather than with `cmd /C mklink /J`:
+        // cmd reads a forward slash (git prints the repo root as `D:/work/repo`) as a switch,
+        // and treats `&`, `%` and `^` in a path as syntax.
+        junction::create(from, to).with_context(|| {
+            format!(
+                "create directory junction {} -> {}",
+                to.display(),
+                from.display()
+            )
+        })?;
         Ok(())
     }
     #[cfg(not(any(unix, windows)))]
@@ -973,7 +966,12 @@ fn copy_dir_safe(
                 let _ = std::os::unix::fs::symlink(&resolved_target, &to);
                 #[cfg(windows)]
                 {
-                    if from.is_dir() {
+                    if junction::exists(&from).unwrap_or(false) {
+                        // A worker's copy is made from the first copy, whose dependency folders
+                        // are junctions. Make them junctions again: `symlink_dir` needs Developer
+                        // Mode or admin, and without the folder every test in the copy fails.
+                        link_shared_dep_dir(&resolved_target, &to)?;
+                    } else if from.is_dir() {
                         let _ = std::os::windows::fs::symlink_dir(&resolved_target, &to);
                     } else {
                         let _ = std::os::windows::fs::symlink_file(&resolved_target, &to);
@@ -2562,6 +2560,67 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The repo root comes from git, which prints forward slashes on Windows. The junction to
+    /// `node_modules` must work from such a path, with spaces and characters cmd treats as
+    /// syntax, and so must the junction a worker's copy makes from the first copy. Files reached
+    /// through it are never instrumented, and removing a copy leaves the real files alone.
+    #[cfg(windows)]
+    #[test]
+    fn junctions_link_dependency_folders_from_forward_slash_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["plain", "with space", "a&b (x) %PATH% ^c"] {
+            let repo = tmp.path().join(name).join("repo");
+            std::fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
+            std::fs::write(repo.join("node_modules/pkg/index.js"), "real\n").unwrap();
+            std::fs::write(repo.join("app.js"), "app\n").unwrap();
+            let repo_fwd = PathBuf::from(repo.to_string_lossy().replace('\\', "/"));
+            assert!(repo_fwd.to_string_lossy().contains('/'), "{repo_fwd:?}");
+
+            let shadow = tmp.path().join(name).join("shadow");
+            std::fs::create_dir_all(&shadow).unwrap();
+            link_shared_dep_dir(&repo_fwd.join("node_modules"), &shadow.join("node_modules"))
+                .unwrap();
+            assert!(junction::exists(&shadow.join("node_modules")).unwrap());
+            assert_eq!(
+                std::fs::read_to_string(shadow.join("node_modules/pkg/index.js")).unwrap(),
+                "real\n"
+            );
+
+            // A worker's copy, made from the first copy, links the same real folder.
+            let worker = tmp.path().join(name).join("worker");
+            let mut count = 0;
+            copy_dir_safe(
+                &shadow,
+                &shadow,
+                &worker,
+                true,
+                &BTreeSet::new(),
+                &mut count,
+            )
+            .unwrap();
+            assert!(junction::exists(&worker.join("node_modules")).unwrap());
+            assert_eq!(
+                std::fs::read_to_string(worker.join("node_modules/pkg/index.js")).unwrap(),
+                "real\n"
+            );
+
+            std::fs::copy(repo.join("app.js"), shadow.join("app.js")).unwrap();
+            let outside =
+                files_outside_shadow(&shadow, ["node_modules/pkg/index.js", "app.js"].into_iter());
+            assert_eq!(
+                outside.into_iter().collect::<Vec<_>>(),
+                ["node_modules/pkg/index.js"]
+            );
+
+            std::fs::remove_dir_all(&worker).unwrap();
+            std::fs::remove_dir_all(&shadow).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(repo.join("node_modules/pkg/index.js")).unwrap(),
+                "real\n"
+            );
+        }
+    }
 
     #[test]
     fn benchmark_files_are_default_ignored_at_any_depth() {

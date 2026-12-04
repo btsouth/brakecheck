@@ -5,6 +5,7 @@ All notable changes to `brakecheck` are documented here.
 ## [0.8.0] - Unreleased
 
 - **Rust `audit`: a test helper named through `super::` or `crate::` is followed.** A test in `mod tests` that calls `super::helpers::check(..)`, or `crate::helpers::check(..)` in a crate root (`src/lib.rs`, `src/main.rs` or a file directly in `tests/`), is no longer reported as assertion free when `helpers` is a `#[cfg(test)] mod helpers;` file whose `check` contains an assertion. A helper with no assertion, one of the same name in another module, and `super::` from a deeper `mod` are still reported. A module file marked only from the inside with `#![cfg(test)]` is not treated as test code.
+- **Windows: isolated copies work for repos with `node_modules`, `.venv` or `venv`.** These repos now run in isolated copies with several workers instead of falling back to in place with one.
 
 ## [0.7.1] - 2026-12-04
 
