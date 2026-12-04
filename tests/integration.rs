@@ -524,6 +524,83 @@ fn mixed_python_and_js_repo_runs_both_runners() {
 }
 
 #[test]
+fn the_same_warning_from_two_runner_groups_is_reported_once() {
+    // A Python group and a JS group whose tests load the changed code but never call it: each
+    // group warns that no mutant site was reached, with the same text. The report lists it once.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::create_dir_all(root.join("web/src")).unwrap();
+    std::fs::create_dir_all(root.join("web/tests")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+
+    std::fs::write(root.join("pkg/__init__.py"), "").unwrap();
+    std::fs::write(root.join("pkg/p.py"), "def p(x):\n    return x\n").unwrap();
+    std::fs::write(
+        root.join("tests/test_p.py"),
+        "import unittest\nfrom pkg.p import p\nclass T(unittest.TestCase):\n    def test_p(self):\n        self.assertTrue(callable(p))\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("web/package.json"),
+        r#"{"name":"web","type":"module"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("web/src/w.js"),
+        "export function w(x) { return x; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("web/tests/w.test.js"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { w } from '../src/w.js';\ntest('w', () => { assert.equal(typeof w, 'function'); });\n",
+    )
+    .unwrap();
+
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    std::fs::write(
+        root.join("pkg/p.py"),
+        "def p(x):\n    if x < 0:\n        return 0\n    return x\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("web/src/w.js"),
+        "export function w(x) {\n  if (x < 0) return 0;\n  return x;\n}\n",
+    )
+    .unwrap();
+
+    let out = brakecheck_cmd()
+        .unwrap()
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "--uncommitted",
+            "--no-cache",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: stderr: {}", String::from_utf8_lossy(&out.stderr)));
+    assert!(
+        report["runner"].as_str().unwrap().contains('+'),
+        "both groups must run: {report}"
+    );
+    let unreached: Vec<&str> = report["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w.as_str())
+        .filter(|w| w.starts_with("0 mutant sites were reached during baseline"))
+        .collect();
+    assert_eq!(unreached.len(), 1, "report: {report}");
+}
+
+#[test]
 fn auto_recovery_does_not_clobber_externally_edited_file() {
     // Regression test for H5 (content-hash verification protects newer user edits).
     let tmp = tempfile::tempdir().unwrap();

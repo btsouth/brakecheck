@@ -826,6 +826,13 @@ fn has_js_workspace_monorepo(repo_dir: &Path) -> bool {
             .unwrap_or(false)
 }
 
+/// Whether a run that would use isolated copies runs in place instead: it has JS mutants and
+/// the repo is a JS workspace monorepo.
+fn js_monorepo_runs_in_place(isolated: bool, selected: &[Mutant], repo_dir: &Path) -> bool {
+    let has_js_mutants = selected.iter().any(|m| m.language.family() == "js");
+    isolated && has_js_mutants && has_js_workspace_monorepo(repo_dir)
+}
+
 /// RAII shadow workspace registered with the process signal handler so SIGINT/SIGTERM
 /// never leak temporary copies in `/tmp`.
 struct ShadowWorkspace {
@@ -2022,9 +2029,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
     // Decide whether to use isolated shadow workspaces (default) or atomic in-place mode.
     // JS workspace monorepos use pnpm/npm workspace symlinks inside `node_modules` that point
     // back to the original repo, so automatically use atomic in-place mode for those.
-    let has_js_mutants = selected.iter().any(|m| m.language.family() == "js");
-    let js_monorepo_in_place =
-        opts.isolated && has_js_mutants && has_js_workspace_monorepo(&opts.repo_dir);
+    let js_monorepo_in_place = js_monorepo_runs_in_place(opts.isolated, &selected, &opts.repo_dir);
     let use_isolated = opts.isolated && !js_monorepo_in_place;
     // Set when the isolated copy could not be made and the run fell back to in place: its
     // result then does not belong under the isolated cache key computed below.
@@ -2802,6 +2807,59 @@ mod tests {
         assert_eq!(plans.len(), 3);
         assert_eq!(tmps.len(), 2);
         assert!(warnings.is_empty());
+    }
+
+    fn mutant_in(file: &str, language: &str) -> Mutant {
+        serde_json::from_value(serde_json::json!({
+            "id": 1, "file": file, "language": language, "line": 1, "column": 1,
+            "start_byte": 0, "end_byte": 0, "kind": "guard-delete", "impact": "critical",
+            "wrap_mode": "StmtSkip", "original": "", "replacement": "",
+            "display_replacement": "", "hint": "",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn js_workspace_monorepo_with_js_mutants_runs_in_place() {
+        let npm = tempfile::tempdir().unwrap();
+        std::fs::write(
+            npm.path().join("package.json"),
+            r#"{"name":"root","workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        let pnpm = tempfile::tempdir().unwrap();
+        std::fs::write(
+            pnpm.path().join("pnpm-workspace.yaml"),
+            "packages:\n  - pkgs/*\n",
+        )
+        .unwrap();
+        let js = [mutant_in("packages/a/src/a.ts", "typescript")];
+        let mixed = [
+            mutant_in("tools/t.py", "python"),
+            mutant_in("packages/a/src/a.js", "javascript"),
+        ];
+        for repo in [npm.path(), pnpm.path()] {
+            assert!(js_monorepo_runs_in_place(true, &js, repo));
+            assert!(js_monorepo_runs_in_place(true, &mixed, repo));
+            // `--in-place` was given: the run is in place anyway, not through this rule.
+            assert!(!js_monorepo_runs_in_place(false, &js, repo));
+            // No JS mutant: isolated copies stay.
+            let py = [mutant_in("tools/t.py", "python")];
+            assert!(!js_monorepo_runs_in_place(true, &py, repo));
+            assert!(!js_monorepo_runs_in_place(true, &[], repo));
+        }
+    }
+
+    #[test]
+    fn js_repo_without_workspaces_stays_isolated() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{"name":"app","type":"module"}"#,
+        )
+        .unwrap();
+        let js = [mutant_in("src/a.js", "javascript")];
+        assert!(!js_monorepo_runs_in_place(true, &js, tmp.path()));
     }
 
     #[test]
