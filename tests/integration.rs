@@ -3977,6 +3977,96 @@ fn kills_seen_only_while_mutants_run_in_parallel_are_retracted() {
     parallel_run_matches_serial_run(&[], true);
 }
 
+/// The built-in unittest plan reruns a parallel kill's failing test alone (`-k`), not the whole
+/// suite, and the verdicts equal the serial run's. The configured interpreter runs Python with
+/// `-S`, so pytest is not importable and the built-in plan is unittest wherever this runs.
+#[cfg(unix)]
+#[test]
+fn unittest_parallel_kills_are_rechecked_one_test_at_a_time() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let shared = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    let log = tmp.path().join("python-args");
+    let wrapper = tmp.path().join("python-no-site");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexec python3 -S \"$@\"\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_python_suite_with_a_shared_lock(&root);
+    // Ignored by git, so the diff and the audit see the same change as without it.
+    std::fs::write(
+        root.join(".brakecheck.toml"),
+        format!("python = {:?}\n", wrapper.to_string_lossy()),
+    )
+    .unwrap();
+    std::fs::write(root.join(".git/info/exclude"), ".brakecheck.toml\n").unwrap();
+
+    let (serial, _) = run_json(&root, &shared, &["--workers", "1"]);
+    assert!(
+        serial["runner"].as_str().unwrap().contains("-m unittest"),
+        "serial: {serial}"
+    );
+    std::fs::remove_file(&log).unwrap();
+    let (parallel, _) = run_json(&root, &shared, &["--workers", "4"]);
+    assert_eq!(
+        keys_of(&parallel["killed_mutants"]),
+        keys_of(&serial["killed_mutants"]),
+        "parallel: {parallel}"
+    );
+    assert_eq!(
+        keys_of(&parallel["survivors"]),
+        keys_of(&serial["survivors"]),
+        "parallel: {parallel}"
+    );
+    for k in parallel["killed_mutants"].as_array().unwrap() {
+        assert_eq!(k["confirmed"], true, "parallel: {parallel}");
+        assert_eq!(
+            k["failed_test"], "test_calc.T.test_b_negative_is_clamped",
+            "parallel: {parallel}"
+        );
+    }
+    // The kills that failed on the lock test were checked by running that test alone first.
+    let runs = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        runs.lines()
+            .any(|l| l.contains("-s tests -t tests -p test_calc.py")
+                && l.ends_with("-k *test_calc.T.test_a_takes_the_shared_lock")),
+        "{runs}"
+    );
+
+    // Without the lock test every parallel kill names the real test, and that test alone,
+    // failing again with the mutant, is what confirms it.
+    std::fs::write(
+        root.join("tests/test_calc.py"),
+        "import unittest\nfrom pkg.calc import f\n\nclass T(unittest.TestCase):\n    def test_b_negative_is_clamped(self):\n        f(500)\n        self.assertEqual(f(-5), -1)\n",
+    )
+    .unwrap();
+    std::fs::remove_file(&log).unwrap();
+    let (parallel, _) = run_json(&root, &shared, &["--workers", "4"]);
+    let killed = parallel["killed_mutants"].as_array().unwrap();
+    assert!(!killed.is_empty(), "parallel: {parallel}");
+    for k in killed {
+        assert_eq!(k["confirmed"], true, "parallel: {parallel}");
+    }
+    let runs = std::fs::read_to_string(&log).unwrap();
+    let single = "-k *test_calc.T.test_b_negative_is_clamped";
+    // Per kill: once without a mutant (a confirmed kill's failed rerun may leave something
+    // behind for the next one), then once with it.
+    assert_eq!(
+        runs.lines().filter(|l| l.ends_with(single)).count(),
+        2 * killed.len(),
+        "{runs}"
+    );
+}
+
 #[test]
 fn kills_seen_only_while_mutants_run_in_parallel_are_retracted_for_a_custom_command() {
     let py = if cfg!(windows) { "python" } else { "python3" };
@@ -4156,6 +4246,586 @@ func Clamp(x int) int {
     );
 }
 
+/// At `-j 1` a failed run can leave something behind that fails exactly the next run and is
+/// then gone. Here a real kill writes a file that `TestALeftover` removes and fails on, so the
+/// mutant after each real kill used to be reported killed. With `go test` the failing test can be
+/// rerun alone, so that kill is rechecked, and the verdicts equal those of the same suite
+/// without the leftover.
+#[test]
+fn go_one_worker_kill_after_a_leftover_from_the_run_before_is_rechecked() {
+    let has_go = StdCmd::new("go")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_go {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let clean = tmp.path().join("clean");
+    let leftover = tmp.path().join("leftover");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&clean).unwrap();
+    std::fs::create_dir_all(&leftover).unwrap();
+    std::fs::write(leftover.join("enabled"), "").unwrap();
+    std::fs::write(root.join("go.mod"), "module example.com/demo\n\ngo 1.21\n").unwrap();
+    std::fs::write(
+        root.join("calc.go"),
+        "package demo\n\nfunc Clamp(x int) int {\n\treturn x\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("calc_test.go"),
+        "\
+package demo
+
+import (
+\t\"os\"
+\t\"path/filepath\"
+\t\"testing\"
+)
+
+func TestALeftover(t *testing.T) {
+\tp := filepath.Join(os.Getenv(\"BC_TEST_SHARED_DIR\"), \"leftover\")
+\tif _, err := os.Stat(p); err == nil {
+\t\tos.Remove(p)
+\t\tt.Fatal(\"stale leftover\")
+\t}
+}
+
+func TestBNegativeIsClamped(t *testing.T) {
+\t_ = Clamp(500) // reaches the upper guard without checking it
+\tif got := Clamp(-5); got != 0 {
+\t\tdir := os.Getenv(\"BC_TEST_SHARED_DIR\")
+\t\tif _, err := os.Stat(filepath.Join(dir, \"enabled\")); err == nil {
+\t\t\tos.WriteFile(filepath.Join(dir, \"leftover\"), nil, 0o644)
+\t\t}
+\t\tt.Fatalf(\"got %d, want 0\", got)
+\t}
+}
+",
+    )
+    .unwrap();
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "init"]);
+    std::fs::write(
+        root.join("calc.go"),
+        "\
+package demo
+
+func Clamp(x int) int {
+\tif x < 0 {
+\t\treturn 0
+\t}
+\tif x > 100 {
+\t\treturn 100
+\t}
+\treturn x
+}
+",
+    )
+    .unwrap();
+    let (reference, _) = run_json(&root, &clean, &["--workers", "1"]);
+    let (report, _) = run_json(&root, &leftover, &["--workers", "1"]);
+    assert!(
+        !keys_of(&reference["killed_mutants"]).is_empty()
+            && !keys_of(&reference["survivors"]).is_empty(),
+        "reference: {reference}"
+    );
+    assert_eq!(
+        keys_of(&report["killed_mutants"]),
+        keys_of(&reference["killed_mutants"]),
+        "report: {report}"
+    );
+    assert_eq!(
+        keys_of(&report["survivors"]),
+        keys_of(&reference["survivors"]),
+        "report: {report}"
+    );
+    assert!(
+        report["survivors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["unreproduced_failure"]
+                .as_str()
+                .is_some_and(|f| f.contains("TestALeftover"))),
+        "report: {report}"
+    );
+}
+
+/// When every changed file is reached through a linked folder, no mutant runs. Those mutants are
+/// survivors marked not run, so `tested` counts them and `--fail-under` fails as in v0.6.0,
+/// where they ran and survived. Before, they vanished: `tested: 0` scored 100% and the gate
+/// passed with nothing tested.
+#[cfg(unix)]
+#[test]
+fn mutants_skipped_under_a_linked_folder_do_not_pass_the_gate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let marks = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("venv/pkg")).unwrap();
+    let calc = "def double(x):\n    if x < 0:\n        return 0\n    return x * 2\n";
+    std::fs::write(root.join("venv/pkg/calc.py"), calc).unwrap();
+    std::fs::write(
+        root.join("check.py"),
+        "\
+import os, sys
+sys.path.insert(0, os.path.join(os.getcwd(), 'venv', 'pkg'))
+import calc
+if '__BC' in open(os.environ['BC_REAL_CALC']).read():
+    open(os.environ['BC_MARK'], 'a').write('instrumented\\n')
+assert calc.double(3) == 6
+",
+    )
+    .unwrap();
+    let real_calc = root.join("venv/pkg/calc.py");
+    let mark = marks.path().join("mark");
+    let out = brakecheck_cmd()
+        .unwrap()
+        .arg("-C")
+        .arg(root)
+        .args(["--files", "venv/pkg/calc.py", "--no-cache", "--no-hollow"])
+        .args(["--cmd", &format!("{} check.py", py_bin())])
+        .args(["--fail-under", "90", "--format", "json"])
+        .env("XDG_CACHE_HOME", cache.path())
+        .env("LOCALAPPDATA", cache.path())
+        .env("BC_REAL_CALC", &real_calc)
+        .env("BC_MARK", &mark)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let report: serde_json::Value =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: stderr: {stderr}"));
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "report: {report} stderr: {stderr}"
+    );
+    assert_eq!(report["gate_passed"], false, "report: {report}");
+    let survivors = report["survivors"].as_array().unwrap();
+    assert!(!survivors.is_empty(), "report: {report}");
+    assert_eq!(report["tested"], survivors.len(), "report: {report}");
+    assert_eq!(
+        report["survived_count"],
+        survivors.len(),
+        "report: {report}"
+    );
+    assert_eq!(
+        report["killed_mutants"],
+        serde_json::json!([]),
+        "report: {report}"
+    );
+    assert!(
+        survivors
+            .iter()
+            .all(|m| m["ran"] == false && m["covered"] == false && m["file"] == "venv/pkg/calc.py"),
+        "report: {report}"
+    );
+    assert!(
+        warnings_text(&report).contains("were not run"),
+        "report: {report}"
+    );
+    assert!(
+        !mark.exists(),
+        "the real file under venv was instrumented: {stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&real_calc).unwrap(), calc);
+}
+
+/// The isolated run leaves the mutants under the linked folder not run and says `--in-place`
+/// tests them. The same command with `--in-place` must run them, not replay the isolated
+/// result from the cache; a second `--in-place` run is then a cache hit with the same result.
+#[cfg(unix)]
+#[test]
+fn in_place_does_not_replay_the_isolated_result_from_the_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("venv/pkg")).unwrap();
+    let calc = "def double(x):\n    if x < 0:\n        return 0\n    return x * 2\n";
+    std::fs::write(root.join("venv/pkg/calc.py"), calc).unwrap();
+    std::fs::write(
+        root.join("check.py"),
+        "\
+import os, sys
+sys.path.insert(0, os.path.join(os.getcwd(), 'venv', 'pkg'))
+import calc
+assert calc.double(3) == 6
+assert calc.double(-1) == 0
+",
+    )
+    .unwrap();
+    let run = |extra: &[&str]| {
+        let out = brakecheck_cmd()
+            .unwrap()
+            .arg("-C")
+            .arg(root)
+            .args(["--files", "venv/pkg/calc.py", "--no-hollow"])
+            .args(["--cmd", &format!("{} check.py", py_bin())])
+            .args(["--format", "json"])
+            .args(extra)
+            .env("XDG_CACHE_HOME", cache.path())
+            .env("LOCALAPPDATA", cache.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        let report: serde_json::Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: stderr: {stderr}"));
+        report
+    };
+    let isolated = run(&[]);
+    assert_ne!(isolated["cache_hit"], true, "{isolated}");
+    let survivors = isolated["survivors"].as_array().unwrap();
+    assert!(
+        !survivors.is_empty() && survivors.iter().all(|m| m["ran"] == false),
+        "{isolated}"
+    );
+    let in_place = run(&["--in-place"]);
+    assert_ne!(in_place["cache_hit"], true, "{in_place}");
+    assert!(
+        !in_place["killed_mutants"].as_array().unwrap().is_empty(),
+        "{in_place}"
+    );
+    assert!(
+        in_place["survivors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["ran"] != false),
+        "{in_place}"
+    );
+    let again = run(&["--in-place"]);
+    assert_eq!(again["cache_hit"], true, "{again}");
+    for field in ["killed_mutants", "survivors", "tested", "survived_count"] {
+        assert_eq!(again[field], in_place[field], "{field}: {again}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join("venv/pkg/calc.py")).unwrap(),
+        calc
+    );
+}
+
+/// `test_x` takes a lock in the shared dir and removes it only when its checks pass; finding a
+/// lock already there, it removes it and fails with "stale lock" once its checks are done. So a
+/// real kill leaves the lock and the run after it fails. Without the `enabled` file in the
+/// shared dir no lock is used. A `collide-<id>` file makes the run of mutant `<id>` fail once
+/// with "stale lock", standing in for a collision in the parallel phase, which a test cannot
+/// schedule.
+fn write_pytest_suite_with_a_stale_lock(root: &Path) {
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(root.join("pkg/__init__.py"), "").unwrap();
+    std::fs::write(root.join("pkg/calc.py"), "def clamp(x):\n    return x\n").unwrap();
+    std::fs::write(
+        root.join("tests/test_calc.py"),
+        "\
+import os
+from pkg.calc import clamp
+
+
+def test_x():
+    shared = os.environ['BC_TEST_SHARED_DIR']
+    once = os.path.join(shared, 'collide-' + os.environ.get('__BC_M', ''))
+    if os.path.exists(once):
+        os.remove(once)
+        raise AssertionError('stale lock')
+    lock = os.path.join(shared, 'lock')
+    use_lock = os.path.exists(os.path.join(shared, 'enabled'))
+    stale = use_lock and os.path.isdir(lock)
+    if stale:
+        os.rmdir(lock)
+    if use_lock:
+        os.mkdir(lock)
+    assert clamp(-5) == 0
+    assert clamp(5) == 5
+    clamp(50)  # reaches the upper guard without checking it
+    if use_lock:
+        os.rmdir(lock)
+    assert not stale, 'stale lock'
+",
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    std::fs::write(
+        root.join("pkg/calc.py"),
+        "def clamp(x):\n    if x < 0:\n        return 0\n    if x > 10:\n        return 10\n    return x\n",
+    )
+    .unwrap();
+}
+
+/// A confirmed kill's own single-test rerun fails on purpose and can leave the very leftover
+/// the recheck is there to catch. The next kill rechecked with the same test used to skip its
+/// clean run, because that test had passed clean before, and was confirmed on the leftover
+/// ("stale lock", `confirmed: true`). At `-j 1` and `-j 4` the verdicts must equal those of the
+/// same suite without the leftover, the false kill ends a survivor with `unreproduced_failure`,
+/// and the real kills stay confirmed.
+#[test]
+fn a_recheck_is_not_confirmed_on_a_leftover_from_the_recheck_before() {
+    let has_pytest = StdCmd::new(if cfg!(windows) { "python" } else { "python3" })
+        .args(["-m", "pytest", "--version"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_pytest {
+        eprintln!("skipped: pytest is not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let clean = tmp.path().join("clean");
+    let shared = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&clean).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("enabled"), "").unwrap();
+    write_pytest_suite_with_a_stale_lock(&root);
+
+    let (reference, _) = run_json(&root, &clean, &["--workers", "1"]);
+    assert!(
+        !keys_of(&reference["killed_mutants"]).is_empty()
+            && !keys_of(&reference["survivors"]).is_empty(),
+        "reference: {reference}"
+    );
+    let check = |report: &serde_json::Value| -> serde_json::Value {
+        assert_eq!(
+            keys_of(&report["killed_mutants"]),
+            keys_of(&reference["killed_mutants"]),
+            "report: {report}"
+        );
+        assert_eq!(
+            keys_of(&report["survivors"]),
+            keys_of(&reference["survivors"]),
+            "report: {report}"
+        );
+        let kills = report["killed_mutants"].as_array().unwrap();
+        assert!(
+            kills.iter().any(|k| k["confirmed"] == true),
+            "report: {report}"
+        );
+        assert!(
+            kills.iter().all(|k| !k["failure_line"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("stale lock")),
+            "report: {report}"
+        );
+        let retracted: Vec<&serde_json::Value> = report["survivors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| {
+                s["unreproduced_failure"]
+                    .as_str()
+                    .is_some_and(|f| f.contains("stale lock"))
+            })
+            .collect();
+        assert!(!retracted.is_empty(), "report: {report}");
+        retracted[0].clone()
+    };
+
+    let (one, _) = run_json(&root, &shared, &["--workers", "1"]);
+    let false_kill = check(&one);
+    // At -j 1 only kills that followed a failed run are rechecked.
+    assert!(
+        one["killed_mutants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k.get("confirmed").is_none()),
+        "report: {one}"
+    );
+
+    // In parallel every kill is rechecked; the false kill's run is made to fail once.
+    std::fs::write(shared.join(format!("collide-{}", false_kill["id"])), "").unwrap();
+    let (four, _) = run_json(&root, &shared, &["--workers", "4"]);
+    check(&four);
+    for k in four["killed_mutants"].as_array().unwrap() {
+        assert_eq!(k["confirmed"], true, "report: {four}");
+    }
+    assert!(
+        four["survivors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["key"] == false_kill["key"]
+                && s["unreproduced_failure"]
+                    .as_str()
+                    .is_some_and(|f| f.contains("stale lock"))),
+        "report: {four}"
+    );
+}
+
+/// Writes a Go module with packages `a` and `b`. In each, every mutant in `bad.go` breaks the
+/// package's tests while compiled in (a test refuses an instrumented `bad.go`), and the mutants
+/// in `good.go` run normally. `sleep_ms` slows each package's suite down.
+fn write_go_module_with_unviable_mutants(root: &Path, sleep_ms: u64) {
+    std::fs::write(root.join("go.mod"), "module example.com/demo\n\ngo 1.21\n").unwrap();
+    for pkg in ["a", "b"] {
+        let dir = root.join(pkg);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("good.go"),
+            format!(
+                "package {pkg}\n\nfunc Clamp(x int) int {{\n\tif x < 0 {{\n\t\treturn 0\n\t}}\n\tif x > 100 {{\n\t\treturn 100\n\t}}\n\treturn x\n}}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("bad.go"),
+            format!(
+                "package {pkg}\n\nfunc Twice(x int) int {{\n\tif x > 10 {{\n\t\treturn 20\n\t}}\n\treturn x * 2\n}}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("x_test.go"),
+            format!(
+                "package {pkg}\n\nimport (\n\t\"os\"\n\t\"strings\"\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestBadIsNotInstrumented(t *testing.T) {{\n\tsrc, err := os.ReadFile(\"bad.go\")\n\tif err != nil || strings.Contains(string(src), \"__bcMut_\") {{\n\t\tt.Fatal(\"bad.go is instrumented\")\n\t}}\n}}\n\nfunc TestClampNegative(t *testing.T) {{\n\ttime.Sleep({sleep_ms} * time.Millisecond)\n\t_ = Clamp(500)\n\tif Clamp(-5) != 0 {{\n\t\tt.Fatal(\"want 0\")\n\t}}\n\tif Twice(3) != 6 {{\n\t\tt.Fatal(\"want 6\")\n\t}}\n}}\n"
+            ),
+        )
+        .unwrap();
+    }
+}
+
+/// Killed, survived and unviable keys. JSON lists no unviable mutant, so those are the dry
+/// run's candidates that were neither killed nor survived.
+fn verdict_keys(
+    report: &serde_json::Value,
+    candidates: &[String],
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let killed = keys_of(&report["killed_mutants"]);
+    let survived = keys_of(&report["survivors"]);
+    let unviable: Vec<String> = candidates
+        .iter()
+        .filter(|k| !killed.contains(k) && !survived.contains(k))
+        .cloned()
+        .collect();
+    assert_eq!(
+        report["unviable"].as_u64().unwrap() as usize,
+        unviable.len(),
+        "{report}"
+    );
+    (killed, survived, unviable)
+}
+
+/// The search for mutants that break the build runs in the worker copies at once for Go, and
+/// marks exactly what the serial search marks. Serial stays serial in place.
+#[test]
+fn go_search_for_unviable_mutants_runs_in_parallel_and_marks_the_same_set() {
+    let has_go = StdCmd::new("go")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_go {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_go_module_with_unviable_mutants(root, 0);
+    let files = "a/good.go,a/bad.go,b/good.go,b/bad.go";
+    let run = |extra: &[&str]| {
+        let out = brakecheck_cmd()
+            .unwrap()
+            .args(["-C", root.to_str().unwrap(), "--files", files])
+            .args(["--no-cache", "--no-hollow", "--max-mutants", "0"])
+            .args(["--format", "json"])
+            .args(extra)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(out.status.success(), "{extra:?}: {stderr}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        (report, stderr)
+    };
+    let (dry, _) = run(&["--dry-run"]);
+    let candidates = keys_of(&dry["candidates"]);
+    let file_of = |key: &str| {
+        dry["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["key"] == key)
+            .map(|c| c["file"].as_str().unwrap().to_string())
+            .unwrap()
+    };
+    let (serial, serial_err) = run(&["-j", "1"]);
+    let (parallel, parallel_err) = run(&["-j", "4"]);
+    let (in_place, in_place_err) = run(&["-j", "4", "--in-place"]);
+
+    assert!(
+        serial_err.contains("one test run at a time"),
+        "{serial_err}"
+    );
+    assert!(
+        parallel_err.contains("4 test runs at a time"),
+        "{parallel_err}"
+    );
+    assert!(
+        in_place_err.contains("one test run at a time"),
+        "{in_place_err}"
+    );
+    let (killed, survived, unviable) = verdict_keys(&serial, &candidates);
+    // Several unviable mutants, in both packages, and the rest really ran.
+    assert!(unviable.len() >= 4, "serial: {serial}");
+    let unviable_files: BTreeSet<String> = unviable.iter().map(|k| file_of(k)).collect();
+    assert_eq!(
+        unviable_files,
+        BTreeSet::from(["a/bad.go".to_string(), "b/bad.go".to_string()]),
+        "serial: {serial}"
+    );
+    assert!(
+        !killed.is_empty() && !survived.is_empty(),
+        "serial: {serial}"
+    );
+    let unviable_count = unviable.len();
+    assert_eq!(
+        verdict_keys(&parallel, &candidates),
+        (killed.clone(), survived.clone(), unviable.clone())
+    );
+    assert_eq!(
+        verdict_keys(&in_place, &candidates),
+        (killed, survived, unviable)
+    );
+    let warning = |r: &serde_json::Value| warnings_text(r);
+    assert!(
+        warning(&parallel).contains("up to 4 at a time"),
+        "{parallel}"
+    );
+    assert!(warning(&serial).contains("serial runs"), "{serial}");
+    // The same steps as the serial search, plus one rerun alone per mutant it marks.
+    let runs_in = |r: &serde_json::Value, marker: &str| -> usize {
+        let w = warning(r);
+        let at = w.find("finding them took ").unwrap() + "finding them took ".len();
+        let rest = &w[at..];
+        assert!(rest.contains(marker), "{w}");
+        rest.split(' ').next().unwrap().parse().unwrap()
+    };
+    assert_eq!(
+        runs_in(&parallel, "runs of the test command, up to 4"),
+        runs_in(&serial, "serial runs") + unviable_count,
+        "{parallel}"
+    );
+    // The mutants then ran in the search's copies, four at a time: every kill was rechecked.
+    for k in parallel["killed_mutants"].as_array().unwrap() {
+        assert_eq!(k["confirmed"], true, "{parallel}");
+    }
+    for f in ["a/bad.go", "b/bad.go"] {
+        assert!(
+            !std::fs::read_to_string(root.join(f))
+                .unwrap()
+                .contains("__bcMut_"),
+            "{f} restored"
+        );
+    }
+}
+
 #[test]
 fn the_search_for_unviable_mutants_is_announced_and_reported() {
     let tmp = tempfile::tempdir().unwrap();
@@ -4204,6 +4874,215 @@ fn the_search_for_unviable_mutants_is_announced_and_reported() {
         }),
         "report: {report}"
     );
+}
+
+/// The suite passes only on its second run: the clean run that decides whether to search for
+/// mutants that break the build. Every later run fails without any mutant too, so every mutant
+/// was blamed for a broken baseline. v0.6.0 reported them all unviable and exited 0.
+#[test]
+fn a_baseline_that_fails_again_after_blaming_every_mutant_is_a_baseline_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join("app.py"),
+        "def f(x):\n    if x < 0:\n        return 0\n    return x\n",
+    )
+    .unwrap();
+    let counter = state.path().join("runs");
+    let cmd = format!(
+        "{} -c \"import os, sys; p = sys.argv[1]; n = int(open(p).read()) + 1 if os.path.exists(p) else 1; open(p, 'w').write(str(n)); print('run', n); sys.exit(0 if n == 2 else 1)\" {}",
+        py_bin(),
+        counter.display()
+    );
+    let out = brakecheck_cmd()
+        .unwrap()
+        .args(["-C", root.to_str().unwrap(), "--files", "app.py"])
+        .args(["--no-cache", "--no-hollow", "-j", "1", "--format", "json"])
+        .args(["--cmd", &cmd])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr: {stderr}");
+    assert!(
+        stderr.contains("baseline tests failed before mutating") && stderr.contains("flaky"),
+        "stderr: {stderr}"
+    );
+    assert!(out.stdout.is_empty(), "no report for a failing baseline");
+}
+
+/// The other side: the tests pass without mutants and fail with any of them compiled in. Every
+/// mutant is unviable, the run keeps v0.6.0's exit code and report, and says once that nothing
+/// could be tested.
+#[test]
+fn every_mutant_unviable_on_a_passing_baseline_keeps_the_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join("app.py"),
+        "def f(x):\n    if x < 0:\n        return 0\n    return x\n",
+    )
+    .unwrap();
+    let cmd = format!(
+        "{} -c \"import sys; sys.exit(1 if '__BC_M' in open('app.py').read() else 0)\"",
+        py_bin()
+    );
+    let out = brakecheck_cmd()
+        .unwrap()
+        .args(["-C", root.to_str().unwrap(), "--files", "app.py"])
+        .args(["--no-cache", "--no-hollow", "-j", "1", "--no-color"])
+        .args(["--cmd", &cmd])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        !stderr.contains("baseline tests failed"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(
+        stdout.matches("no mutations were verified").count(),
+        1,
+        "stdout: {stdout}"
+    );
+}
+
+/// Go builds its test binary once per plan, under the state folder that every step of the search
+/// removes when it restores the tree. The check that the tests still pass without mutants, after
+/// every mutant was blamed, has to build it again: a rerun that cannot start is not a failing
+/// baseline. The test embeds `good.go`, so every mutant there breaks the suite while compiled in.
+#[test]
+fn go_every_mutant_unviable_on_a_passing_baseline_keeps_the_report() {
+    let has_go = StdCmd::new("go")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_go {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("go.mod"), "module example.com/demo\n\ngo 1.21\n").unwrap();
+    std::fs::create_dir_all(root.join("a")).unwrap();
+    std::fs::write(
+        root.join("a/good.go"),
+        "package a\n\nfunc Clamp(x int) int {\n\tif x < 0 {\n\t\treturn 0\n\t}\n\tif x > 100 {\n\t\treturn 100\n\t}\n\treturn x\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("a/good_test.go"),
+        "package a\n\nimport (\n\t_ \"embed\"\n\t\"strings\"\n\t\"testing\"\n)\n\n//go:embed good.go\nvar src string\n\nfunc TestNotInstrumented(t *testing.T) {\n\tif strings.Contains(src, \"__bcMut_\") {\n\t\tt.Fatal(\"good.go is instrumented\")\n\t}\n\tif Clamp(-5) != 0 {\n\t\tt.Fatal(\"want 0\")\n\t}\n}\n",
+    )
+    .unwrap();
+    let run = |extra: &[&str]| {
+        brakecheck_cmd()
+            .unwrap()
+            .args(["-C", root.to_str().unwrap(), "--files", "a/good.go"])
+            .args(["--no-cache", "--no-hollow", "--format", "json"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let dry: serde_json::Value = serde_json::from_slice(&run(&["--dry-run"]).stdout).unwrap();
+    let candidates = dry["candidates"].as_array().unwrap().len() as u64;
+    assert!(candidates > 0, "{dry}");
+    // The last pass runs in place: the rebuilt test binary and the state folder that held it
+    // must not stay behind in the repo.
+    for extra in [&["-j", "1"][..], &["-j", "4"], &["-j", "1", "--in-place"]] {
+        let out = run(extra);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{extra:?}: {stderr}");
+        assert!(
+            !stderr.contains("baseline tests failed"),
+            "{extra:?}: {stderr}"
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["unviable"], candidates, "{extra:?}: {report}");
+        assert!(
+            !warnings_text(&report).contains("flaky"),
+            "{extra:?}: {report}"
+        );
+        assert!(
+            !root.join(".brakecheck").exists(),
+            "{extra:?}: state folder left in the repo"
+        );
+    }
+}
+
+/// The same for Rust: the search rebuilt the test binary in `target/` with mutants compiled in,
+/// so the check after it must build the binary again from the restored tree.
+#[test]
+fn rust_every_mutant_unviable_on_a_passing_baseline_keeps_the_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"all_unviable\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "pub fn clamp(x: i32) -> i32 {\n    if x < 0 {\n        return 0;\n    }\n    x\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn not_instrumented() {\n        assert!(!include_str!(\"lib.rs\").contains(concat!(\"__bc\", \"_\")));\n        assert_eq!(super::clamp(-5), 0);\n    }\n}\n",
+    )
+    .unwrap();
+    let run = |extra: &[&str]| {
+        brakecheck_cmd()
+            .unwrap()
+            .args(["-C", root.to_str().unwrap(), "--files", "src/lib.rs"])
+            .args(["--no-cache", "--no-hollow", "--format", "json"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let dry: serde_json::Value = serde_json::from_slice(&run(&["--dry-run"]).stdout).unwrap();
+    let candidates = dry["candidates"].as_array().unwrap().len() as u64;
+    assert!(candidates > 0, "{dry}");
+    let out = run(&["-j", "1"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["unviable"], candidates, "{report}");
+}
+
+/// The check after the search fails once without mutants and then passes: a flaky test, not a
+/// failing baseline. The report stays and says so.
+#[test]
+fn a_clean_check_after_blaming_every_mutant_that_fails_once_is_flaky() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join("app.py"),
+        "def f(x):\n    if x < 0:\n        return 0\n    return x\n",
+    )
+    .unwrap();
+    // Fails with any mutant compiled in. Without mutants, only the second clean run fails: the
+    // first is the clean run before the search, the second and third the check after it.
+    let counter = state.path().join("clean-runs");
+    let cmd = format!(
+        "{} -c \"import os, sys; p = sys.argv[1]; m = '__BC_M' in open('app.py').read(); n = 0 if m else (int(open(p).read()) + 1 if os.path.exists(p) else 1); m or open(p, 'w').write(str(n)); sys.exit(1 if m or n == 2 else 0)\" {}",
+        py_bin(),
+        counter.display()
+    );
+    let out = brakecheck_cmd()
+        .unwrap()
+        .args(["-C", root.to_str().unwrap(), "--files", "app.py"])
+        .args(["--no-cache", "--no-hollow", "-j", "1", "--format", "json"])
+        .args(["--cmd", &cmd])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(report["unviable"].as_u64().unwrap() > 0, "{report}");
+    assert!(
+        warnings_text(&report).contains("failed once without any mutant and passed when run again"),
+        "{report}"
+    );
+    assert_eq!(std::fs::read_to_string(&counter).unwrap(), "3");
 }
 
 #[test]
@@ -4673,6 +5552,153 @@ fn cache_key_covers_cmd_script_content() {
         edited["killed"].as_u64().unwrap() > first["killed"].as_u64().unwrap(),
         "edited script must produce new verdicts: first={first} edited={edited}"
     );
+}
+
+/// The same for a script reached through a wrapper (`env`, `timeout`, `nice`, `sh -c`).
+#[cfg(unix)]
+#[test]
+fn cache_key_covers_a_script_run_through_a_wrapper() {
+    use std::os::unix::fs::PermissionsExt;
+    let scripts = tempfile::tempdir().unwrap();
+    let run = scripts.path().join("run");
+    let write_run = |checks: &str| {
+        std::fs::write(
+            &run,
+            format!(
+                "#!/usr/bin/env python3\nimport os, sys\nsys.path.insert(0, os.getcwd())\nimport app\n{checks}"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let run_path = run.display().to_string();
+    let mut cmds = vec![
+        format!("env BC_WRAPPED=1 {run_path}"),
+        format!("nice -n 1 {run_path}"),
+        format!("bash -c \"{run_path}\""),
+    ];
+    // macOS has no `timeout`.
+    if cfg!(target_os = "linux") {
+        cmds.push(format!("timeout 60 {run_path}"));
+    }
+    for cmd in cmds {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("app.py"), CLAMP_PY).unwrap();
+        write_run("assert app.clamp(-5) == 0\n");
+        let (_, first, stderr) = run_app_json(root, cache.path(), &["--cmd", &cmd]);
+        assert!(first.is_object(), "{cmd}: {stderr}");
+        let (_, again, _) = run_app_json(root, cache.path(), &["--cmd", &cmd]);
+        assert_eq!(
+            again["cache_hit"], true,
+            "{cmd}: unchanged script should hit"
+        );
+        write_run(
+            "assert app.clamp(-5) == 0\nassert app.clamp(5) == 5\nassert app.clamp(50) == 10\n",
+        );
+        let (_, edited, stderr) = run_app_json(root, cache.path(), &["--cmd", &cmd]);
+        assert_eq!(
+            edited["cache_hit"], false,
+            "{cmd}: edited script must not hit the cache: {edited} stderr: {stderr}"
+        );
+    }
+}
+
+/// A changed file under `venv` is reached through the link the isolated copy makes to the real
+/// folder. Instrumenting it there would write into the user's file (and a killed run would leave
+/// it there), so its mutants are not run and the report names it. Files inside the copy still
+/// run, and `--in-place` is unchanged.
+#[cfg(unix)]
+#[test]
+fn isolated_mode_never_instruments_a_file_under_a_linked_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let marks = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("venv/pkg")).unwrap();
+    std::fs::write(root.join("app.py"), CLAMP_PY).unwrap();
+    let calc = "def double(x):\n    if x < 0:\n        return 0\n    return x * 2\n";
+    std::fs::write(root.join("venv/pkg/calc.py"), calc).unwrap();
+    std::fs::write(
+        root.join("check.py"),
+        "\
+import os, sys
+sys.path.insert(0, os.path.join(os.getcwd(), 'venv', 'pkg'))
+import app, calc
+if '__BC' in open(os.environ['BC_REAL_CALC']).read():
+    open(os.environ['BC_MARK'], 'a').write('instrumented\\n')
+assert app.clamp(-5) == 0 and app.clamp(5) == 5 and app.clamp(50) == 10
+assert calc.double(-1) == 0 and calc.double(3) == 6
+",
+    )
+    .unwrap();
+    let real_calc = root.join("venv/pkg/calc.py");
+    let mark = marks.path().join("mark");
+    let cmd = format!("{} check.py", py_bin());
+    let env = [
+        ("BC_REAL_CALC", real_calc.as_path()),
+        ("BC_MARK", mark.as_path()),
+    ];
+    let base = [
+        "--files",
+        "venv/pkg/calc.py",
+        "--no-cache",
+        "--no-hollow",
+        "--cmd",
+        &cmd,
+    ];
+
+    let (ok, report, stderr) = run_json_env(root, cache.path(), &base, &env);
+    assert!(ok, "stderr: {stderr}");
+    assert!(
+        !mark.exists(),
+        "the real file under venv was instrumented: {stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&real_calc).unwrap(), calc);
+    let warnings = warnings_text(&report);
+    assert!(
+        warnings.contains("venv/pkg/calc.py") && warnings.contains("were not run"),
+        "report: {report}"
+    );
+    let all: Vec<&serde_json::Value> = ["killed_mutants", "survivors"]
+        .iter()
+        .flat_map(|k| report[*k].as_array().into_iter().flatten())
+        .collect();
+    assert!(
+        all.iter()
+            .any(|m| m["file"] == "app.py" && m["ran"].is_null()),
+        "app.py still runs: {report}"
+    );
+    // The skipped mutants stay in the report as survivors that were not run.
+    let skipped: Vec<&&serde_json::Value> = all
+        .iter()
+        .filter(|m| m["file"] == "venv/pkg/calc.py")
+        .collect();
+    assert!(!skipped.is_empty(), "report: {report}");
+    assert!(
+        skipped
+            .iter()
+            .all(|m| m["ran"] == false && m["covered"] == false),
+        "report: {report}"
+    );
+    assert!(
+        report["killed_mutants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["file"] == "app.py"),
+        "report: {report}"
+    );
+
+    // In place there is no copy: the file is the user's and is tested as before.
+    let mut in_place = base.to_vec();
+    in_place.push("--in-place");
+    let (ok, report, stderr) = run_json_env(root, cache.path(), &in_place, &env);
+    assert!(ok, "stderr: {stderr}");
+    assert!(mark.exists(), "--in-place still instruments the file");
+    assert!(!warnings_text(&report).contains("were not run"), "{report}");
+    assert_eq!(std::fs::read_to_string(&real_calc).unwrap(), calc);
 }
 
 /// A `--cmd` that writes a log must still hit the cache on its second run: the log is output,

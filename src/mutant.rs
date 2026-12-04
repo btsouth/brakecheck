@@ -203,19 +203,31 @@ pub struct MutantOutcome {
     /// First failure line of the run that killed this mutant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_line: Option<String>,
-    /// Set on kills from a parallel run: `true` when the failure was reproduced with nothing
-    /// else running, `false` when the kill was accepted from the parallel run alone.
+    /// Set on kills that were rechecked: every kill from a parallel run, and at one worker a
+    /// kill that followed a failed run where the failing test can be rerun alone. `true` when
+    /// the failure was reproduced with nothing else running, right after a clean run of the same
+    /// test or command passed; `false` when the rerun could not start and the kill stands
+    /// unchecked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmed: Option<bool>,
     /// Set on a survivor that failed once while other mutants were running and then passed
     /// when rerun alone: the failure that did not reproduce.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreproduced_failure: Option<String>,
-    /// `false` on a mutant that was not run because a custom `--cmd` still passed with its file
-    /// made unparseable (the command tests another tree). Absent on every other entry. Such a
-    /// mutant is still counted under `tested` and `survived_count`, as in v0.6.0.
+    /// `false` on a mutant that was not run: a custom `--cmd` still passed with its file made
+    /// unparseable (the command tests another tree), or in isolated mode its file is reached
+    /// through a linked folder and instrumenting it would write into the real file. Absent on
+    /// every other entry. Such a mutant is still counted under `tested` and `survived_count`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ran: Option<bool>,
+    /// The file of the test that failed, when the runner prints it apart from the test's name
+    /// (Vitest, Jest). `failed_test` keeps what the runner printed first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_test_file: Option<String>,
+    /// The failing test's names in `failed_test_file`, outermost `describe` first, for running
+    /// that one test again. Not part of the report.
+    #[serde(skip)]
+    pub failed_test_names: Vec<String>,
 }
 
 impl MutantOutcome {
@@ -240,6 +252,8 @@ impl MutantOutcome {
             confirmed: None,
             unreproduced_failure: None,
             ran: None,
+            failed_test_file: None,
+            failed_test_names: Vec::new(),
         }
     }
 }

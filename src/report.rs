@@ -1201,6 +1201,8 @@ mod tests {
             confirmed: None,
             unreproduced_failure: None,
             ran: None,
+            failed_test_file: None,
+            failed_test_names: Vec::new(),
         }
     }
 

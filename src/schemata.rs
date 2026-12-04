@@ -131,7 +131,7 @@ fn ensure_state_dir_ignored(state_dir: &Path) {
 
 /// Remove `.brakecheck/` when no run state is left in it. Never recursive: another run may
 /// have just created its own lock or backups there, and a non-empty directory is left alone.
-fn cleanup_state_dir_if_idle(state_dir: &Path) {
+pub(crate) fn cleanup_state_dir_if_idle(state_dir: &Path) {
     let has_journal = state_dir.join(JOURNAL_FILE).exists();
     let has_backups = state_dir.join("backups").exists();
     let has_lock = state_dir.join(LOCK_FILE).exists() || state_dir.join(PID_LOCK_FILE).exists();
