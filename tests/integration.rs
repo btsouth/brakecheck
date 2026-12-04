@@ -4156,6 +4156,116 @@ func Clamp(x int) int {
     );
 }
 
+/// At `-j 1` a failed run can leave something behind that fails exactly the next run and is
+/// then gone. Here a real kill writes a file that `TestALeftover` removes and fails on, so the
+/// mutant after each real kill used to be reported killed. With `go test` the failing test can be
+/// rerun alone, so that kill is rechecked, and the verdicts equal those of the same suite
+/// without the leftover.
+#[test]
+fn go_one_worker_kill_after_a_leftover_from_the_run_before_is_rechecked() {
+    let has_go = StdCmd::new("go")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_go {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let clean = tmp.path().join("clean");
+    let leftover = tmp.path().join("leftover");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&clean).unwrap();
+    std::fs::create_dir_all(&leftover).unwrap();
+    std::fs::write(leftover.join("enabled"), "").unwrap();
+    std::fs::write(root.join("go.mod"), "module example.com/demo\n\ngo 1.21\n").unwrap();
+    std::fs::write(
+        root.join("calc.go"),
+        "package demo\n\nfunc Clamp(x int) int {\n\treturn x\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("calc_test.go"),
+        "\
+package demo
+
+import (
+\t\"os\"
+\t\"path/filepath\"
+\t\"testing\"
+)
+
+func TestALeftover(t *testing.T) {
+\tp := filepath.Join(os.Getenv(\"BC_TEST_SHARED_DIR\"), \"leftover\")
+\tif _, err := os.Stat(p); err == nil {
+\t\tos.Remove(p)
+\t\tt.Fatal(\"stale leftover\")
+\t}
+}
+
+func TestBNegativeIsClamped(t *testing.T) {
+\t_ = Clamp(500) // reaches the upper guard without checking it
+\tif got := Clamp(-5); got != 0 {
+\t\tdir := os.Getenv(\"BC_TEST_SHARED_DIR\")
+\t\tif _, err := os.Stat(filepath.Join(dir, \"enabled\")); err == nil {
+\t\t\tos.WriteFile(filepath.Join(dir, \"leftover\"), nil, 0o644)
+\t\t}
+\t\tt.Fatalf(\"got %d, want 0\", got)
+\t}
+}
+",
+    )
+    .unwrap();
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "init"]);
+    std::fs::write(
+        root.join("calc.go"),
+        "\
+package demo
+
+func Clamp(x int) int {
+\tif x < 0 {
+\t\treturn 0
+\t}
+\tif x > 100 {
+\t\treturn 100
+\t}
+\treturn x
+}
+",
+    )
+    .unwrap();
+    let (reference, _) = run_json(&root, &clean, &["--workers", "1"]);
+    let (report, _) = run_json(&root, &leftover, &["--workers", "1"]);
+    assert!(
+        !keys_of(&reference["killed_mutants"]).is_empty()
+            && !keys_of(&reference["survivors"]).is_empty(),
+        "reference: {reference}"
+    );
+    assert_eq!(
+        keys_of(&report["killed_mutants"]),
+        keys_of(&reference["killed_mutants"]),
+        "report: {report}"
+    );
+    assert_eq!(
+        keys_of(&report["survivors"]),
+        keys_of(&reference["survivors"]),
+        "report: {report}"
+    );
+    assert!(
+        report["survivors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["unreproduced_failure"]
+                .as_str()
+                .is_some_and(|f| f.contains("TestALeftover"))),
+        "report: {report}"
+    );
+}
+
 #[test]
 fn the_search_for_unviable_mutants_is_announced_and_reported() {
     let tmp = tempfile::tempdir().unwrap();

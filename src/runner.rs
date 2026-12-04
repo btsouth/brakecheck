@@ -3102,6 +3102,75 @@ fn recheck_warnings(
     warnings
 }
 
+/// At `-j 1`: rechecks each kill in `ids` (kills whose previous run failed or timed out) through
+/// `KillRecheck`, but only where the runner can run the failing test alone: the test must pass
+/// without the mutant and fail with it, and when it passes alone with the mutant the whole
+/// command decides. A kill that does not fail again becomes a survivor with
+/// `unreproduced_failure`. Kills without a single-test rerun keep their verdict, unchecked.
+fn recheck_kills_after_a_failure(
+    plan: &ExecPlan,
+    outcomes: &mut [MutantOutcome],
+    ids: &BTreeSet<usize>,
+    timeout: Duration,
+    clean_timeout: Duration,
+) -> Result<Vec<String>> {
+    let selected: Vec<usize> = outcomes
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| {
+            ids.contains(&o.id)
+                && o.status == MutantStatus::Killed
+                && o.failed_test
+                    .as_deref()
+                    .is_some_and(|t| plan.single_test_plan(t).is_some())
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    if selected.is_empty() {
+        return Ok(Vec::new());
+    }
+    let progress = Progress::start_recheck(selected.len());
+    let mut recheck = KillRecheck {
+        plan,
+        timeout,
+        clean_timeout,
+        passes_alone: BTreeMap::new(),
+        silent_alone: BTreeSet::new(),
+        suite_checked: false,
+        after_timeout: any_timed_out(outcomes),
+        unchecked: 0,
+        warnings: Vec::new(),
+    };
+    let mut retracted: Vec<usize> = Vec::new();
+    for idx in selected {
+        let o = &mut outcomes[idx];
+        let kept = recheck.recheck(o);
+        progress.record(o.status);
+        if !kept? {
+            retracted.push(idx);
+        }
+    }
+    progress.finish();
+    let mut warnings = recheck.warnings;
+    if let Some(&first) = retracted.first() {
+        warnings.push(format!(
+            "{} mutant(s) failed right after a run that failed or timed out, but passed when rechecked, so they are reported as survivors, not kills. A failed run here leaves something behind (a lock, a file, a database row) that breaks the next run. First failure that did not repeat: {}",
+            retracted.len(),
+            outcomes[first]
+                .unreproduced_failure
+                .as_deref()
+                .unwrap_or("unknown")
+        ));
+    }
+    if recheck.unchecked > 0 {
+        warnings.push(format!(
+            "{} kill(s) that followed a failed run could not be rechecked because the rerun did not start; they are listed with `confirmed: false`.",
+            recheck.unchecked
+        ));
+    }
+    Ok(warnings)
+}
+
 /// Bytes no supported language can parse: a NUL byte (Python refuses it outright) and unbalanced
 /// brackets, quotes and a block comment for JS/TS, Go and Rust.
 const CANARY_BYTES: &[u8] = b"\0 brakecheck canary ((( [[[ {{{ \" ' ` /* \0\n";
@@ -3362,28 +3431,42 @@ pub fn run_mutants(
     };
     let plan_pool = Mutex::new(worker_plans.unwrap_or_default());
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(effective_workers)
-        .build()
-        .context("build rayon worker pool")?;
+    let run_one = |m: &Mutant| {
+        let lease = PlanLease::acquire(&plan_pool, plan);
+        let (status, _code, duration_ms, out) =
+            execute_plan_with_probe(lease.plan(), Some(m.id), None, timeout);
+        progress.record(status);
+        let mut o = MutantOutcome::new(m, status, duration_ms);
+        if reached_files.contains(m.file.as_str()) {
+            o.covered = Some(reached_ids.contains(&m.id));
+        }
+        record_failure(&mut o, &out);
+        o
+    };
 
-    let mut executed_outcomes: Vec<MutantOutcome> = pool.install(|| {
-        to_execute
-            .par_iter()
-            .map(|m| {
-                let lease = PlanLease::acquire(&plan_pool, plan);
-                let (status, _code, duration_ms, out) =
-                    execute_plan_with_probe(lease.plan(), Some(m.id), None, timeout);
-                progress.record(status);
-                let mut o = MutantOutcome::new(m, status, duration_ms);
-                if reached_files.contains(m.file.as_str()) {
-                    o.covered = Some(reached_ids.contains(&m.id));
-                }
-                record_failure(&mut o, &out);
-                o
-            })
-            .collect()
-    });
+    // One worker runs the mutants in order, so each run has a previous run. A failed or timed
+    // out run can leave something behind that fails exactly the next run and is then gone;
+    // those kills are rechecked below.
+    let mut after_failure: BTreeSet<usize> = BTreeSet::new();
+    let mut executed_outcomes: Vec<MutantOutcome> = if effective_workers == 1 {
+        let mut previous_failed = false;
+        let mut outcomes = Vec::with_capacity(to_execute.len());
+        for m in &to_execute {
+            let o = run_one(m);
+            if previous_failed && o.status == MutantStatus::Killed {
+                after_failure.insert(o.id);
+            }
+            previous_failed = is_kill(o.status);
+            outcomes.push(o);
+        }
+        outcomes
+    } else {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(effective_workers)
+            .build()
+            .context("build rayon worker pool")?;
+        pool.install(|| to_execute.par_iter().map(|m| run_one(m)).collect())
+    };
 
     progress.finish();
 
@@ -3408,6 +3491,14 @@ pub fn run_mutants(
             unchecked,
             ran_at_once,
         ));
+    } else {
+        warnings.extend(recheck_kills_after_a_failure(
+            plan,
+            &mut executed_outcomes,
+            &after_failure,
+            timeout,
+            Duration::from_secs(baseline_timeout_secs.max(5)),
+        )?);
     }
     if any_killed(&executed_outcomes) {
         warnings.extend(suite_still_passes_clean(
@@ -4099,6 +4190,141 @@ mod tests {
                 is_custom_cmd: false,
                 allow_zero_test_fast_path: false,
             }
+        }
+
+        fn mutant(id: usize) -> Mutant {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "file": "calc.py", "language": "python", "line": id, "column": 1,
+                "start_byte": 0, "end_byte": 0, "kind": "guard-delete", "impact": "critical",
+                "wrap_mode": "StmtSkip", "original": "", "replacement": "",
+                "display_replacement": "", "hint": "",
+            }))
+            .unwrap()
+        }
+
+        /// A suite whose failed run leaves a file behind that fails exactly the next run (as
+        /// `t.py::test_leftover`) and is removed by it. Mutant 1 is really caught by
+        /// `t.py::test_x`. With `single` the plan has a single-test form, like built-in pytest.
+        fn leftover_plan(dir: &Path, single: bool) -> ExecPlan {
+            let script = format!(
+                "cd '{}'; echo \"$__BC_M|$2\" >> runs; \
+                 if [ -e leftover ]; then rm leftover; echo 'FAILED t.py::test_leftover - stale leftover'; exit 1; fi; \
+                 if [ \"$__BC_M\" = 1 ] && [ -z \"$2\" -o \"$2\" = t.py::test_x ]; then touch leftover; echo 'FAILED t.py::test_x - boom'; exit 1; fi",
+                dir.display()
+            );
+            let mut args = vec!["-c".to_string(), script];
+            if single {
+                args.extend(["pytest".to_string(), "-x".to_string()]);
+            }
+            ExecPlan::Shell {
+                label: "sh".into(),
+                program: "sh".into(),
+                args,
+                cwd: dir.to_path_buf(),
+                extra_env: Vec::new(),
+                is_custom_cmd: !single,
+                allow_zero_test_fast_path: false,
+            }
+        }
+
+        fn run_one_worker(plan: &ExecPlan) -> (Vec<MutantOutcome>, Vec<String>) {
+            let mutants: Vec<Mutant> = (1..=3).map(mutant).collect();
+            let (_, mut outcomes, warnings) =
+                run_mutants(plan, None, &mutants, 1, 5.0, 4000, 20, None).unwrap();
+            outcomes.sort_by_key(|o| o.id);
+            (outcomes, warnings)
+        }
+
+        #[test]
+        fn one_worker_rechecks_a_kill_that_followed_a_failed_run() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (outcomes, warnings) = run_one_worker(&leftover_plan(tmp.path(), true));
+            let status: Vec<MutantStatus> = outcomes.iter().map(|o| o.status).collect();
+            assert_eq!(
+                status,
+                [
+                    MutantStatus::Killed,
+                    MutantStatus::Survived,
+                    MutantStatus::Survived
+                ]
+            );
+            // Mutant 1 followed the passing baseline: not rechecked.
+            assert_eq!(outcomes[0].confirmed, None);
+            assert_eq!(
+                outcomes[1].unreproduced_failure.as_deref(),
+                Some("t.py::test_leftover: stale leftover")
+            );
+            // In order, one at a time; then mutant 2's test alone without and with it, then the
+            // whole command (after it was seen to pass clean) decides; then the control.
+            assert_eq!(
+                runs(&tmp.path().join("runs")),
+                [
+                    "|",
+                    "1|",
+                    "2|",
+                    "3|",
+                    "|t.py::test_leftover",
+                    "2|t.py::test_leftover",
+                    "|",
+                    "2|",
+                    "|"
+                ]
+            );
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains("1 mutant(s) failed right after a run that failed")),
+                "{warnings:?}"
+            );
+        }
+
+        #[test]
+        fn one_worker_confirms_a_real_kill_that_followed_a_failed_run() {
+            let tmp = tempfile::tempdir().unwrap();
+            // Mutants 1 and 2 are both caught by `t.py::test_x`; no leftover this time.
+            let script = format!(
+                "cd '{}'; echo \"$__BC_M|$2\" >> runs; \
+                 case \"$__BC_M\" in 1|2) echo 'FAILED t.py::test_x - boom'; exit 1;; esac",
+                tmp.path().display()
+            );
+            let plan = ExecPlan::Shell {
+                label: "sh".into(),
+                program: "sh".into(),
+                args: vec!["-c".into(), script, "pytest".into(), "-x".into()],
+                cwd: tmp.path().to_path_buf(),
+                extra_env: Vec::new(),
+                is_custom_cmd: false,
+                allow_zero_test_fast_path: false,
+            };
+            let (outcomes, warnings) = run_one_worker(&plan);
+            assert_eq!(outcomes[0].status, MutantStatus::Killed);
+            assert_eq!(outcomes[0].confirmed, None);
+            assert_eq!(outcomes[1].status, MutantStatus::Killed);
+            assert_eq!(outcomes[1].confirmed, Some(true));
+            assert_eq!(outcomes[2].status, MutantStatus::Survived);
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(
+                runs(&tmp.path().join("runs")),
+                [
+                    "|",
+                    "1|",
+                    "2|",
+                    "3|",
+                    "|t.py::test_x",
+                    "2|t.py::test_x",
+                    "|"
+                ]
+            );
+        }
+
+        #[test]
+        fn one_worker_without_a_single_test_rerun_changes_nothing() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (outcomes, _) = run_one_worker(&leftover_plan(tmp.path(), false));
+            // The false kill stays: only a whole-command rerun exists, as the README says.
+            assert_eq!(outcomes[1].status, MutantStatus::Killed);
+            assert_eq!(outcomes[1].confirmed, None);
+            assert_eq!(runs(&tmp.path().join("runs")), ["|", "1|", "2|", "3|", "|"]);
         }
 
         fn killed_by_test_x(id: usize) -> MutantOutcome {
