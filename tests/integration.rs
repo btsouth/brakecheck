@@ -4355,6 +4355,171 @@ func Clamp(x int) int {
     );
 }
 
+/// Writes a Go module with packages `a` and `b`. In each, every mutant in `bad.go` breaks the
+/// package's tests while compiled in (a test refuses an instrumented `bad.go`), and the mutants
+/// in `good.go` run normally. `sleep_ms` slows each package's suite down.
+fn write_go_module_with_unviable_mutants(root: &Path, sleep_ms: u64) {
+    std::fs::write(root.join("go.mod"), "module example.com/demo\n\ngo 1.21\n").unwrap();
+    for pkg in ["a", "b"] {
+        let dir = root.join(pkg);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("good.go"),
+            format!(
+                "package {pkg}\n\nfunc Clamp(x int) int {{\n\tif x < 0 {{\n\t\treturn 0\n\t}}\n\tif x > 100 {{\n\t\treturn 100\n\t}}\n\treturn x\n}}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("bad.go"),
+            format!(
+                "package {pkg}\n\nfunc Twice(x int) int {{\n\tif x > 10 {{\n\t\treturn 20\n\t}}\n\treturn x * 2\n}}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("x_test.go"),
+            format!(
+                "package {pkg}\n\nimport (\n\t\"os\"\n\t\"strings\"\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestBadIsNotInstrumented(t *testing.T) {{\n\tsrc, err := os.ReadFile(\"bad.go\")\n\tif err != nil || strings.Contains(string(src), \"__bcMut_\") {{\n\t\tt.Fatal(\"bad.go is instrumented\")\n\t}}\n}}\n\nfunc TestClampNegative(t *testing.T) {{\n\ttime.Sleep({sleep_ms} * time.Millisecond)\n\t_ = Clamp(500)\n\tif Clamp(-5) != 0 {{\n\t\tt.Fatal(\"want 0\")\n\t}}\n\tif Twice(3) != 6 {{\n\t\tt.Fatal(\"want 6\")\n\t}}\n}}\n"
+            ),
+        )
+        .unwrap();
+    }
+}
+
+/// Killed, survived and unviable keys. JSON lists no unviable mutant, so those are the dry
+/// run's candidates that were neither killed nor survived.
+fn verdict_keys(
+    report: &serde_json::Value,
+    candidates: &[String],
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let killed = keys_of(&report["killed_mutants"]);
+    let survived = keys_of(&report["survivors"]);
+    let unviable: Vec<String> = candidates
+        .iter()
+        .filter(|k| !killed.contains(k) && !survived.contains(k))
+        .cloned()
+        .collect();
+    assert_eq!(
+        report["unviable"].as_u64().unwrap() as usize,
+        unviable.len(),
+        "{report}"
+    );
+    (killed, survived, unviable)
+}
+
+/// The search for mutants that break the build runs in the worker copies at once for Go, and
+/// marks exactly what the serial search marks. Serial stays serial in place.
+#[test]
+fn go_search_for_unviable_mutants_runs_in_parallel_and_marks_the_same_set() {
+    let has_go = StdCmd::new("go")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_go {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_go_module_with_unviable_mutants(root, 0);
+    let files = "a/good.go,a/bad.go,b/good.go,b/bad.go";
+    let run = |extra: &[&str]| {
+        let out = brakecheck_cmd()
+            .unwrap()
+            .args(["-C", root.to_str().unwrap(), "--files", files])
+            .args(["--no-cache", "--no-hollow", "--max-mutants", "0"])
+            .args(["--format", "json"])
+            .args(extra)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(out.status.success(), "{extra:?}: {stderr}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        (report, stderr)
+    };
+    let (dry, _) = run(&["--dry-run"]);
+    let candidates = keys_of(&dry["candidates"]);
+    let file_of = |key: &str| {
+        dry["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["key"] == key)
+            .map(|c| c["file"].as_str().unwrap().to_string())
+            .unwrap()
+    };
+    let (serial, serial_err) = run(&["-j", "1"]);
+    let (parallel, parallel_err) = run(&["-j", "4"]);
+    let (in_place, in_place_err) = run(&["-j", "4", "--in-place"]);
+
+    assert!(
+        serial_err.contains("one test run at a time"),
+        "{serial_err}"
+    );
+    assert!(
+        parallel_err.contains("4 test runs at a time"),
+        "{parallel_err}"
+    );
+    assert!(
+        in_place_err.contains("one test run at a time"),
+        "{in_place_err}"
+    );
+    let (killed, survived, unviable) = verdict_keys(&serial, &candidates);
+    // Several unviable mutants, in both packages, and the rest really ran.
+    assert!(unviable.len() >= 4, "serial: {serial}");
+    let unviable_files: BTreeSet<String> = unviable.iter().map(|k| file_of(k)).collect();
+    assert_eq!(
+        unviable_files,
+        BTreeSet::from(["a/bad.go".to_string(), "b/bad.go".to_string()]),
+        "serial: {serial}"
+    );
+    assert!(
+        !killed.is_empty() && !survived.is_empty(),
+        "serial: {serial}"
+    );
+    let unviable_count = unviable.len();
+    assert_eq!(
+        verdict_keys(&parallel, &candidates),
+        (killed.clone(), survived.clone(), unviable.clone())
+    );
+    assert_eq!(
+        verdict_keys(&in_place, &candidates),
+        (killed, survived, unviable)
+    );
+    let warning = |r: &serde_json::Value| warnings_text(r);
+    assert!(
+        warning(&parallel).contains("up to 4 at a time"),
+        "{parallel}"
+    );
+    assert!(warning(&serial).contains("serial runs"), "{serial}");
+    // The same steps as the serial search, plus one rerun alone per mutant it marks.
+    let runs_in = |r: &serde_json::Value, marker: &str| -> usize {
+        let w = warning(r);
+        let at = w.find("finding them took ").unwrap() + "finding them took ".len();
+        let rest = &w[at..];
+        assert!(rest.contains(marker), "{w}");
+        rest.split(' ').next().unwrap().parse().unwrap()
+    };
+    assert_eq!(
+        runs_in(&parallel, "runs of the test command, up to 4"),
+        runs_in(&serial, "serial runs") + unviable_count,
+        "{parallel}"
+    );
+    // The mutants then ran in the search's copies, four at a time: every kill was rechecked.
+    for k in parallel["killed_mutants"].as_array().unwrap() {
+        assert_eq!(k["confirmed"], true, "{parallel}");
+    }
+    for f in ["a/bad.go", "b/bad.go"] {
+        assert!(
+            !std::fs::read_to_string(root.join(f))
+                .unwrap()
+                .contains("__bcMut_"),
+            "{f} restored"
+        );
+    }
+}
+
 #[test]
 fn the_search_for_unviable_mutants_is_announced_and_reported() {
     let tmp = tempfile::tempdir().unwrap();
@@ -4424,7 +4589,7 @@ fn a_baseline_that_fails_again_after_blaming_every_mutant_is_a_baseline_failure(
         py_bin(),
         counter.display()
     );
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args(["-C", root.to_str().unwrap(), "--files", "app.py"])
         .args(["--no-cache", "--no-hollow", "-j", "1", "--format", "json"])
@@ -4456,7 +4621,7 @@ fn every_mutant_unviable_on_a_passing_baseline_keeps_the_report() {
         "{} -c \"import sys; sys.exit(1 if '__BC_M' in open('app.py').read() else 0)\"",
         py_bin()
     );
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args(["-C", root.to_str().unwrap(), "--files", "app.py"])
         .args(["--no-cache", "--no-hollow", "-j", "1", "--no-color"])

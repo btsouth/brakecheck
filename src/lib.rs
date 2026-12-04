@@ -1429,6 +1429,43 @@ fn isolated_worker_plans(
     plans
 }
 
+/// One step of the search for mutants that break the build: compile `subset` in (switched off)
+/// in the tree at `dir` and run the tests once. `true` when they pass. The tree is restored
+/// before returning.
+fn tests_pass_with_compiled_in(
+    orig_repo_dir: &Path,
+    dir: &Path,
+    family: &str,
+    proj_root: &Path,
+    subset: &[Mutant],
+    opts: &RunOptions,
+) -> Result<bool> {
+    let mut g = schemata::apply_in_place(dir, subset)?;
+    let ok = match runner::prepare_plan_for_group(
+        orig_repo_dir,
+        dir,
+        family,
+        proj_root,
+        subset,
+        &opts.cmds,
+        opts.all_tests,
+        opts.python.as_deref(),
+        false,
+    ) {
+        Ok(plan) => {
+            let (st, _, _) = runner::execute_plan(
+                &plan,
+                None,
+                Duration::from_secs(opts.baseline_timeout_secs.max(5)),
+            );
+            st == MutantStatus::Survived
+        }
+        Err(_) => false,
+    };
+    g.restore_now()?;
+    Ok(ok)
+}
+
 /// Binary-search quarantine for compile/type-broken mutants:
 /// If a group's schemata fails to compile or fails baseline while uninstrumented code passes,
 /// recursively bisect to isolate and mark only the bad mutant(s) as `CompileError` (unviable).
@@ -1449,34 +1486,7 @@ fn bisect_viable_mutants(
     }
 
     *test_runs += 1;
-    let try_subset = |subset: &[Mutant]| -> Result<bool> {
-        let mut g = schemata::apply_in_place(work_dir, subset)?;
-        let ok = match runner::prepare_plan_for_group(
-            orig_repo_dir,
-            work_dir,
-            family,
-            proj_root,
-            subset,
-            &opts.cmds,
-            opts.all_tests,
-            opts.python.as_deref(),
-            false,
-        ) {
-            Ok(plan) => {
-                let (st, _, _) = runner::execute_plan(
-                    &plan,
-                    None,
-                    Duration::from_secs(opts.baseline_timeout_secs.max(5)),
-                );
-                st == MutantStatus::Survived
-            }
-            Err(_) => false,
-        };
-        g.restore_now()?;
-        Ok(ok)
-    };
-
-    if try_subset(mutants)? {
+    if tests_pass_with_compiled_in(orig_repo_dir, work_dir, family, proj_root, mutants, opts)? {
         viable.extend_from_slice(mutants);
         return Ok(());
     }
@@ -1510,6 +1520,176 @@ fn bisect_viable_mutants(
         test_runs,
     )?;
     Ok(())
+}
+
+/// Trees free for one step of the parallel search, each with its project root.
+struct SearchTrees {
+    free: std::sync::Mutex<Vec<(PathBuf, PathBuf)>>,
+    returned: std::sync::Condvar,
+}
+
+impl SearchTrees {
+    fn take(&self) -> (PathBuf, PathBuf) {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(t) = free.pop() {
+                return t;
+            }
+            free = self.returned.wait(free).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn give(&self, tree: (PathBuf, PathBuf)) {
+        self.free
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(tree);
+        self.returned.notify_one();
+    }
+}
+
+struct ParallelSearch<'a> {
+    orig_repo_dir: &'a Path,
+    family: &'a str,
+    opts: &'a RunOptions,
+    trees: SearchTrees,
+    viable: std::sync::Mutex<Vec<Mutant>>,
+    /// Single mutants whose step failed; only a rerun alone decides.
+    suspects: std::sync::Mutex<Vec<Mutant>>,
+    runs: std::sync::atomic::AtomicUsize,
+}
+
+impl ParallelSearch<'_> {
+    /// The same steps as `bisect_viable_mutants`, with the two halves of a failed step searched
+    /// at once, each step in whichever tree is free.
+    fn search(&self, subset: &[Mutant]) -> Result<()> {
+        if subset.is_empty() {
+            return Ok(());
+        }
+        let (dir, proj_root) = self.trees.take();
+        let passed = tests_pass_with_compiled_in(
+            self.orig_repo_dir,
+            &dir,
+            self.family,
+            &proj_root,
+            subset,
+            self.opts,
+        );
+        self.trees.give((dir, proj_root));
+        self.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if passed? {
+            self.viable
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(subset);
+            return Ok(());
+        }
+        if subset.len() == 1 {
+            self.suspects
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(subset[0].clone());
+            return Ok(());
+        }
+        let (left, right) = subset.split_at(subset.len() / 2);
+        let (l, r) = rayon::join(|| self.search(left), || self.search(right));
+        l.and(r)
+    }
+}
+
+/// `bisect_viable_mutants` run in several trees at once: `work_dir` and the worker `copies`
+/// made from it. A step that fails while other steps run can be a collision rather than a
+/// broken build, so each mutant this search would mark unviable is run once more alone in
+/// `work_dir`, with nothing else running, and stays in the run unless that fails too. Given
+/// the same tests this marks the same mutants as the serial search.
+#[allow(clippy::too_many_arguments)]
+fn bisect_viable_mutants_parallel(
+    orig_repo_dir: &Path,
+    work_dir: &Path,
+    copies: &[PathBuf],
+    family: &str,
+    proj_root: &Path,
+    mutants: &[Mutant],
+    opts: &RunOptions,
+    unviable: &mut Vec<Mutant>,
+    viable: &mut Vec<Mutant>,
+    test_runs: &mut usize,
+) -> Result<()> {
+    let rel_root = proj_root.strip_prefix(work_dir).unwrap_or(Path::new(""));
+    let trees: Vec<(PathBuf, PathBuf)> = std::iter::once(work_dir)
+        .chain(copies.iter().map(PathBuf::as_path))
+        .map(|d| (d.to_path_buf(), d.join(rel_root)))
+        .collect();
+    let threads = trees.len();
+    let search = ParallelSearch {
+        orig_repo_dir,
+        family,
+        opts,
+        trees: SearchTrees {
+            free: std::sync::Mutex::new(trees),
+            returned: std::sync::Condvar::new(),
+        },
+        viable: std::sync::Mutex::new(Vec::new()),
+        suspects: std::sync::Mutex::new(Vec::new()),
+        runs: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .context("build the search's thread pool")?;
+    pool.install(|| search.search(mutants))?;
+    *test_runs += search.runs.into_inner();
+    let mut found_viable = search
+        .viable
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner());
+    for m in search
+        .suspects
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+    {
+        *test_runs += 1;
+        if tests_pass_with_compiled_in(
+            orig_repo_dir,
+            work_dir,
+            family,
+            proj_root,
+            std::slice::from_ref(&m),
+            opts,
+        )? {
+            found_viable.push(m);
+        } else {
+            unviable.push(m);
+        }
+    }
+    // The serial search's order: the order of `mutants`.
+    let order: HashMap<usize, usize> = mutants.iter().enumerate().map(|(i, m)| (m.id, i)).collect();
+    let rank = |m: &Mutant| order.get(&m.id).copied().unwrap_or(usize::MAX);
+    found_viable.sort_by_key(rank);
+    unviable.sort_by_key(rank);
+    viable.extend(found_viable);
+    Ok(())
+}
+
+/// Worker plans on copies made before the search: each copy gets the instrumented content of
+/// the files `plan` was built with from `work_dir`, as a copy made now would have it.
+fn worker_plans_on_copies(
+    plan: &runner::ExecPlan,
+    work_dir: &Path,
+    copies: &[PathBuf],
+    mutated: &[Mutant],
+) -> Result<Vec<runner::ExecPlan>> {
+    let files: BTreeSet<&str> = mutated.iter().map(|m| m.file.as_str()).collect();
+    let mut plans = Vec::with_capacity(copies.len() + 1);
+    plans.push(plan.clone());
+    for copy in copies {
+        for f in &files {
+            std::fs::copy(work_dir.join(f), copy.join(f))
+                .with_context(|| format!("copy {f} into a worker copy"))?;
+        }
+        plans.push(plan.rebased(work_dir, copy));
+    }
+    Ok(plans)
 }
 
 pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
@@ -2057,27 +2237,76 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                 }
 
                 // Uninstrumented passes -> bisect to quarantine only the offending mutant(s)!
-                // Each step of the search is one full run of the test command, one at a time,
-                // whatever `-j` says. On a slow suite that is most of the wall time, so say so.
-                eprintln!(
-                    "brakecheck: note: the tests fail with all {} mutants compiled in and pass without them; searching for the mutant(s) that break the build or the suite, one test run at a time",
-                    group_mutants.len()
-                );
+                // Each step of the search is one full run of the test command. For Go in an
+                // isolated copy the steps run in the worker copies at once; Rust copies share
+                // the real `target/`, and in place there are no copies, so those stay serial.
+                // On a slow suite the search is most of the wall time, so say so.
+                let search_slots = if family == "go" && can_per_worker_isolate {
+                    effective_workers.min(group_mutants.len())
+                } else {
+                    1
+                };
+                let mut search_copies: Vec<ShadowWorkspace> = Vec::new();
+                let mut search_copy_dirs: Vec<PathBuf> = Vec::new();
+                for _ in 1..search_slots {
+                    match prepare_isolated_copy(&work_dir, &needed_top_dirs) {
+                        Ok((ws, dir, _)) => {
+                            search_copies.push(ws);
+                            search_copy_dirs.push(dir);
+                        }
+                        Err(err) => {
+                            let msg = format!(
+                                "asked for {search_slots} parallel workers but only {} are running: a worker's copy of the tree could not be made ({err:#})",
+                                search_copy_dirs.len() + 1
+                            );
+                            eprintln!("brakecheck: warning: {msg}");
+                            all_warnings.push(msg);
+                            break;
+                        }
+                    }
+                }
+                let search_at_once = search_copy_dirs.len() + 1;
+                if search_at_once > 1 {
+                    eprintln!(
+                        "brakecheck: note: the tests fail with all {} mutants compiled in and pass without them; searching for the mutant(s) that break the build or the suite, {search_at_once} test runs at a time",
+                        group_mutants.len()
+                    );
+                } else {
+                    eprintln!(
+                        "brakecheck: note: the tests fail with all {} mutants compiled in and pass without them; searching for the mutant(s) that break the build or the suite, one test run at a time",
+                        group_mutants.len()
+                    );
+                }
                 let search_started = Instant::now();
                 let mut search_runs = 0usize;
                 let mut unviable = Vec::new();
                 let mut viable = Vec::new();
-                bisect_viable_mutants(
-                    &opts.repo_dir,
-                    &work_dir,
-                    &family,
-                    &proj_root,
-                    &group_mutants,
-                    opts,
-                    &mut unviable,
-                    &mut viable,
-                    &mut search_runs,
-                )?;
+                if search_at_once > 1 {
+                    bisect_viable_mutants_parallel(
+                        &opts.repo_dir,
+                        &work_dir,
+                        &search_copy_dirs,
+                        &family,
+                        &proj_root,
+                        &group_mutants,
+                        opts,
+                        &mut unviable,
+                        &mut viable,
+                        &mut search_runs,
+                    )?;
+                } else {
+                    bisect_viable_mutants(
+                        &opts.repo_dir,
+                        &work_dir,
+                        &family,
+                        &proj_root,
+                        &group_mutants,
+                        opts,
+                        &mut unviable,
+                        &mut viable,
+                        &mut search_runs,
+                    )?;
+                }
                 // Every mutant was blamed. That is only true if the tests still pass with none
                 // compiled in: a suite that passed the clean run above by luck (a flaky or
                 // stateful baseline) fails every step of the search whatever the mutants are.
@@ -2103,6 +2332,13 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                     format!(
                         "the tests failed once with all {} mutants compiled in and switched off, then passed when run again: the suite is flaky here, so treat this run's kills with care.",
                         group_mutants.len()
+                    )
+                } else if search_at_once > 1 {
+                    format!(
+                        "{} of {} mutant(s) break the build or the suite even while switched off; finding them took {search_runs} runs of the test command, up to {search_at_once} at a time ({:.0}s), before any mutant ran.",
+                        unviable.len(),
+                        group_mutants.len(),
+                        search_started.elapsed().as_secs_f64()
                     )
                 } else {
                     format!(
@@ -2133,19 +2369,28 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                     runner_labels.push(plan2.label().to_string());
                     let worker_slots = effective_workers.min(viable.len()).max(1);
                     let mut _worker_tmps: Vec<ShadowWorkspace> = Vec::new();
-                    let worker_plans =
-                        if can_per_worker_isolate && worker_slots > 1 && !plan2.has_browser_e2e() {
-                            Some(isolated_worker_plans(
-                                &plan2,
-                                &work_dir,
-                                &needed_top_dirs,
-                                worker_slots,
-                                &mut _worker_tmps,
-                                &mut all_warnings,
-                            ))
-                        } else {
-                            None
-                        };
+                    let worker_plans = if !search_copy_dirs.is_empty() && worker_slots > 1 {
+                        // The search's copies are the worker copies.
+                        let n = (worker_slots - 1).min(search_copy_dirs.len());
+                        Some(worker_plans_on_copies(
+                            &plan2,
+                            &work_dir,
+                            &search_copy_dirs[..n],
+                            &viable,
+                        )?)
+                    } else if can_per_worker_isolate && worker_slots > 1 && !plan2.has_browser_e2e()
+                    {
+                        Some(isolated_worker_plans(
+                            &plan2,
+                            &work_dir,
+                            &needed_top_dirs,
+                            worker_slots,
+                            &mut _worker_tmps,
+                            &mut all_warnings,
+                        ))
+                    } else {
+                        None
+                    };
                     let (base_ms, mut outcomes, mut warnings) = runner::run_mutants(
                         &plan2,
                         worker_plans,
@@ -2226,7 +2471,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cmd_script_words, glob_matches, is_benchmark_file, is_default_ignored};
+    use super::*;
 
     #[test]
     fn benchmark_files_are_default_ignored_at_any_depth() {
@@ -2317,6 +2562,113 @@ mod tests {
         // Still only the command after the wrapper, and no output files.
         assert_eq!(w("timeout 60 ./run > out.sh"), ["timeout", "./run"]);
         assert_eq!(w("bash run.sh"), ["bash", "run.sh"]);
+    }
+
+    /// Every step of the search takes a lock and sleeps, and fails when another step holds the
+    /// lock: steps that run at once collide. Only `bad.py`'s mutants really break the suite.
+    /// The parallel search must still mark exactly what the serial one marks, keeping each
+    /// mutant whose step failed by collision but which passes alone.
+    #[cfg(unix)]
+    #[test]
+    fn parallel_search_keeps_mutants_that_only_failed_by_collision() {
+        use crate::mutant::LanguageId;
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = tmp.path().join("lock");
+        let trees: Vec<std::path::PathBuf> =
+            (0..4).map(|i| tmp.path().join(format!("t{i}"))).collect();
+        let good = "def f(x):\n    if x < 0:\n        return 0\n    if x > 9:\n        return 9\n    return x\n";
+        let bad = "def g(x):\n    if x > 1:\n        return 2\n    return x\n";
+        let check = format!(
+            "import os, sys, time\ntry:\n    os.mkdir({lock:?})\nexcept FileExistsError:\n    sys.exit(1)\ntry:\n    time.sleep(0.3)\n    sys.exit(1 if '__BC' in open('bad.py').read() else 0)\nfinally:\n    os.rmdir({lock:?})\n"
+        );
+        for t in &trees {
+            std::fs::create_dir_all(t).unwrap();
+            std::fs::write(t.join("good.py"), good).unwrap();
+            std::fs::write(t.join("bad.py"), bad).unwrap();
+            std::fs::write(t.join("check.py"), &check).unwrap();
+        }
+        let mut mutants = Vec::new();
+        for (file, src) in [("good.py", good), ("bad.py", bad)] {
+            let lines = (1..=src.lines().count()).collect();
+            mutants.extend(
+                crate::lang::collect_mutants(file, LanguageId::Python, src, &lines).unwrap(),
+            );
+        }
+        for (i, m) in mutants.iter_mut().enumerate() {
+            m.id = i + 1;
+        }
+        let bad_ids: Vec<usize> = mutants
+            .iter()
+            .filter(|m| m.file == "bad.py")
+            .map(|m| m.id)
+            .collect();
+        assert!(bad_ids.len() >= 2 && mutants.len() > bad_ids.len() + 2);
+        let opts = RunOptions {
+            repo_dir: trees[0].clone(),
+            range: None,
+            files: Vec::new(),
+            staged: false,
+            uncommitted: false,
+            only: Vec::new(),
+            max_mutants: 0,
+            workers: 4,
+            workers_explicit: true,
+            fail_under: None,
+            fail_on_hollow: false,
+            cmds: vec!["python3 check.py".into()],
+            all_tests: false,
+            dry_run: false,
+            timeout_factor: 5.0,
+            min_timeout_ms: 4000,
+            baseline_timeout_secs: 30,
+            format: crate::config::OutputFormat::Json,
+            output_path: None,
+            github_annotations: false,
+            use_color: false,
+            show_all: false,
+            isolated: true,
+            no_default_ignore: false,
+            no_cache: true,
+            no_hollow: true,
+            ignore_globs: Vec::new(),
+            include_paths: Vec::new(),
+            exclude_paths: Vec::new(),
+            python: None,
+        };
+        let ids = |v: &[Mutant]| v.iter().map(|m| m.id).collect::<Vec<_>>();
+        let (mut s_unviable, mut s_viable, mut s_runs) = (Vec::new(), Vec::new(), 0);
+        bisect_viable_mutants(
+            &trees[0],
+            &trees[0],
+            "custom",
+            &trees[0],
+            &mutants,
+            &opts,
+            &mut s_unviable,
+            &mut s_viable,
+            &mut s_runs,
+        )
+        .unwrap();
+        assert_eq!(ids(&s_unviable), bad_ids);
+        let (mut p_unviable, mut p_viable, mut p_runs) = (Vec::new(), Vec::new(), 0);
+        bisect_viable_mutants_parallel(
+            &trees[0],
+            &trees[0],
+            &trees[1..],
+            "custom",
+            &trees[0],
+            &mutants,
+            &opts,
+            &mut p_unviable,
+            &mut p_viable,
+            &mut p_runs,
+        )
+        .unwrap();
+        assert_eq!(ids(&p_unviable), ids(&s_unviable));
+        assert_eq!(ids(&p_viable), ids(&s_viable));
+        for t in &trees {
+            assert_eq!(std::fs::read_to_string(t.join("bad.py")).unwrap(), bad);
+        }
     }
 
     #[test]
