@@ -602,11 +602,16 @@ pub fn baseline_failure(
     } else {
         format!("\n{note}")
     };
+    // A Go test binary that exits from `TestMain` prints nothing; say so rather than end the
+    // message on an empty line.
+    let tail = match tail.trim() {
+        "" => "(the tests failed without printing anything)",
+        t => t,
+    };
     BaselineFailed {
         message: format!(
-            "baseline tests failed before mutating ({}):\n{first_failure}{}{deno_hint}{note}",
+            "baseline tests failed before mutating ({}):\n{first_failure}{tail}{deno_hint}{note}",
             plan.label(),
-            tail.trim()
         ),
         vite_denied_id: output_has_vite_denied_id(out),
         missing_python_module: out.contains("ModuleNotFoundError")
@@ -5770,6 +5775,21 @@ E   ModuleNotFoundError: No module named 'other'
         assert_eq!(
             pytest_collection_error(two),
             (Some("tests/test_a.py".to_string()), None)
+        );
+    }
+
+    #[test]
+    fn a_baseline_that_failed_silently_says_so() {
+        let plan = labelled_plan("go test", "go", &["test"], Path::new("."));
+        let msg = baseline_failure(&plan, MutantStatus::Killed, "", 120, "").to_string();
+        assert_eq!(
+            msg,
+            "baseline tests failed before mutating (go test):\n(the tests failed without printing anything)"
+        );
+        let msg = baseline_failure(&plan, MutantStatus::Killed, "boom\n", 120, "").to_string();
+        assert_eq!(
+            msg,
+            "baseline tests failed before mutating (go test):\nboom"
         );
     }
 

@@ -23,6 +23,7 @@ The GitHub Action's inline review comments read `survivors`, so they no longer c
 - **`--files benches`** on a top level `benches/` folder said it had 0 supported source files. It now says the folder's source files are skipped by the default ignore list and points to `--no-default-ignore`.
 - **Plain plurals** in the terminal and Markdown reports ("1 issue", "2 test files") and in runner labels (`vitest related (1 file)`). A runner shared by several groups, as with `--in-place`, is named once instead of `vitest related (1 file) + vitest related (1 file)`. Scripts that match on the `runner` text need a look.
 - **A run where every mutant was unviable** no longer prints `baseline 0ms`.
+- **A failing baseline that printed nothing** (a Go `TestMain` that exits) says so instead of ending the message on an empty line.
 
 ### Windows and the Rust audit
 - **Rust `audit`: a test helper named through `super::` or `crate::` is followed.** A test in `mod tests` that calls `super::helpers::check(..)`, or `crate::helpers::check(..)` in a crate root (`src/lib.rs`, `src/main.rs` or a file directly in `tests/`), is no longer reported as assertion free when `helpers` is a `#[cfg(test)] mod helpers;` file whose `check` contains an assertion. A helper with no assertion, one of the same name in another module, and `super::` from a deeper `mod` are still reported. A module file marked only from the inside with `#![cfg(test)]` is not treated as test code.
