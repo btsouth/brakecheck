@@ -7252,3 +7252,457 @@ fn a_named_folder_skipped_by_the_default_ignore_list_says_so() {
         "{stderr}"
     );
 }
+
+// Accepting audit findings (`[[accept_finding]]`).
+
+const SAME_NAMED_HOLLOW_PY: &str = "\
+class TestA:
+    def test_runs(self):
+        run()
+
+class TestB:
+    def test_runs(self):
+        run()
+
+def test_other():
+    run()
+";
+
+fn accept_finding_repo() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(root.join("tests/test_jobs.py"), SAME_NAMED_HOLLOW_PY).unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    tmp
+}
+
+fn audit_json(root: &Path, extra: &[&str]) -> (i32, serde_json::Value) {
+    let out = brakecheck_cmd()
+        .unwrap()
+        .args(["audit", "-C", root.to_str().unwrap(), "--format", "json"])
+        .args(extra)
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "audit json: {e}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    (out.status.code().unwrap_or(-1), v)
+}
+
+fn keys_for(report: &serde_json::Value, field: &str, test: &str) -> Vec<String> {
+    report[field]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["test_name"] == test)
+        .map(|f| f["key"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn accept_finding_cmd(root: &Path, key: &str, reason: &str) -> std::process::Output {
+    brakecheck_cmd()
+        .unwrap()
+        .args([
+            "accept",
+            "--finding",
+            key,
+            "--reason",
+            reason,
+            "-C",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn accept_finding_removes_one_same_named_finding_and_leaves_the_rest() {
+    let tmp = accept_finding_repo();
+    let root = tmp.path();
+    let (code, before) = audit_json(root, &["--fail-on-hollow"]);
+    let keys = keys_for(&before, "findings", "test_runs");
+    assert_eq!(keys.len(), 2, "{before}");
+    assert_ne!(keys[0], keys[1], "same-named findings need their own keys");
+    assert_eq!(before["accepted_count"], 0);
+    assert_eq!(before["accepted_findings"], serde_json::json!([]));
+    assert_eq!(before["unused_accepts"], serde_json::json!([]));
+    let total = before["findings"].as_array().unwrap().len();
+    let high_before = before["high_count"].as_u64().unwrap();
+
+    // Unknown key: exit 2, nothing written.
+    let bad = accept_finding_cmd(root, "00000000", "looked at it");
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("brakecheck audit"));
+    assert!(!root.join(".brakecheck-accept.toml").exists());
+    // Empty reason: refused, nothing written.
+    let empty = accept_finding_cmd(root, &keys[0], "  ");
+    assert!(!empty.status.success());
+    assert!(!root.join(".brakecheck-accept.toml").exists());
+    // --file is a mutant option and is rejected with --finding.
+    let with_file = brakecheck_cmd()
+        .unwrap()
+        .args([
+            "accept",
+            "--finding",
+            &keys[0],
+            "--reason",
+            "x",
+            "--file",
+            "a",
+        ])
+        .args(["-C", root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!with_file.status.success());
+    assert!(!root.join(".brakecheck-accept.toml").exists());
+
+    let ok = accept_finding_cmd(root, &keys[0], "drives the job runner end to end");
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let file = std::fs::read_to_string(root.join(".brakecheck-accept.toml")).unwrap();
+    assert!(file.contains("[[accept_finding]]"), "{file}");
+    assert!(file.contains(&format!("key = \"{}\"", keys[0])), "{file}");
+    assert!(file.contains("file = \"tests/test_jobs.py\""), "{file}");
+    assert!(file.contains("test = \"test_runs\""), "{file}");
+
+    let (_, after) = audit_json(root, &[]);
+    assert_eq!(after["findings"].as_array().unwrap().len(), total - 1);
+    assert_eq!(
+        keys_for(&after, "findings", "test_runs"),
+        vec![keys[1].clone()]
+    );
+    assert_eq!(after["accepted_count"], 1);
+    assert_eq!(after["accepted_findings"][0]["key"], keys[0].as_str());
+    assert_eq!(
+        after["accepted_findings"][0]["reason"],
+        "drives the job runner end to end"
+    );
+    assert_eq!(after["unused_accepts"], serde_json::json!([]));
+    let sev = before["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["key"] == keys[0].as_str())
+        .unwrap()["severity"]
+        .clone();
+    if sev == "high" {
+        assert_eq!(after["high_count"].as_u64().unwrap(), high_before - 1);
+    }
+    assert!(
+        after["health_score_pct"].as_f64().unwrap() > before["health_score_pct"].as_f64().unwrap()
+    );
+    let _ = code;
+
+    // Terminal: the key shows next to a finding, the accepted one only as a count without --all.
+    let term = brakecheck_cmd()
+        .unwrap()
+        .args(["audit", "-C", root.to_str().unwrap(), "--no-color"])
+        .output()
+        .unwrap();
+    let t = String::from_utf8_lossy(&term.stdout);
+    assert!(t.contains(&format!("[{}]", keys[1])), "{t}");
+    assert!(t.contains("1 accepted in .brakecheck-accept.toml"), "{t}");
+    assert!(!t.contains("drives the job runner"), "{t}");
+    let term_all = brakecheck_cmd()
+        .unwrap()
+        .args(["audit", "-C", root.to_str().unwrap(), "--no-color", "--all"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&term_all.stdout).contains("drives the job runner"));
+    let md = brakecheck_cmd()
+        .unwrap()
+        .args([
+            "audit",
+            "-C",
+            root.to_str().unwrap(),
+            "--format",
+            "markdown",
+            "--all",
+        ])
+        .output()
+        .unwrap();
+    let m = String::from_utf8_lossy(&md.stdout);
+    assert!(m.contains("1 accepted in `.brakecheck-accept.toml`"), "{m}");
+    assert!(m.contains("drives the job runner"), "{m}");
+
+    // A later same-named hollow test is still reported.
+    let mut src = SAME_NAMED_HOLLOW_PY.to_string();
+    src.push_str("\nclass TestC:\n    def test_runs(self):\n        run()\n");
+    std::fs::write(root.join("tests/test_jobs.py"), &src).unwrap();
+    let (_, later) = audit_json(root, &[]);
+    assert_eq!(
+        keys_for(&later, "findings", "test_runs").len(),
+        2,
+        "{later}"
+    );
+    assert_eq!(later["accepted_count"], 1);
+}
+
+#[test]
+fn accepted_finding_leaves_the_gate_and_a_bad_entry_does_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(
+        root.join("tests/test_one.py"),
+        "def test_runs():\n    run()\n\ndef test_ok():\n    assert run() == 1\n",
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    let (code, before) = audit_json(root, &["--fail-on-hollow", "--fail-under", "100"]);
+    assert_eq!(code, 1, "{before}");
+    let key = keys_for(&before, "findings", "test_runs")[0].clone();
+    let kind = before["findings"][0]["kind"].as_str().unwrap().to_string();
+
+    let entry = |k: &str, kind: &str, file: &str, test: &str, reason: &str| {
+        format!(
+            "[[accept_finding]]\nkey = \"{k}\"\nkind = \"{kind}\"\nfile = \"{file}\"\ntest = \"{test}\"\nreason = \"{reason}\"\n"
+        )
+    };
+    let write = |s: String| std::fs::write(root.join(".brakecheck-accept.toml"), s).unwrap();
+
+    // Each disagreeing field, and an empty reason, leave the finding reported and the entry unused.
+    for bad in [
+        entry(&key, &kind, "tests/test_one.py", "test_ok", "fine"),
+        entry(
+            &key,
+            "mock-call-only",
+            "tests/test_one.py",
+            "test_runs",
+            "fine",
+        ),
+        entry(&key, &kind, "tests/other.py", "test_runs", "fine"),
+        entry(&key, &kind, "tests/test_one.py", "test_runs", " "),
+    ] {
+        write(bad.clone());
+        let (code, r) = audit_json(root, &["--fail-on-hollow", "--fail-under", "100"]);
+        assert_eq!(code, 1, "{bad}\n{r}");
+        assert_eq!(r["accepted_count"], 0, "{bad}");
+        assert_eq!(r["unused_accepts"].as_array().unwrap().len(), 1, "{bad}");
+        assert_eq!(r["unused_accepts"][0]["key"], key.as_str());
+    }
+
+    // A good entry with a Windows path is accepted and passes both gates.
+    write(entry(
+        &key,
+        &kind,
+        "tests\\\\test_one.py",
+        "test_runs",
+        "fine",
+    ));
+    let (code, r) = audit_json(root, &["--fail-on-hollow", "--fail-under", "100"]);
+    assert_eq!(code, 0, "{r}");
+    assert_eq!(r["accepted_count"], 1);
+    assert_eq!(r["high_count"], 0);
+    assert_eq!(r["medium_count"], 0);
+    assert_eq!(r["by_kind"], serde_json::json!({}));
+    assert_eq!(r["health_score_pct"], 100.0);
+    // SARIF carries no accepted finding.
+    let sarif = brakecheck_cmd()
+        .unwrap()
+        .args(["audit", "-C", root.to_str().unwrap(), "--format", "sarif"])
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&sarif.stdout).contains("test_runs"));
+
+    // An entry pointing at nothing is a warning in an unfiltered audit, and is skipped with a path.
+    let mut two = entry(&key, &kind, "tests/test_one.py", "test_runs", "fine");
+    two.push_str(&entry(
+        "deadbeef",
+        &kind,
+        "tests/gone.py",
+        "test_gone",
+        "fine",
+    ));
+    write(two);
+    let (code, r) = audit_json(root, &["--fail-on-hollow"]);
+    assert_eq!(code, 0, "unused entries never fail a gate: {r}");
+    assert_eq!(r["unused_accepts"].as_array().unwrap().len(), 1);
+    assert_eq!(r["unused_accepts"][0]["key"], "deadbeef");
+    let (_, filtered) = audit_json(root, &["tests/test_one.py"]);
+    assert_eq!(filtered["unused_accepts"], serde_json::json!([]));
+    assert_eq!(filtered["accepted_count"], 1);
+    let term = brakecheck_cmd()
+        .unwrap()
+        .args(["audit", "-C", root.to_str().unwrap(), "--no-color"])
+        .output()
+        .unwrap();
+    let t = String::from_utf8_lossy(&term.stdout);
+    assert!(
+        t.contains("warning:") && t.contains("[deadbeef]") && t.contains("matched no finding"),
+        "{t}"
+    );
+}
+
+#[test]
+fn diff_run_flags_new_finding_entries_per_table_and_lists_accepted_findings() {
+    let tmp = accept_finding_repo();
+    let root = tmp.path();
+    let (_, before) = audit_json(root, &[]);
+    let key = keys_for(&before, "findings", "test_other")[0].clone();
+    // The base already has a mutant entry with the same key.
+    std::fs::write(
+        root.join(".brakecheck-accept.toml"),
+        format!("[[accept]]\nkey = \"{key}\"\nreason = \"equivalent\"\n"),
+    )
+    .unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "mutant accept"]);
+    let ok = accept_finding_cmd(root, &key, "smoke test of the runner");
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let file = std::fs::read_to_string(root.join(".brakecheck-accept.toml")).unwrap();
+    assert!(
+        file.contains("[[accept]]") && file.contains("[[accept_finding]]"),
+        "{file}"
+    );
+
+    let diff = |fmt: &str| {
+        brakecheck_cmd()
+            .unwrap()
+            .args(["-C", root.to_str().unwrap(), "--uncommitted", "--dry-run"])
+            .args(["--format", fmt, "--no-color"])
+            .output()
+            .unwrap()
+    };
+    let out = diff("json");
+    let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let flagged: Vec<&serde_json::Value> = r["hollow_findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["kind"] == "suppression-added")
+        .collect();
+    assert_eq!(flagged.len(), 1, "{r}");
+    assert_eq!(flagged[0]["severity"], "medium");
+    assert_eq!(flagged[0]["test_name"], format!("accept_finding[{key}]"));
+    let detail = flagged[0]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("test_other") && detail.contains("tests/test_jobs.py"),
+        "{detail}"
+    );
+    assert!(
+        flagged[0].get("key").is_none(),
+        "suppression-added is never acceptable"
+    );
+    let line = flagged[0]["line"].as_u64().unwrap() as usize;
+    let lines: Vec<&str> = file.lines().collect();
+    assert!(lines[line - 1].starts_with("key"), "{file}");
+    assert!(
+        lines[..line - 1].iter().rev().find(|l| l.starts_with("[[")) == Some(&"[[accept_finding]]"),
+        "line {line} must be in the accept_finding table: {file}"
+    );
+    assert_eq!(r["accepted_findings"], serde_json::json!([]));
+
+    // Commit the entry, then edit the accepted test: the diff run lists it with its reason.
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "accept finding"]);
+    std::fs::write(
+        root.join("tests/test_jobs.py"),
+        SAME_NAMED_HOLLOW_PY.replace(
+            "def test_other():\n    run()",
+            "def test_other():\n    run(1)",
+        ),
+    )
+    .unwrap();
+    let out = diff("json");
+    let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["accepted_findings"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(
+        r["accepted_findings"][0]["reason"],
+        "smoke test of the runner"
+    );
+    assert!(
+        !r["hollow_findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["test_name"] == "test_other"),
+        "{r}"
+    );
+    assert_eq!(r["accepted_count"], 0, "accepted_count counts mutants only");
+    let term = String::from_utf8_lossy(&diff("terminal").stdout).to_string();
+    assert!(
+        term.contains("ACCEPTED FINDINGS (1)") && term.contains("smoke test of the runner"),
+        "{term}"
+    );
+    let md = String::from_utf8_lossy(&diff("markdown").stdout).to_string();
+    assert!(
+        md.contains("Accepted findings (1)") && md.contains("smoke test of the runner"),
+        "{md}"
+    );
+
+    // MCP static path: the same accept applies.
+    let res = brakecheck::run_static_audit_only(root, None).unwrap();
+    assert_eq!(res.accepted_findings.len(), 1);
+    assert!(!res.findings.iter().any(|f| f.test_name == "test_other"));
+}
+
+#[test]
+fn accept_finding_lookup_leaves_a_running_mutation_alone() {
+    let tmp = killed_run_repo();
+    let root = tmp.path();
+    let mutated = std::fs::read_to_string(root.join("app.py")).unwrap();
+    assert!(
+        brakecheck::find_acceptable_finding(root, "00000000")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("app.py")).unwrap(),
+        mutated
+    );
+    assert!(root.join(".brakecheck").exists());
+}
+
+#[test]
+fn diff_run_keys_an_edited_same_named_test_like_the_whole_repo_audit() {
+    let tmp = accept_finding_repo();
+    let root = tmp.path();
+    let (_, before) = audit_json(root, &[]);
+    let keys = keys_for(&before, "findings", "test_runs");
+    // Accept the first `test_runs` and commit.
+    assert!(
+        accept_finding_cmd(root, &keys[0], "checked by hand")
+            .status
+            .success()
+    );
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "accept"]);
+    // Edit only the second, unaccepted `test_runs`: the diff run must still report it.
+    let edited = SAME_NAMED_HOLLOW_PY.replacen(
+        "class TestB:\n    def test_runs(self):\n        run()",
+        "class TestB:\n    def test_runs(self):\n        run(2)",
+        1,
+    );
+    assert_ne!(edited, SAME_NAMED_HOLLOW_PY);
+    std::fs::write(root.join("tests/test_jobs.py"), edited).unwrap();
+    let out = brakecheck_cmd()
+        .unwrap()
+        .args(["-C", root.to_str().unwrap(), "--uncommitted", "--dry-run"])
+        .args(["--format", "json"])
+        .output()
+        .unwrap();
+    let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        keys_for(&r, "hollow_findings", "test_runs"),
+        vec![keys[1].clone()],
+        "{r}"
+    );
+    assert_eq!(r["accepted_findings"], serde_json::json!([]));
+}

@@ -646,6 +646,50 @@ fn collect_whole_repo_findings(
     })
 }
 
+/// Key diff-audit findings as a whole-repo audit keys them. The diff audit only sees tests on
+/// changed lines, so its own occurrence indices could give an edited, unaccepted same-named
+/// test the key of an accepted one. A finding with no match in the whole-file audit gets no key.
+fn assign_diff_finding_keys(findings: &mut [HollowFinding], repo_root: &Path) {
+    let ctx = lang::AuditContext::on_disk(repo_root);
+    let files: std::collections::BTreeSet<String> = findings
+        .iter()
+        .filter(|f| f.kind.is_acceptable())
+        .map(|f| f.file.clone())
+        .collect();
+    let mut by_file: BTreeMap<String, Vec<HollowFinding>> = BTreeMap::new();
+    for rel in files {
+        let Some(lang_id) = LanguageId::from_path(&rel) else {
+            continue;
+        };
+        let Ok(src) = std::fs::read_to_string(repo_root.join(&rel)) else {
+            continue;
+        };
+        let Ok(res) = lang::audit_file_full(&rel, lang_id, &src, false, &ctx) else {
+            continue;
+        };
+        let mut full = res.findings;
+        assign_finding_keys(&mut full);
+        by_file.insert(rel, full);
+    }
+    for f in findings.iter_mut() {
+        f.key = if f.kind.is_acceptable() {
+            by_file
+                .get(&f.file)
+                .and_then(|full| {
+                    full.iter().find(|g| {
+                        g.kind == f.kind
+                            && g.test_name == f.test_name
+                            && g.line == f.line
+                            && g.detail == f.detail
+                    })
+                })
+                .and_then(|g| g.key.clone())
+        } else {
+            None
+        };
+    }
+}
+
 /// Findings of the diff audit without `all`/`paths` (MCP `audit_tests`), with accepts applied.
 #[derive(Debug, Clone, Default)]
 pub struct StaticAuditResult {
@@ -686,7 +730,7 @@ pub fn run_static_audit_only(repo_dir: &Path, range: Option<&str>) -> Result<Sta
             .then(a.file.cmp(&b.file))
             .then(a.line.cmp(&b.line))
     });
-    assign_finding_keys(&mut findings);
+    assign_diff_finding_keys(&mut findings, &repo_root);
     let accept_file = AcceptedSurvivorsFile::load(&repo_root)?;
     let split = apply_finding_accepts(findings, &accept_file.accept_finding);
     Ok(StaticAuditResult {
@@ -2061,7 +2105,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             .then(a.file.cmp(&b.file))
             .then(a.line.cmp(&b.line))
     });
-    assign_finding_keys(&mut hollow_findings);
+    assign_diff_finding_keys(&mut hollow_findings, &opts.repo_dir);
 
     let accepted_file = AcceptedSurvivorsFile::load(&opts.repo_dir)?;
     let split = apply_finding_accepts(hollow_findings, &accepted_file.accept_finding);
