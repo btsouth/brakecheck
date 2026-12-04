@@ -484,6 +484,34 @@ fn collect_source_files_under_dir(
     Ok(())
 }
 
+/// The error for a named folder with nothing to mutate. When its source files are only skipped by
+/// the default ignore list (a top-level `benches/` or `examples/`), it says so instead of
+/// claiming the folder holds none.
+fn empty_dir_error(
+    canon: &Path,
+    repo_canon: &Path,
+    ignore_globs: &[String],
+    no_default_ignore: bool,
+    named: &str,
+) -> anyhow::Error {
+    let mut skipped = BTreeSet::new();
+    if !no_default_ignore {
+        let _ = collect_source_files_under_dir(canon, repo_canon, ignore_globs, true, &mut skipped);
+    }
+    if skipped.is_empty() {
+        anyhow::anyhow!("directory '{named}' contains 0 supported source files")
+    } else {
+        let (files, them) = if skipped.len() == 1 {
+            ("1 source file".to_string(), "it")
+        } else {
+            (format!("{} source files", skipped.len()), "them")
+        };
+        anyhow::anyhow!(
+            "directory '{named}' has {files}, but the default ignore list skips {them}; pass --no-default-ignore to include {them}"
+        )
+    }
+}
+
 /// Split comma-separated `--files` values ONLY outside `{...}` brace groups so brace globs like
 /// `src/**/*.{ts,py}` stay intact while `--files a.ts,b.ts` continues to work.
 fn split_commas_outside_braces(raw_files: &[String]) -> Vec<String> {
@@ -678,7 +706,13 @@ fn resolve_explicit_files(
                     &mut resolved,
                 )?;
                 if resolved.len() == before {
-                    anyhow::bail!("directory '{}' contains 0 supported source files", trimmed);
+                    return Err(empty_dir_error(
+                        &canon,
+                        &resolver.repo_canon,
+                        ignore_globs,
+                        no_default_ignore,
+                        &trimmed,
+                    ));
                 }
             }
             ScopeEntry::Path { rel, .. } => {
@@ -721,7 +755,13 @@ fn resolve_path_filters(
                 found.is_empty()
             } =>
             {
-                anyhow::bail!("directory '{}' contains 0 supported source files", trimmed)
+                return Err(empty_dir_error(
+                    &canon,
+                    &resolver.repo_canon,
+                    ignore_globs,
+                    no_default_ignore,
+                    &trimmed,
+                ));
             }
             ScopeEntry::Path { rel, .. } if rel.is_empty() => "**".to_string(),
             ScopeEntry::Path { rel, .. } => rel,

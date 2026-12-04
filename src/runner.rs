@@ -602,11 +602,16 @@ pub fn baseline_failure(
     } else {
         format!("\n{note}")
     };
+    // A Go test binary that exits from `TestMain` prints nothing; say so rather than end the
+    // message on an empty line.
+    let tail = match tail.trim() {
+        "" => "(the tests failed without printing anything)",
+        t => t,
+    };
     BaselineFailed {
         message: format!(
-            "baseline tests failed before mutating ({}):\n{first_failure}{}{deno_hint}{note}",
+            "baseline tests failed before mutating ({}):\n{first_failure}{tail}{deno_hint}{note}",
             plan.label(),
-            tail.trim()
         ),
         vite_denied_id: output_has_vite_denied_id(out),
         missing_python_module: out.contains("ModuleNotFoundError")
@@ -1533,7 +1538,7 @@ fn detect_js_plan(
                 ]);
                 (
                     a,
-                    format!("vp test related ({} file(s))", rel_files.len()),
+                    format!("vp test related ({})", files_label(rel_files.len())),
                     true,
                 )
             } else {
@@ -1589,7 +1594,7 @@ fn detect_js_plan(
                 ]);
                 (
                     a,
-                    format!("vitest related ({} file(s))", rel_files.len()),
+                    format!("vitest related ({})", files_label(rel_files.len())),
                     true,
                 )
             } else {
@@ -1900,7 +1905,7 @@ fn detect_python_plan(
             for f in rel {
                 args.push(f.clone());
             }
-            format!("{base_label} ({} matched file(s))", rel.len())
+            format!("{base_label} ({})", matched_files_label(rel.len()))
         } else {
             base_label
         };
@@ -1975,7 +1980,7 @@ fn detect_python_plan(
                 for f in rel {
                     args.push(f.clone());
                 }
-                format!("uv run pytest ({} matched file(s))", rel.len())
+                format!("uv run pytest ({})", matched_files_label(rel.len()))
             } else {
                 "uv run pytest".to_string()
             };
@@ -2008,7 +2013,7 @@ fn detect_python_plan(
                 for f in rel {
                     args.push(f.clone());
                 }
-                format!("poetry run pytest ({} matched file(s))", rel.len())
+                format!("poetry run pytest ({})", matched_files_label(rel.len()))
             } else {
                 "poetry run pytest".to_string()
             };
@@ -2896,25 +2901,92 @@ pub fn parse_failure_details(output: &str) -> (Option<String>, Option<String>) {
     (test, line)
 }
 
+/// "1 file", "2 files": the count in a targeted runner's label.
+fn files_label(n: usize) -> String {
+    if n == 1 {
+        "1 file".to_string()
+    } else {
+        format!("{n} files")
+    }
+}
+
+/// "1 matched file", "2 matched files".
+fn matched_files_label(n: usize) -> String {
+    format!("{n} matched {}", if n == 1 { "file" } else { "files" })
+}
+
 /// pytest stops before any test runs when a test file cannot be imported. The file is named in a
 /// `____ ERROR collecting tests/test_app.py ____` header and the error follows as `E   ...`.
 /// Used only for a failing baseline, where `parse_failure_details` found no test.
+///
+/// The error is the first `E   ` line that is not indented: a `SyntaxError` is preceded by
+/// indented `E     File "/tmp/.../tests/test_app.py", line 1` and source lines. The file and line
+/// from that `File` line are added when the path can be made relative to the repo copy, which
+/// is known from pytest's `rootdir:` line or from the header's own path.
 fn pytest_collection_error(output: &str) -> (Option<String>, Option<String>) {
     let plain = strip_ansi(output);
+    let rootdir = plain
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("rootdir: "))
+        .map(|r| r.split(',').next().unwrap_or(r).trim().to_string());
     let mut lines = plain.lines();
     while let Some(raw) = lines.next() {
         let header = raw.trim().trim_matches('_').trim();
         let Some(file) = header.strip_prefix("ERROR collecting ") else {
             continue;
         };
-        let line = lines
+        let file = file.trim();
+        let errors: Vec<&str> = lines
             .take_while(|l| !l.starts_with("___") && !l.starts_with("==="))
-            .find_map(|l| l.strip_prefix("E   "))
+            .filter_map(|l| l.strip_prefix("E   "))
+            .collect();
+        let message = errors
+            .iter()
+            .find(|l| !l.starts_with(char::is_whitespace))
+            .or_else(|| errors.first())
             .map(|l| clean_snippet(l, 200))
             .filter(|l| !l.is_empty());
-        return (Some(file.trim().to_string()), line);
+        let location = errors
+            .iter()
+            .find_map(|l| python_file_line(l.trim()))
+            .and_then(|(path, line)| {
+                repo_relative(&path, rootdir.as_deref(), file).map(|rel| format!("{rel}:{line}"))
+            });
+        let line = match (message, location) {
+            (Some(m), Some(at)) if !m.contains(&at) => Some(format!("{m} ({at})")),
+            (m, _) => m,
+        };
+        return (Some(file.to_string()), line);
     }
     (None, None)
+}
+
+/// `File "/tmp/x/tests/test_a.py", line 3` -> (`/tmp/x/tests/test_a.py`, 3).
+fn python_file_line(l: &str) -> Option<(String, usize)> {
+    let rest = l.strip_prefix("File \"")?;
+    let (path, rest) = rest.split_once('"')?;
+    let n = rest.trim_start_matches(',').trim().strip_prefix("line ")?;
+    let n: usize = n
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()?;
+    Some((path.to_string(), n))
+}
+
+/// `path` relative to the tree pytest ran in: under `rootdir`, or under the folder that holds
+/// `header_file` when `path` ends with it. `None` when neither applies, so a temp path is never
+/// shown.
+fn repo_relative(path: &str, rootdir: Option<&str>, header_file: &str) -> Option<String> {
+    let path = path.replace('\\', "/");
+    if let Some(root) = rootdir.map(|r| r.replace('\\', "/"))
+        && let Some(rel) = path.strip_prefix(root.trim_end_matches('/'))
+        && let Some(rel) = rel.strip_prefix('/')
+    {
+        return Some(rel.to_string());
+    }
+    let header = header_file.replace('\\', "/");
+    path.ends_with(&format!("/{header}")).then_some(header)
 }
 
 /// Split the rest of a pytest summary line (`path::test[param] - message`) into id and message.
@@ -3634,9 +3706,13 @@ pub fn run_mutants(
 
     if zero_tests_ran {
         eprintln!(
-            "brakecheck: note: 0 matching tests ran for {} ({} mutant(s) survived immediately; pass --all-tests to run the full suite)",
+            "brakecheck: note: 0 matching tests ran for {} ({} survived immediately; pass --all-tests to run the full suite)",
             plan.label(),
-            mutants.len()
+            if mutants.len() == 1 {
+                "1 mutant".to_string()
+            } else {
+                format!("{} mutants", mutants.len())
+            }
         );
         let mut outcomes: Vec<MutantOutcome> = mutants
             .iter()
@@ -4357,7 +4433,7 @@ mod tests {
         let name_re = r"^clamp \(edges\) (?:> )?neg\.x\+1 \[a\] (?:> )?goes to 0$";
 
         let related = labelled_plan(
-            "vitest related (2 file(s))",
+            "vitest related (2 files)",
             "node_modules/.bin/vitest",
             &[
                 "related",
@@ -4468,7 +4544,7 @@ mod tests {
             unreachable!()
         };
         let custom = ExecPlan::Shell {
-            label: "vitest related (2 file(s))".into(),
+            label: "vitest related (2 files)".into(),
             program,
             args,
             cwd,
@@ -4477,7 +4553,7 @@ mod tests {
             allow_zero_test_fast_path: false,
         };
         assert!(custom.single_test_plan_for(&o).is_none());
-        for label in ["vp test related (1 file(s))", "node --test", "bun test"] {
+        for label in ["vp test related (1 file)", "node --test", "bun test"] {
             let p = labelled_plan(label, "x", &["related", "--run"], Path::new("."));
             assert!(p.single_test_plan_for(&o).is_none(), "{label}");
         }
@@ -5058,7 +5134,7 @@ mod tests {
             .unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
             ExecPlan::Shell {
-                label: "vitest related (1 file(s))".into(),
+                label: "vitest related (1 file)".into(),
                 program: bin.to_string_lossy().into(),
                 args: ["related", "src/calc.js", "--run", "--passWithNoTests"]
                     .map(String::from)
@@ -5699,6 +5775,79 @@ E   ModuleNotFoundError: No module named 'other'
         assert_eq!(
             pytest_collection_error(two),
             (Some("tests/test_a.py".to_string()), None)
+        );
+    }
+
+    #[test]
+    fn runner_labels_count_files_in_plain_words() {
+        assert_eq!(files_label(1), "1 file");
+        assert_eq!(files_label(2), "2 files");
+        assert_eq!(matched_files_label(1), "1 matched file");
+        assert_eq!(matched_files_label(3), "3 matched files");
+    }
+
+    #[test]
+    fn a_baseline_that_failed_silently_says_so() {
+        let plan = labelled_plan("go test", "go", &["test"], Path::new("."));
+        let msg = baseline_failure(&plan, MutantStatus::Killed, "", 120, "").to_string();
+        assert_eq!(
+            msg,
+            "baseline tests failed before mutating (go test):\n(the tests failed without printing anything)"
+        );
+        let msg = baseline_failure(&plan, MutantStatus::Killed, "boom\n", 120, "").to_string();
+        assert_eq!(
+            msg,
+            "baseline tests failed before mutating (go test):\nboom"
+        );
+    }
+
+    #[test]
+    fn pytest_collection_error_gives_the_syntax_error_and_a_repo_path() {
+        let out = "\
+============================= test session starts ==============================
+rootdir: /tmp/.tmpAb12/work
+collected 0 items / 1 error
+
+==================================== ERRORS ====================================
+____________________ ERROR collecting tests/test_core.py _____________________
+/usr/lib/python3/site-packages/_pytest/python.py:498: in importtestmodule
+    mod = import_path(
+E     File \"/tmp/.tmpAb12/work/tests/test_core.py\", line 4
+E       def test_x(:
+E                  ^
+E   SyntaxError: '(' was never closed
+=========================== short test summary info ============================
+ERROR tests/test_core.py
+";
+        assert_eq!(
+            pytest_collection_error(out),
+            (
+                Some("tests/test_core.py".to_string()),
+                Some("SyntaxError: '(' was never closed (tests/test_core.py:4)".to_string())
+            )
+        );
+        // Without a `rootdir:` line the header's path places the copy; another file under it
+        // is left without a location rather than shown as a temp path.
+        let other = "\
+____________________ ERROR collecting tests/test_core.py _____________________
+E     File \"/tmp/.tmpAb12/work/src/core.py\", line 9
+E       return (
+E   SyntaxError: '(' was never closed
+";
+        assert_eq!(
+            pytest_collection_error(other).1.as_deref(),
+            Some("SyntaxError: '(' was never closed")
+        );
+        // With `rootdir:` another file under the copy gets its repo path too.
+        let rooted = format!("rootdir: /tmp/.tmpAb12/work\n{other}");
+        assert_eq!(
+            pytest_collection_error(&rooted).1.as_deref(),
+            Some("SyntaxError: '(' was never closed (src/core.py:9)")
+        );
+        let own = other.replace("src/core.py", "tests/test_core.py");
+        assert_eq!(
+            pytest_collection_error(&own).1.as_deref(),
+            Some("SyntaxError: '(' was never closed (tests/test_core.py:9)")
         );
     }
 

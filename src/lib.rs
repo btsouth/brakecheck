@@ -228,7 +228,7 @@ fn scope_from_explicit_files(repo_dir: &Path, files: &[String]) -> Result<DiffSc
     let label = if files.len() == 1 {
         format!("file: {}", files[0])
     } else {
-        format!("{} explicit file(s)", files.len())
+        format!("{} explicit files", files.len())
     };
     Ok(DiffScope {
         label,
@@ -1780,6 +1780,15 @@ fn worker_plans_on_copies(
     Ok(plans)
 }
 
+static TESTS_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `run_pipeline` got as far as running tests in this process. When it then returns an
+/// error, the run itself failed (a failing baseline, a suite that broke itself); an error before
+/// that is a bad range, a bad `--only` key, a held lock or the like.
+pub fn tests_were_started() -> bool {
+    TESTS_STARTED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
     let t0 = Instant::now();
     schemata::recover_before_run(&opts.repo_dir)?;
@@ -1952,8 +1961,13 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         scope_warnings.push(w);
     } else if path_filtered > 0 {
         eprintln!(
-            "brakecheck: note: --include/--exclude skipped {path_filtered} of {} changed file(s)",
-            scope.changed_lines.len()
+            "brakecheck: note: --include/--exclude skipped {path_filtered} of {} changed {}",
+            scope.changed_lines.len(),
+            if scope.changed_lines.len() == 1 {
+                "file"
+            } else {
+                "files"
+            }
         );
     }
 
@@ -2166,6 +2180,8 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         }
     }
 
+    // From here on tests run. An error before this point is about the options or the repo.
+    TESTS_STARTED.store(true, std::sync::atomic::Ordering::SeqCst);
     let groups = runner::partition_mutant_groups(&work_dir, &selected, &opts.cmds);
     let mut all_outcomes = not_run_outcomes;
     let mut runner_labels = Vec::new();
@@ -2368,12 +2384,12 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                 let search_at_once = search_copy_dirs.len() + 1;
                 if search_at_once > 1 {
                     eprintln!(
-                        "brakecheck: note: the tests fail with all {} mutants compiled in and pass without them; searching for the mutant(s) that break the build or the suite, {search_at_once} test runs at a time",
+                        "brakecheck: note: the tests fail with all {} mutants compiled in and pass without them; searching for the mutants that break the build or the suite, {search_at_once} test runs at a time",
                         group_mutants.len()
                     );
                 } else {
                     eprintln!(
-                        "brakecheck: note: the tests fail with all {} mutants compiled in and pass without them; searching for the mutant(s) that break the build or the suite, one test run at a time",
+                        "brakecheck: note: the tests fail with all {} mutants compiled in and pass without them; searching for the mutants that break the build or the suite, one test run at a time",
                         group_mutants.len()
                     );
                 }
@@ -2529,11 +2545,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
 
     all_outcomes.sort_by_key(|o| (o.impact, o.id));
     dedup_warnings(&mut all_warnings);
-    let runner_label = if runner_labels.is_empty() {
-        "none".to_string()
-    } else {
-        runner_labels.join(" + ")
-    };
+    let runner_label = join_runner_labels(&runner_labels);
 
     let has_unviable = all_outcomes
         .iter()
@@ -2577,6 +2589,22 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         dry_run: false,
         cache_hit: false,
     }))
+}
+
+/// The runner labels of a run's groups, each named once: groups that ran the same command
+/// (common with `--in-place`) used to repeat it (`vitest related (1 file) + vitest related (1 file)`).
+fn join_runner_labels(labels: &[String]) -> String {
+    let mut unique: Vec<&str> = Vec::new();
+    for l in labels {
+        if !unique.contains(&l.as_str()) {
+            unique.push(l);
+        }
+    }
+    if unique.is_empty() {
+        "none".to_string()
+    } else {
+        unique.join(" + ")
+    }
 }
 
 #[cfg(test)]
@@ -2642,6 +2670,66 @@ mod tests {
                 "real\n"
             );
         }
+    }
+
+    /// A cache entry written by 0.7.1 (same format) gives the 0.8.0 report shape: its not-run
+    /// row moves to `not_run` and leaves the counts.
+    #[test]
+    fn a_cache_entry_from_0_7_1_gives_the_new_report_shape() {
+        let raw = r##"{"runner":"sh check.sh","baseline_ms":12,"warnings":["1 mutant(s) in venv/pkg/calc.py were not run"],"workers":1,"outcomes":[
+            {"id":1,"key":"aaaa0001","file":"app.py","line":2,"column":5,"kind":"guard-delete","impact":"critical","original":"if x < 0: return 0","replacement":"# guard deleted","hint":"Add a test.","status":"killed","duration_ms":3,"covered":true,"nearest_test":null},
+            {"id":2,"key":"aaaa0002","file":"venv/pkg/calc.py","line":2,"column":5,"kind":"guard-delete","impact":"critical","original":"if x < 0: return 0","replacement":"# guard deleted","hint":"Add a test.","status":"survived","duration_ms":0,"covered":false,"nearest_test":null,"ran":false}
+        ]}"##;
+        let entry: CachedRun = serde_json::from_str(raw).unwrap();
+        let report = RunReport::build(ReportInput {
+            repo: "demo".into(),
+            diff_range: "main...HEAD".into(),
+            runner: entry.runner,
+            source_files: 2,
+            test_files: 0,
+            benchmark_files_skipped: 0,
+            tests_audited: 0,
+            total_candidates: 2,
+            accepted_count: 0,
+            selection: None,
+            outcomes: entry.outcomes,
+            hollow_findings: Vec::new(),
+            warnings: entry.warnings,
+            baseline_ms: entry.baseline_ms,
+            total_ms: 0,
+            workers: entry.workers.unwrap_or(1),
+            fail_under: None,
+            fail_on_hollow: false,
+            dry_run: false,
+            cache_hit: true,
+        });
+        let v = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            (v["tested"].as_u64(), v["killed"].as_u64()),
+            (Some(1), Some(1))
+        );
+        assert_eq!(v["score_pct"].as_f64(), Some(100.0), "{v}");
+        assert_eq!(v["survivors"], serde_json::json!([]), "{v}");
+        assert_eq!(v["not_run_count"], 1, "{v}");
+        assert_eq!(v["not_run"][0]["key"], "aaaa0002", "{v}");
+        assert_eq!(v["not_run"][0]["status"], "not_run", "{v}");
+    }
+
+    #[test]
+    fn a_runner_label_shared_by_several_groups_is_named_once() {
+        let labels = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(join_runner_labels(&[]), "none");
+        assert_eq!(
+            join_runner_labels(&labels(&[
+                "vitest related (1 file)",
+                "vitest related (1 file)"
+            ])),
+            "vitest related (1 file)"
+        );
+        assert_eq!(
+            join_runner_labels(&labels(&["go test", "cargo test", "go test"])),
+            "go test + cargo test"
+        );
     }
 
     #[test]
