@@ -366,6 +366,63 @@ impl std::fmt::Display for BaselineFailed {
 
 impl std::error::Error for BaselineFailed {}
 
+/// The error for a baseline run without any mutant that did not pass: `BaselineTimeout` for a
+/// timeout, otherwise `BaselineFailed` naming the first failing test and the end of the output.
+/// `note` (when not empty) is added as the last line.
+pub fn baseline_failure(
+    plan: &ExecPlan,
+    status: MutantStatus,
+    out: &str,
+    baseline_timeout_secs: u64,
+    note: &str,
+) -> anyhow::Error {
+    if status == MutantStatus::Timeout {
+        return BaselineTimeout::new(baseline_timeout_secs, plan.label()).into();
+    }
+    let tail: String = out
+        .chars()
+        .rev()
+        .take(1600)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    let deno_hint = if plan.label().starts_with("deno")
+        && (tail.contains("Requires env access") || tail.contains("NotCapable"))
+    {
+        "\nhint: Deno needs env permission to read __BC_M; pass `--allow-env=__BC_M,__BC_PROBE` in your deno test task or --cmd"
+    } else {
+        ""
+    };
+    let details = match parse_failure_details(out) {
+        (None, _) => pytest_collection_error(out),
+        found => found,
+    };
+    let first_failure = match details {
+        (Some(test), line) if status == MutantStatus::Killed => match line {
+            Some(line) => format!("first failure: {test}: {line}\n"),
+            None => format!("first failure: {test}\n"),
+        },
+        _ => String::new(),
+    };
+    let note = if note.is_empty() {
+        String::new()
+    } else {
+        format!("\n{note}")
+    };
+    BaselineFailed {
+        message: format!(
+            "baseline tests failed before mutating ({}):\n{first_failure}{}{deno_hint}{note}",
+            plan.label(),
+            tail.trim()
+        ),
+        vite_denied_id: output_has_vite_denied_id(out),
+        missing_python_module: out.contains("ModuleNotFoundError")
+            || out.contains("No module named"),
+    }
+    .into()
+}
+
 /// Vite's refusal to serve a file outside `server.fs.allow`.
 fn output_has_vite_denied_id(out: &str) -> bool {
     out.lines()
@@ -3233,43 +3290,13 @@ pub fn run_mutants(
     }
 
     if base_status != MutantStatus::Survived {
-        let tail: String = base_out
-            .chars()
-            .rev()
-            .take(1600)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        let deno_hint = if plan.label().starts_with("deno")
-            && (tail.contains("Requires env access") || tail.contains("NotCapable"))
-        {
-            "\nhint: Deno needs env permission to read __BC_M; pass `--allow-env=__BC_M,__BC_PROBE` in your deno test task or --cmd"
-        } else {
-            ""
-        };
-        let details = match parse_failure_details(&base_out) {
-            (None, _) => pytest_collection_error(&base_out),
-            found => found,
-        };
-        let first_failure = match details {
-            (Some(test), line) if base_status == MutantStatus::Killed => match line {
-                Some(line) => format!("first failure: {test}: {line}\n"),
-                None => format!("first failure: {test}\n"),
-            },
-            _ => String::new(),
-        };
-        return Err(BaselineFailed {
-            message: format!(
-                "baseline tests failed before mutating ({}):\n{first_failure}{}{deno_hint}",
-                plan.label(),
-                tail.trim()
-            ),
-            vite_denied_id: output_has_vite_denied_id(&base_out),
-            missing_python_module: base_out.contains("ModuleNotFoundError")
-                || base_out.contains("No module named"),
-        }
-        .into());
+        return Err(baseline_failure(
+            plan,
+            base_status,
+            &base_out,
+            baseline_timeout_secs,
+            "",
+        ));
     }
 
     let reached_ids = probe_path.map(read_probe_reached_ids).unwrap_or_default();

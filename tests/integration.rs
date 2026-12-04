@@ -4206,6 +4206,78 @@ fn the_search_for_unviable_mutants_is_announced_and_reported() {
     );
 }
 
+/// The suite passes only on its second run: the clean run that decides whether to search for
+/// mutants that break the build. Every later run fails without any mutant too, so every mutant
+/// was blamed for a broken baseline. v0.6.0 reported them all unviable and exited 0.
+#[test]
+fn a_baseline_that_fails_again_after_blaming_every_mutant_is_a_baseline_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join("app.py"),
+        "def f(x):\n    if x < 0:\n        return 0\n    return x\n",
+    )
+    .unwrap();
+    let counter = state.path().join("runs");
+    let cmd = format!(
+        "{} -c \"import os, sys; p = sys.argv[1]; n = int(open(p).read()) + 1 if os.path.exists(p) else 1; open(p, 'w').write(str(n)); print('run', n); sys.exit(0 if n == 2 else 1)\" {}",
+        py_bin(),
+        counter.display()
+    );
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args(["-C", root.to_str().unwrap(), "--files", "app.py"])
+        .args(["--no-cache", "--no-hollow", "-j", "1", "--format", "json"])
+        .args(["--cmd", &cmd])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr: {stderr}");
+    assert!(
+        stderr.contains("baseline tests failed before mutating") && stderr.contains("flaky"),
+        "stderr: {stderr}"
+    );
+    assert!(out.stdout.is_empty(), "no report for a failing baseline");
+}
+
+/// The other side: the tests pass without mutants and fail with any of them compiled in. Every
+/// mutant is unviable, the run keeps v0.6.0's exit code and report, and says once that nothing
+/// could be tested.
+#[test]
+fn every_mutant_unviable_on_a_passing_baseline_keeps_the_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join("app.py"),
+        "def f(x):\n    if x < 0:\n        return 0\n    return x\n",
+    )
+    .unwrap();
+    let cmd = format!(
+        "{} -c \"import sys; sys.exit(1 if '__BC_M' in open('app.py').read() else 0)\"",
+        py_bin()
+    );
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args(["-C", root.to_str().unwrap(), "--files", "app.py"])
+        .args(["--no-cache", "--no-hollow", "-j", "1", "--no-color"])
+        .args(["--cmd", &cmd])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        !stderr.contains("baseline tests failed"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(
+        stdout.matches("no mutations were verified").count(),
+        1,
+        "stdout: {stdout}"
+    );
+}
+
 #[test]
 fn a_failed_test_that_leaves_something_behind_stops_the_run() {
     // The check takes a lock directory next to itself and only removes it when every assert

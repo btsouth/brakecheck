@@ -1980,6 +1980,27 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                     &mut viable,
                     &mut search_runs,
                 )?;
+                // Every mutant was blamed. That is only true if the tests still pass with none
+                // compiled in: a suite that passed the clean run above by luck (a flaky or
+                // stateful baseline) fails every step of the search whatever the mutants are.
+                if viable.is_empty()
+                    && let Ok(ref p) = clean_plan
+                {
+                    let (st, _, out) = runner::execute_plan(
+                        p,
+                        None,
+                        Duration::from_secs(opts.baseline_timeout_secs.max(5)),
+                    );
+                    if st != MutantStatus::Survived {
+                        return Err(runner::baseline_failure(
+                            p,
+                            st,
+                            &out,
+                            opts.baseline_timeout_secs,
+                            "They passed once without mutants earlier in this run and fail again now, so the failures in the search for mutants that break the build were not the mutants' doing: a test is flaky or depends on what ran before it.",
+                        ));
+                    }
+                }
                 all_warnings.push(if unviable.is_empty() {
                     format!(
                         "the tests failed once with all {} mutants compiled in and switched off, then passed when run again: the suite is flaky here, so treat this run's kills with care.",
