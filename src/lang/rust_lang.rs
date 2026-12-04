@@ -391,7 +391,7 @@ pub fn collect_mutants(
                             replacement: repl.clone(),
                             display_replacement: format!("return {repl}"),
                             hint: format!(
-                                "Assert the return value at {}:{} — replacing `{}` with `{repl}` kept tests green.",
+                                "Assert the return value at {}:{}; replacing `{}` with `{repl}` kept tests green.",
                                 rel_path,
                                 line,
                                 clean_snippet(expr_txt, 48)
@@ -517,7 +517,7 @@ pub fn collect_mutants(
                     replacement: repl.clone(),
                     display_replacement: repl.clone(),
                     hint: format!(
-                        "Assert the tail return value at {}:{} — replacing `{}` with `{repl}` kept tests green.",
+                        "Assert the tail return value at {}:{}; replacing `{}` with `{repl}` kept tests green.",
                         rel_path,
                         node_line(tail),
                         clean_snippet(expr_txt, 48)

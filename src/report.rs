@@ -199,6 +199,11 @@ impl RunReport {
     }
 }
 
+/// Severity labels are three or four letters (`MED`, `HIGH`); pad them so rows line up.
+fn pad_label(label: &str) -> String {
+    format!("{label:<4}")
+}
+
 fn c_bold(s: &str, color: bool) -> String {
     if color {
         s.bold().to_string()
@@ -280,7 +285,7 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
 
     if report.dry_run {
         out.push_str(&format!(
-            "  {}    {} AST candidates -> {} selected (dry-run: no files modified, no tests executed)\n",
+            "  {}    {} candidates -> {} selected (dry-run: no files modified, no tests executed)\n",
             c_dim("ast", color),
             report.total_candidates,
             report.survivors.len()
@@ -301,10 +306,10 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
             };
             for s in &report.survivors[..limit] {
                 let sev = match s.impact {
-                    Impact::Critical => c_red_bold(s.impact.label(), color),
-                    Impact::High => c_yellow_bold(s.impact.label(), color),
-                    Impact::Medium => c_cyan(s.impact.label(), color),
-                    Impact::Low => s.impact.label().to_string(),
+                    Impact::Critical => c_red_bold(&pad_label(s.impact.label()), color),
+                    Impact::High => c_yellow_bold(&pad_label(s.impact.label()), color),
+                    Impact::Medium => c_cyan(&pad_label(s.impact.label()), color),
+                    Impact::Low => pad_label(s.impact.label()),
                 };
                 let key_tag = if s.key.is_empty() {
                     String::new()
@@ -326,7 +331,7 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
         }
     } else {
         out.push_str(&format!(
-            "  {}    {} AST candidates -> {} tested ({})\n",
+            "  {}    {} candidates -> {} tested ({})\n",
             c_dim("ast", color),
             report.total_candidates,
             report.tested,
@@ -334,8 +339,13 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
         ));
         push_sample_line(&mut out, report, color);
         let cache_note = if report.cache_hit { ", cached" } else { "" };
+        let worker_word = if report.workers == 1 {
+            "worker"
+        } else {
+            "workers"
+        };
         out.push_str(&format!(
-            "  {}    {:.2}s total (baseline {}ms, {} workers{cache_note})\n",
+            "  {}   {:.2}s total (baseline {}ms, {} {worker_word}{cache_note})\n",
             c_dim("time", color),
             report.total_ms as f64 / 1000.0,
             report.baseline_ms,
@@ -424,10 +434,10 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
             };
             for s in &report.survivors[..limit] {
                 let sev = match s.impact {
-                    Impact::Critical => c_red_bold(s.impact.label(), color),
-                    Impact::High => c_yellow_bold(s.impact.label(), color),
-                    Impact::Medium => c_cyan(s.impact.label(), color),
-                    Impact::Low => s.impact.label().to_string(),
+                    Impact::Critical => c_red_bold(&pad_label(s.impact.label()), color),
+                    Impact::High => c_yellow_bold(&pad_label(s.impact.label()), color),
+                    Impact::Medium => c_cyan(&pad_label(s.impact.label()), color),
+                    Impact::Low => pad_label(s.impact.label()),
                 };
                 let cov_tag = match s.covered {
                     Some(false) => format!(" {}", c_red("[not covered]", color)),
@@ -497,9 +507,9 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
         ));
         for h in &report.hollow_findings {
             let sev = match h.severity {
-                FindingSeverity::High => c_red_bold(h.severity.label(), color),
-                FindingSeverity::Medium => c_yellow_bold(h.severity.label(), color),
-                FindingSeverity::Low => c_dim(h.severity.label(), color),
+                FindingSeverity::High => c_red_bold(&pad_label(h.severity.label()), color),
+                FindingSeverity::Medium => c_yellow_bold(&pad_label(h.severity.label()), color),
+                FindingSeverity::Low => c_dim(&pad_label(h.severity.label()), color),
             };
             out.push_str(&format!(
                 "  {}  {:<18} {}:{} \"{}\"\n        {}\n",
@@ -867,9 +877,9 @@ pub fn render_audit_terminal(report: &AuditReport, show_all: bool, color: bool) 
         };
         for h in &report.findings[..limit] {
             let sev = match h.severity {
-                FindingSeverity::High => c_red_bold(h.severity.label(), color),
-                FindingSeverity::Medium => c_yellow_bold(h.severity.label(), color),
-                FindingSeverity::Low => c_dim(h.severity.label(), color),
+                FindingSeverity::High => c_red_bold(&pad_label(h.severity.label()), color),
+                FindingSeverity::Medium => c_yellow_bold(&pad_label(h.severity.label()), color),
+                FindingSeverity::Low => c_dim(&pad_label(h.severity.label()), color),
             };
             out.push_str(&format!(
                 "  {}  {:<22} {}:{} \"{}\"\n        {}\n",
@@ -1179,6 +1189,87 @@ mod tests {
         );
         assert!(!render_terminal(&r, false, false).contains("sample"));
         assert!(!render_markdown(&r).contains("Sample:"));
+    }
+
+    #[test]
+    fn terminal_rows_line_up_and_read_plainly() {
+        let mut med = outcome(2, MutantStatus::Survived);
+        med.impact = Impact::Medium;
+        let mut high = outcome(3, MutantStatus::Survived);
+        high.impact = Impact::High;
+        let r = build(
+            vec![outcome(1, MutantStatus::Killed), med, high],
+            false,
+            None,
+            None,
+        );
+        let text = render_terminal(&r, false, false);
+        assert!(
+            text.contains("  ast    9 candidates -> 3 tested ("),
+            "{text}"
+        );
+        assert!(!text.contains("AST"), "{text}");
+        assert!(
+            text.contains("  time   0.00s total (baseline 0ms, 1 worker)"),
+            "{text}"
+        );
+        let col = |label: &str| {
+            let row = text
+                .lines()
+                .find(|l| l.trim_start().starts_with(label))
+                .unwrap_or_else(|| panic!("no {label} row: {text}"));
+            row.find("guard-delete").unwrap()
+        };
+        assert_eq!(col("MED "), col("HIGH"), "{text}");
+
+        let mut two = build(vec![outcome(1, MutantStatus::Killed)], false, None, None);
+        two.workers = 2;
+        assert!(render_terminal(&two, false, false).contains(", 2 workers)"));
+    }
+
+    /// Hints are read in terminals and CI logs that may not render typographic dashes.
+    #[test]
+    fn mutant_hints_use_plain_punctuation() {
+        use crate::lang::collect_mutants;
+        use crate::mutant::LanguageId;
+        let sources = [
+            (
+                "a.ts",
+                LanguageId::TypeScript,
+                "export function f(x: number) {\n  save(x);\n  if (x > 1) { return 2; }\n  return x + 1;\n}\nexport const g = (y: number) => y * 2;\n",
+            ),
+            (
+                "a.py",
+                LanguageId::Python,
+                "def f(x):\n    save(x)\n    if x > 1:\n        return 2\n    return x + 1\n",
+            ),
+            (
+                "a.rs",
+                LanguageId::Rust,
+                "pub fn f(x: i32) -> i32 {\n    save(x);\n    if x > 1 { return 2; }\n    x + 1\n}\n",
+            ),
+            (
+                "a.go",
+                LanguageId::Go,
+                "package a\n\nfunc F(x int) int {\n\tsave(x)\n\tif x > 1 {\n\t\treturn 2\n\t}\n\treturn x + 1\n}\n",
+            ),
+        ];
+        for (path, lang, src) in sources {
+            let lines = (1..=src.lines().count()).collect();
+            let mutants = collect_mutants(path, lang, src, &lines).unwrap();
+            assert!(
+                lang == LanguageId::Go
+                    || mutants.iter().any(|m| m.kind == MutantKind::ReturnCorrupt),
+                "{path}: {mutants:?}"
+            );
+            assert!(
+                mutants.iter().any(|m| m.kind == MutantKind::CallDelete),
+                "{path}: {mutants:?}"
+            );
+            for m in mutants {
+                assert!(!m.hint.contains('\u{2014}'), "{path}: {}", m.hint);
+            }
+        }
     }
 
     #[test]
