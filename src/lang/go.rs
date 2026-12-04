@@ -310,7 +310,73 @@ pub fn collect_mutants(
     }
 
     walk(tree.root_node(), rel_path, source, changed_lines, &mut out);
+    if imports_prometheus(tree.root_node(), source) {
+        for m in out.iter_mut().filter(|m| m.kind == MutantKind::CallDelete) {
+            // The statement and its call share a span, so this finds the call itself.
+            let node = tree
+                .root_node()
+                .descendant_for_byte_range(m.start_byte, m.end_byte);
+            let call = match node {
+                Some(n) if n.kind() == "expression_statement" => n.named_child(0),
+                other => other,
+            };
+            if call.is_some_and(|c| is_prometheus_update(c, source)) {
+                m.impact = Impact::Low;
+            }
+        }
+    }
     Ok(out)
+}
+
+/// True when the file imports a package whose path contains `/prometheus`
+/// (`github.com/prometheus/client_golang/prometheus` and its subpackages).
+fn imports_prometheus(root: Node<'_>, source: &str) -> bool {
+    let mut cursor = root.walk();
+    root.named_children(&mut cursor)
+        .filter(|n| n.kind() == "import_declaration")
+        .any(|decl| node_text(decl, source).contains("/prometheus"))
+}
+
+/// A Prometheus metric update used as a statement: `x.Inc()`, `x.Observe(v)`, or any call
+/// chained on `.WithLabelValues(...)`. Only meaningful in a file that imports Prometheus: a bare
+/// `.Inc()` elsewhere can be real logic (an atomic counter).
+fn is_prometheus_update(call: Node<'_>, source: &str) -> bool {
+    if call.kind() != "call_expression" {
+        return false;
+    }
+    let Some(func) = call
+        .child_by_field_name("function")
+        .filter(|f| f.kind() == "selector_expression")
+    else {
+        return false;
+    };
+    let method = func
+        .child_by_field_name("field")
+        .map(|f| node_text(f, source))
+        .unwrap_or("");
+    let no_args = call
+        .child_by_field_name("arguments")
+        .is_some_and(|a| a.named_child_count() == 0);
+    if (method == "Inc" && no_args) || method == "Observe" {
+        return true;
+    }
+    let mut operand = func.child_by_field_name("operand");
+    while let Some(op) = operand {
+        operand = match op.kind() {
+            "call_expression" => {
+                let f = op.child_by_field_name("function");
+                if f.and_then(|f| f.child_by_field_name("field"))
+                    .is_some_and(|n| node_text(n, source) == "WithLabelValues")
+                {
+                    return true;
+                }
+                f
+            }
+            "selector_expression" => op.child_by_field_name("operand"),
+            _ => None,
+        };
+    }
+    false
 }
 
 /// A literal operand whose value is known without running anything.
@@ -923,6 +989,65 @@ func Work(db *DB, rows *Rows, zw *gzip.Writer, names []string) {
         assert_eq!(imp("s.logger.Infof"), Impact::Low);
         assert_eq!(imp("closeAccount(db)"), Impact::Critical);
         assert_eq!(imp("db.Save(names)"), Impact::Critical);
+    }
+
+    #[test]
+    fn prometheus_updates_rank_low_only_in_a_file_that_imports_prometheus() {
+        let with_import = r#"package demo
+
+import (
+	"sync/atomic"
+
+	"github.com/prometheus/client_golang/prometheus"
+)
+
+func Serve(code string, secs float64, n *atomic.Int64) {
+	requestsTotal.Inc()
+	latency.Observe(secs)
+	requests.WithLabelValues(code).Add(2)
+	s.metrics.reqs.WithLabelValues(code, "x").Inc()
+	n.Add(1)
+	gauge.Set(secs)
+	counter.Inc(3)
+	db.Save(code)
+}
+"#;
+        let lines: BTreeSet<usize> = (1..=20).collect();
+        let m = collect_mutants("demo.go", with_import, &lines).unwrap();
+        let imp = |m: &[Mutant], needle: &str| {
+            m.iter()
+                .find(|x| x.kind == MutantKind::CallDelete && x.original.contains(needle))
+                .unwrap_or_else(|| panic!("no call-delete for {needle}"))
+                .impact
+        };
+        assert_eq!(imp(&m, "requestsTotal.Inc()"), Impact::Low);
+        assert_eq!(imp(&m, "latency.Observe(secs)"), Impact::Low);
+        assert_eq!(
+            imp(&m, "requests.WithLabelValues(code).Add(2)"),
+            Impact::Low
+        );
+        assert_eq!(
+            imp(&m, "reqs.WithLabelValues(code, \"x\").Inc()"),
+            Impact::Low
+        );
+        // Other updates keep their rank, and so does an `Inc` that takes arguments.
+        assert_eq!(imp(&m, "n.Add(1)"), Impact::Critical);
+        assert_eq!(imp(&m, "gauge.Set(secs)"), Impact::Critical);
+        assert_eq!(imp(&m, "counter.Inc(3)"), Impact::Critical);
+        assert_eq!(imp(&m, "db.Save(code)"), Impact::Critical);
+
+        // Without a Prometheus import a bare `.Inc()` is real logic (an atomic counter).
+        let plain =
+            with_import.replace("\t\"github.com/prometheus/client_golang/prometheus\"\n", "");
+        assert!(!plain.contains("prometheus"));
+        let m = collect_mutants("demo.go", &plain, &lines).unwrap();
+        for needle in [
+            "requestsTotal.Inc()",
+            "latency.Observe(secs)",
+            "requests.WithLabelValues(code).Add(2)",
+        ] {
+            assert_eq!(imp(&m, needle), Impact::Critical, "{needle}");
+        }
     }
 
     #[test]
