@@ -12,7 +12,10 @@ pub mod schemata;
 
 use crate::config::{AcceptedSurvivorsFile, FileConfig, RunOptions};
 use crate::git::{DiffScope, is_test_file, resolve_diff};
-use crate::hollow::{AuditReport, FindingSeverity, HollowFinding};
+use crate::hollow::{
+    AcceptedHollowFinding, AuditReport, FindingSeverity, HollowFinding, apply_finding_accepts,
+    assign_finding_keys,
+};
 use crate::mutant::{LanguageId, Mutant, MutantOutcome, MutantStatus, select_mutants_with_summary};
 use crate::report::{ReportInput, RunReport};
 use anyhow::{Context, Result};
@@ -414,6 +417,120 @@ pub fn run_whole_repo_audit(opts: &WholeRepoAuditOptions) -> Result<AuditReport>
     let start_dir = std::fs::canonicalize(&opts.dir).unwrap_or_else(|_| opts.dir.clone());
     let repo_root = git::find_repo_root(&start_dir).unwrap_or_else(|_| start_dir.clone());
     schemata::recover_before_run(&repo_root)?;
+    let collected = collect_whole_repo_findings(opts, &start_dir, &repo_root)?;
+    let CollectedAudit {
+        files_scanned,
+        tests_scanned,
+        test_lines,
+        findings,
+        effective_filters,
+    } = collected;
+
+    let accept_file = AcceptedSurvivorsFile::load(&repo_root)?;
+    let split = apply_finding_accepts(findings, &accept_file.accept_finding);
+    let findings = split.kept;
+    let accepted_findings = split.accepted;
+    // An entry may point outside a path filter, so only an unfiltered audit reports unused ones.
+    let unused_accepts = if effective_filters.is_empty() {
+        split.unused
+    } else {
+        Vec::new()
+    };
+
+    let mut high_count = 0usize;
+    let mut medium_count = 0usize;
+    let mut low_count = 0usize;
+    let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
+    for f in &findings {
+        match f.severity {
+            FindingSeverity::High => high_count += 1,
+            FindingSeverity::Medium => medium_count += 1,
+            FindingSeverity::Low => low_count += 1,
+        }
+        *by_kind.entry(f.kind.as_str().to_string()).or_default() += 1;
+    }
+
+    let penalty = (high_count as f64) + (medium_count as f64) * 0.5;
+    let health_score_pct = if tests_scanned == 0 && high_count == 0 && medium_count == 0 {
+        100.0
+    } else {
+        let denom = (tests_scanned as f64).max(penalty).max(1.0);
+        (((denom - penalty) / denom * 100.0).clamp(0.0, 100.0) * 10.0).round() / 10.0
+    };
+
+    let hollow_ok = !opts.fail_on_hollow || high_count == 0;
+    let score_ok = opts
+        .fail_under
+        .map(|min| health_score_pct >= min)
+        .unwrap_or(true);
+
+    let repo_name = repo_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("repo")
+        .to_string();
+    let scope = if effective_filters.is_empty() {
+        "entire repo".to_string()
+    } else {
+        effective_filters.join(", ")
+    };
+
+    Ok(AuditReport {
+        repo: repo_name,
+        scope,
+        files_scanned,
+        tests_scanned,
+        test_lines,
+        total_ms: t0.elapsed().as_millis() as u64,
+        high_count,
+        medium_count,
+        low_count,
+        health_score_pct,
+        gate_passed: hollow_ok && score_ok,
+        fail_under: opts.fail_under,
+        by_kind,
+        findings,
+        accepted_count: accepted_findings.len(),
+        accepted_findings,
+        unused_accepts,
+    })
+}
+
+struct CollectedAudit {
+    files_scanned: usize,
+    tests_scanned: usize,
+    test_lines: usize,
+    /// Sorted and keyed; no accepts applied.
+    findings: Vec<HollowFinding>,
+    effective_filters: Vec<String>,
+}
+
+/// Find the acceptable finding with `key` in a whole-repo audit of `repo_root`, for
+/// `brakecheck accept --finding`. Runs no recovery and takes no lock, so a mutation run in
+/// progress is left alone.
+pub fn find_acceptable_finding(repo_root: &Path, key: &str) -> Result<Option<HollowFinding>> {
+    let k = key.trim().to_ascii_lowercase();
+    let opts = WholeRepoAuditOptions {
+        dir: repo_root.to_path_buf(),
+        paths: Vec::new(),
+        fail_on_hollow: false,
+        fail_under: None,
+        include_suppressions: false,
+    };
+    let collected = collect_whole_repo_findings(&opts, repo_root, repo_root)?;
+    Ok(collected
+        .findings
+        .into_iter()
+        .find(|f| f.kind.is_acceptable() && f.key.as_deref() == Some(k.as_str())))
+}
+
+fn collect_whole_repo_findings(
+    opts: &WholeRepoAuditOptions,
+    start_dir: &Path,
+    repo_root: &Path,
+) -> Result<CollectedAudit> {
+    let start_dir = start_dir.to_path_buf();
+    let repo_root = repo_root.to_path_buf();
     let fc = FileConfig::load(&repo_root).unwrap_or_default();
 
     let explicit_filters = !opts.paths.is_empty();
@@ -518,64 +635,25 @@ pub fn run_whole_repo_audit(opts: &WholeRepoAuditOptions) -> Result<AuditReport>
             .then(a.file.cmp(&b.file))
             .then(a.line.cmp(&b.line))
     });
+    assign_finding_keys(&mut findings);
 
-    let mut high_count = 0usize;
-    let mut medium_count = 0usize;
-    let mut low_count = 0usize;
-    let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
-    for f in &findings {
-        match f.severity {
-            FindingSeverity::High => high_count += 1,
-            FindingSeverity::Medium => medium_count += 1,
-            FindingSeverity::Low => low_count += 1,
-        }
-        *by_kind.entry(f.kind.as_str().to_string()).or_default() += 1;
-    }
-
-    let penalty = (high_count as f64) + (medium_count as f64) * 0.5;
-    let health_score_pct = if tests_scanned == 0 && high_count == 0 && medium_count == 0 {
-        100.0
-    } else {
-        let denom = (tests_scanned as f64).max(penalty).max(1.0);
-        (((denom - penalty) / denom * 100.0).clamp(0.0, 100.0) * 10.0).round() / 10.0
-    };
-
-    let hollow_ok = !opts.fail_on_hollow || high_count == 0;
-    let score_ok = opts
-        .fail_under
-        .map(|min| health_score_pct >= min)
-        .unwrap_or(true);
-
-    let repo_name = repo_root
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("repo")
-        .to_string();
-    let scope = if effective_filters.is_empty() {
-        "entire repo".to_string()
-    } else {
-        effective_filters.join(", ")
-    };
-
-    Ok(AuditReport {
-        repo: repo_name,
-        scope,
+    Ok(CollectedAudit {
         files_scanned,
         tests_scanned,
         test_lines,
-        total_ms: t0.elapsed().as_millis() as u64,
-        high_count,
-        medium_count,
-        low_count,
-        health_score_pct,
-        gate_passed: hollow_ok && score_ok,
-        fail_under: opts.fail_under,
-        by_kind,
         findings,
+        effective_filters,
     })
 }
 
-pub fn run_static_audit_only(repo_dir: &Path, range: Option<&str>) -> Result<Vec<HollowFinding>> {
+/// Findings of the diff audit without `all`/`paths` (MCP `audit_tests`), with accepts applied.
+#[derive(Debug, Clone, Default)]
+pub struct StaticAuditResult {
+    pub findings: Vec<HollowFinding>,
+    pub accepted_findings: Vec<AcceptedHollowFinding>,
+}
+
+pub fn run_static_audit_only(repo_dir: &Path, range: Option<&str>) -> Result<StaticAuditResult> {
     let repo_root = git::find_repo_root(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
     schemata::recover_before_run(&repo_root)?;
     let fc = FileConfig::load(&repo_root).unwrap_or_default();
@@ -608,7 +686,13 @@ pub fn run_static_audit_only(repo_dir: &Path, range: Option<&str>) -> Result<Vec
             .then(a.file.cmp(&b.file))
             .then(a.line.cmp(&b.line))
     });
-    Ok(findings)
+    assign_finding_keys(&mut findings);
+    let accept_file = AcceptedSurvivorsFile::load(&repo_root)?;
+    let split = apply_finding_accepts(findings, &accept_file.accept_finding);
+    Ok(StaticAuditResult {
+        findings: split.kept,
+        accepted_findings: split.accepted,
+    })
 }
 
 /// Best-effort discovery of the nearest matching test file for a given source file.
@@ -1977,13 +2061,18 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             .then(a.file.cmp(&b.file))
             .then(a.line.cmp(&b.line))
     });
+    assign_finding_keys(&mut hollow_findings);
+
+    let accepted_file = AcceptedSurvivorsFile::load(&opts.repo_dir)?;
+    let split = apply_finding_accepts(hollow_findings, &accepted_file.accept_finding);
+    let hollow_findings = split.kept;
+    let accepted_findings = split.accepted;
 
     // Assign stable keys before filtering `.brakecheck-accept.toml` so occurrence indices stay invariant.
     mutant::assign_stable_keys(&mut candidates);
 
     // Filter out explicitly accepted equivalent/intentional survivors from `.brakecheck-accept.toml`
     // unless the user specifically targeted them with `--only`.
-    let accepted_file = AcceptedSurvivorsFile::load(&opts.repo_dir)?;
     let mut accepted_count = 0usize;
     if opts.only.is_empty() && !accepted_file.accept.is_empty() {
         let before = candidates.len();
@@ -2018,6 +2107,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             selection,
             outcomes: preview_outcomes,
             hollow_findings,
+            accepted_findings,
             warnings: scope_warnings,
             baseline_ms: 0,
             total_ms: t0.elapsed().as_millis() as u64,
@@ -2049,6 +2139,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             selection,
             outcomes: Vec::new(),
             hollow_findings,
+            accepted_findings,
             warnings: scope_warnings,
             baseline_ms: 0,
             total_ms: t0.elapsed().as_millis() as u64,
@@ -2091,6 +2182,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             selection,
             outcomes: cached.outcomes,
             hollow_findings,
+            accepted_findings,
             warnings: cached.warnings,
             baseline_ms: cached.baseline_ms,
             total_ms: t0.elapsed().as_millis() as u64,
@@ -2580,6 +2672,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         selection,
         outcomes: all_outcomes,
         hollow_findings,
+        accepted_findings,
         warnings: all_warnings,
         baseline_ms: total_baseline_ms,
         total_ms: t0.elapsed().as_millis() as u64,
@@ -2694,6 +2787,7 @@ mod tests {
             selection: None,
             outcomes: entry.outcomes,
             hollow_findings: Vec::new(),
+            accepted_findings: Vec::new(),
             warnings: entry.warnings,
             baseline_ms: entry.baseline_ms,
             total_ms: 0,

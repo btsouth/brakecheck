@@ -1307,6 +1307,7 @@ pub fn audit_hollow_tests_with_ctx(
                     .unwrap_or("<test>");
                 if audit_skips && let Some(sev) = ignore_sev {
                     findings.push(HollowFinding {
+                        key: None,
                         file: rel_path.to_string(),
                         line: node_line(node),
                         test_name: name.to_string(),
@@ -1342,6 +1343,7 @@ pub fn audit_hollow_tests_with_ctx(
                         )
                     {
                         findings.push(HollowFinding {
+                            key: None,
                             file: rel_path.to_string(),
                             line: node_line(node),
                             test_name: name.to_string(),

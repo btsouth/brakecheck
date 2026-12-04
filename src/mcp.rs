@@ -239,10 +239,11 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String> {
                 })?;
                 Ok(crate::report::render_audit_json(&report))
             } else {
-                let findings = crate::run_static_audit_only(&repo_dir, range.as_deref())?;
+                let res = crate::run_static_audit_only(&repo_dir, range.as_deref())?;
                 Ok(serde_json::to_string_pretty(&json!({
-                    "findings_count": findings.len(),
-                    "findings": findings
+                    "findings_count": res.findings.len(),
+                    "findings": res.findings,
+                    "accepted_findings": res.accepted_findings
                 }))?)
             }
         }

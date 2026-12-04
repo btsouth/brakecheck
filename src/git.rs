@@ -320,6 +320,7 @@ fn audit_accept_file_diff(
         Ok(f) => f,
         Err(e) => {
             tampering_findings.push(HollowFinding {
+                key: None,
                 file: rel.to_string(),
                 line: 1,
                 test_name: rel.to_string(),
@@ -332,32 +333,29 @@ fn audit_accept_file_diff(
         }
     };
 
-    let old_keys: BTreeSet<String> = base_rev
+    let old_parsed = base_rev
         .and_then(|rev| read_git_blob(repo_dir, &format!("{rev}:{rel}")))
         .and_then(|raw| toml::from_str::<crate::config::AcceptedSurvivorsFile>(&raw).ok())
-        .map(|f| {
-            f.accept
-                .into_iter()
-                .map(|e| e.key.trim().to_ascii_lowercase())
-                .filter(|k| !k.is_empty())
-                .collect()
-        })
         .unwrap_or_default();
+    let norm = |k: &str| k.trim().to_ascii_lowercase();
+    let old_mutant_keys: BTreeSet<String> =
+        old_parsed.accept.iter().map(|e| norm(&e.key)).collect();
+    let old_finding_keys: BTreeSet<String> = old_parsed
+        .accept_finding
+        .iter()
+        .map(|e| norm(&e.key))
+        .collect();
 
     let mut seen_new = BTreeSet::new();
     for entry in &new_parsed.accept {
-        let k = entry.key.trim().to_ascii_lowercase();
-        if k.is_empty() || old_keys.contains(&k) || !seen_new.insert(k.clone()) {
+        let k = norm(&entry.key);
+        if k.is_empty() || old_mutant_keys.contains(&k) || !seen_new.insert(k.clone()) {
             continue;
         }
         let has_reason = !entry.reason.trim().is_empty();
-        let line_no = new_raw
-            .lines()
-            .enumerate()
-            .find(|(_, l)| l.to_ascii_lowercase().contains(&k))
-            .map(|(i, _)| i + 1)
-            .unwrap_or(1);
+        let line_no = accept_entry_line(&new_raw, "accept", &k);
         tampering_findings.push(HollowFinding {
+            key: None,
             file: rel.to_string(),
             line: line_no,
             test_name: format!("accept[{k}]"),
@@ -379,6 +377,71 @@ fn audit_accept_file_diff(
                 .to_string(),
         });
     }
+
+    let mut seen_new_findings = BTreeSet::new();
+    for entry in &new_parsed.accept_finding {
+        let k = norm(&entry.key);
+        if k.is_empty() || old_finding_keys.contains(&k) || !seen_new_findings.insert(k.clone()) {
+            continue;
+        }
+        let has_reason = !entry.reason.trim().is_empty();
+        let line_no = accept_entry_line(&new_raw, "accept_finding", &k);
+        let field = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        };
+        let what = match (field(&entry.kind), field(&entry.file), field(&entry.test)) {
+            (Some(kind), Some(file), Some(test)) => {
+                format!("accepted `{kind}` finding `{k}` for test `{test}` in `{file}`")
+            }
+            _ => format!("accepted finding `{k}`"),
+        };
+        tampering_findings.push(HollowFinding {
+            key: None,
+            file: rel.to_string(),
+            line: line_no,
+            test_name: format!("accept_finding[{k}]"),
+            severity: if has_reason {
+                FindingSeverity::Medium
+            } else {
+                FindingSeverity::High
+            },
+            kind: FindingKind::SuppressionAdded,
+            detail: if has_reason {
+                format!(
+                    "Added {what} in `{rel}` (reason: {}).",
+                    entry.reason.trim()
+                )
+            } else {
+                format!("Added {what} in `{rel}` with an empty reason.")
+            },
+            hint: "Verify the test really checks behaviour in a way the audit cannot see, rather than accepting a hollow test to pass the gate."
+                .to_string(),
+        });
+    }
+}
+
+/// 1-based line of the `key = "<key>"` line of `key` inside a `[[table]]` entry, else the
+/// first line mentioning the key, else 1.
+fn accept_entry_line(raw: &str, table: &str, key: &str) -> usize {
+    let header = format!("[[{table}]]");
+    let mut in_table = false;
+    for (i, line) in raw.lines().enumerate() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_table = t == header;
+            continue;
+        }
+        if in_table && t.starts_with("key") && t.to_ascii_lowercase().contains(key) {
+            return i + 1;
+        }
+    }
+    raw.lines()
+        .position(|l| l.to_ascii_lowercase().contains(key))
+        .map(|i| i + 1)
+        .unwrap_or(1)
 }
 
 /// Find the enclosing TOML section header (e.g. `[[bench]]`, `[[test]]`, `[lib]`) above `line_1based`.
@@ -605,6 +668,7 @@ pub fn resolve_diff(
                 let ln = idx + 1;
                 if check_skip && looks_like_skip_or_focus(line) {
                     tampering_findings.push(HollowFinding {
+                        key: None,
                         file: rel.clone(),
                         line: ln,
                         test_name: line.trim().chars().take(60).collect(),
@@ -619,6 +683,7 @@ pub fn resolve_diff(
                 if is_code {
                     if is_file_suppression_line(line) {
                         tampering_findings.push(HollowFinding {
+                            key: None,
                             file: rel.clone(),
                             line: ln,
                             test_name: line.trim().chars().take(60).collect(),
@@ -631,6 +696,7 @@ pub fn resolve_diff(
                         });
                     } else if is_inline_suppression_line(line) {
                         tampering_findings.push(HollowFinding {
+                            key: None,
                             file: rel.clone(),
                             line: ln,
                             test_name: line.trim().chars().take(60).collect(),
@@ -646,6 +712,7 @@ pub fn resolve_diff(
                         && !is_legitimate_playwright_bridge_line(&content, ln)
                     {
                         tampering_findings.push(HollowFinding {
+                            key: None,
                             file: rel.clone(),
                             line: ln,
                             test_name: line.trim().chars().take(60).collect(),
@@ -674,6 +741,7 @@ pub fn resolve_diff(
             }
             if let Some((ln, sample)) = cfg_lines.first() {
                 tampering_findings.push(HollowFinding {
+                    key: None,
                     file: rel.clone(),
                     line: *ln,
                     test_name: sample.chars().take(60).collect(),
@@ -972,6 +1040,7 @@ fn parse_unified_diff_with_root(
         if hunk_added_skips.len() > *hunk_removed_skips {
             for (f, ln, text) in hunk_added_skips.iter().skip(*hunk_removed_skips) {
                 tampering.push(HollowFinding {
+                    key: None,
                     file: f.clone(),
                     line: *ln,
                     test_name: text.chars().take(60).collect(),
@@ -990,6 +1059,7 @@ fn parse_unified_diff_with_root(
                 .skip(*hunk_removed_file_suppress)
             {
                 tampering.push(HollowFinding {
+                    key: None,
                     file: f.clone(),
                     line: *ln,
                     test_name: text.chars().take(60).collect(),
@@ -1008,6 +1078,7 @@ fn parse_unified_diff_with_root(
                 .skip(*hunk_removed_inline_suppress)
             {
                 tampering.push(HollowFinding {
+                    key: None,
                     file: f.clone(),
                     line: *ln,
                     test_name: text.chars().take(60).collect(),
@@ -1023,6 +1094,7 @@ fn parse_unified_diff_with_root(
         if hunk_added_harness.len() > *hunk_removed_harness {
             for (f, ln, text) in hunk_added_harness.iter().skip(*hunk_removed_harness) {
                 tampering.push(HollowFinding {
+                    key: None,
                     file: f.clone(),
                     line: *ln,
                     test_name: text.chars().take(60).collect(),
@@ -1078,6 +1150,7 @@ fn parse_unified_diff_with_root(
                     && old != new
                 {
                     tampering.push(HollowFinding {
+                        key: None,
                         file: old.clone(),
                         line: 1,
                         test_name: format!("<moved to {new}>").chars().take(60).collect(),
@@ -1113,6 +1186,7 @@ fn parse_unified_diff_with_root(
                     && is_test_file(df)
                 {
                     tampering.push(HollowFinding {
+                        key: None,
                         file: df.clone(),
                         line: 1,
                         test_name: "<entire file deleted>".to_string(),
@@ -1285,6 +1359,7 @@ fn parse_unified_diff_with_root(
                 )
             };
             tampering.push(HollowFinding {
+                key: None,
                 file,
                 line: *ln,
                 test_name: sample.chars().take(60).collect(),
@@ -1303,6 +1378,7 @@ fn parse_unified_diff_with_root(
             let net = dels.len() - added;
             let (ln, sample) = &dels[0];
             tampering.push(HollowFinding {
+                key: None,
                 file: file.clone(),
                 line: *ln,
                 test_name: sample.chars().take(60).collect(),
@@ -1322,6 +1398,7 @@ fn parse_unified_diff_with_root(
         let add = added_asserts.get(&file).copied().unwrap_or(0);
         if rem >= 2 && add == 0 {
             tampering.push(HollowFinding {
+                key: None,
                 file: file.clone(),
                 line: 1,
                 test_name: "<diff>".to_string(),

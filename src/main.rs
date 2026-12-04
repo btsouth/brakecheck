@@ -2,9 +2,9 @@ use anyhow::Result;
 use brakecheck::WholeRepoAuditOptions;
 use brakecheck::config::{AcceptedSurvivorsFile, Cli, Commands, OutputFormat, RunOptions};
 use brakecheck::report::{
-    render_audit_github_annotations, render_audit_json, render_audit_markdown, render_audit_sarif,
-    render_audit_terminal, render_github_annotations, render_json, render_markdown, render_sarif,
-    render_terminal,
+    render_audit_github_annotations, render_audit_json, render_audit_markdown_all,
+    render_audit_sarif, render_audit_terminal, render_github_annotations, render_json,
+    render_markdown, render_sarif, render_terminal,
 };
 use clap::Parser;
 use std::process::ExitCode;
@@ -77,7 +77,7 @@ fn run() -> Result<ExitCode> {
                 let rendered = match eff_format {
                     OutputFormat::Terminal => render_audit_terminal(&report, eff_all, use_color),
                     OutputFormat::Json => render_audit_json(&report),
-                    OutputFormat::Markdown => render_audit_markdown(&report),
+                    OutputFormat::Markdown => render_audit_markdown_all(&report, eff_all),
                     OutputFormat::Sarif => render_audit_sarif(&report),
                     OutputFormat::Github => render_audit_github_annotations(&report),
                 };
@@ -107,6 +107,7 @@ fn run() -> Result<ExitCode> {
             }
             Commands::Accept {
                 key,
+                finding,
                 reason,
                 file,
                 dir,
@@ -119,6 +120,30 @@ fn run() -> Result<ExitCode> {
                     };
                 let start = std::fs::canonicalize(&accept_dir).unwrap_or(accept_dir);
                 let root = brakecheck::git::find_repo_root(&start).unwrap_or(start);
+                if let Some(fkey) = finding {
+                    if reason.trim().is_empty() {
+                        anyhow::bail!("--reason cannot be empty when accepting a finding");
+                    }
+                    let Some(found) = brakecheck::find_acceptable_finding(&root, fkey)? else {
+                        eprintln!(
+                            "error: no acceptable audit finding with key [{}]. Run `brakecheck audit` to see the keys.",
+                            fkey.trim().to_ascii_lowercase()
+                        );
+                        return Ok(ExitCode::from(2));
+                    };
+                    let path = AcceptedSurvivorsFile::add_finding_entry(&root, &found, reason)?;
+                    println!(
+                        "Accepted {} finding [{}] for test \"{}\" in {} (reason: {}), written to {}",
+                        found.kind.as_str(),
+                        found.key.as_deref().unwrap_or_default(),
+                        found.test_name,
+                        found.file,
+                        reason.trim(),
+                        path.display()
+                    );
+                    return Ok(ExitCode::SUCCESS);
+                }
+                let key = key.as_deref().unwrap_or_default();
                 let path = AcceptedSurvivorsFile::add_entry(&root, key, file.clone(), reason)?;
                 println!(
                     "Accepted mutant [{}] in {} (reason: {})",

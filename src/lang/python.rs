@@ -2128,6 +2128,7 @@ pub fn audit_hollow_tests_detailed(
                 let line = node_line(node);
                 if audit_skips && let Some(sev) = skip_sev {
                     findings.push(HollowFinding {
+                        key: None,
                         file: rel_path.to_string(),
                         line,
                         test_name: name.to_string(),
@@ -2144,6 +2145,7 @@ pub fn audit_hollow_tests_detailed(
                 }
                 for (ml, leaf) in self_mocks {
                     findings.push(HollowFinding {
+                        key: None,
                         file: rel_path.to_string(),
                         line: ml,
                         test_name: name.to_string(),
@@ -2165,6 +2167,7 @@ pub fn audit_hollow_tests_detailed(
                             || (!called_targets.is_empty() && is_python_no_raise_test_name(name));
                         if is_no_raise_candidate {
                             findings.push(HollowFinding {
+                                key: None,
                                 file: rel_path.to_string(),
                                 line,
                                 test_name: name.to_string(),
@@ -2177,6 +2180,7 @@ pub fn audit_hollow_tests_detailed(
                             });
                         } else {
                             findings.push(HollowFinding {
+                                key: None,
                                 file: rel_path.to_string(),
                                 line,
                                 test_name: name.to_string(),
@@ -2190,6 +2194,7 @@ pub fn audit_hollow_tests_detailed(
                         }
                     } else if strong == 0 && tautologies > 0 && tautologies == asserts {
                         findings.push(HollowFinding {
+                            key: None,
                             file: rel_path.to_string(),
                             line,
                             test_name: name.to_string(),
@@ -2203,6 +2208,7 @@ pub fn audit_hollow_tests_detailed(
                         });
                     } else if strong == 0 {
                         findings.push(HollowFinding {
+                            key: None,
                             file: rel_path.to_string(),
                             line,
                             test_name: name.to_string(),
@@ -2216,6 +2222,7 @@ pub fn audit_hollow_tests_detailed(
                     }
                     if swallowed > 0 {
                         findings.push(HollowFinding {
+                            key: None,
                             file: rel_path.to_string(),
                             line,
                             test_name: name.to_string(),

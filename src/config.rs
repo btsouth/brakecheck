@@ -170,7 +170,11 @@ pub enum Commands {
     /// Accept an equivalent or intentional surviving mutant in .brakecheck-accept.toml with a documented reason
     Accept {
         /// 8-character stable mutant key shown in brakecheck output (e.g. 439733fc)
-        key: String,
+        #[arg(required_unless_present = "finding")]
+        key: Option<String>,
+        /// Accept an audit finding by the key `brakecheck audit` shows next to it, instead of a mutant
+        #[arg(long, value_name = "KEY", conflicts_with_all = ["key", "file"])]
+        finding: Option<String>,
         /// Required reason explaining why this surviving mutant is equivalent or intentionally accepted
         #[arg(short = 'r', long)]
         reason: String,
@@ -274,10 +278,26 @@ pub struct AcceptedMutant {
     pub reason: String,
 }
 
+/// An accepted audit finding (`[[accept_finding]]`). `kind`, `file` and `test` are written for
+/// the reader; when present they must agree with the finding the key matches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptedFindingEntry {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test: Option<String>,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AcceptedSurvivorsFile {
     #[serde(default)]
     pub accept: Vec<AcceptedMutant>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accept_finding: Vec<AcceptedFindingEntry>,
 }
 
 impl AcceptedSurvivorsFile {
@@ -345,12 +365,64 @@ impl AcceptedSurvivorsFile {
                 reason: r.to_string(),
             });
         }
-        let mut out = String::from(
-            "# Accepted equivalent or intentional surviving mutants.\n# Managed by `brakecheck accept <key> --reason \"...\"`.\n\n",
-        );
-        out.push_str(&toml::to_string_pretty(&cur)?);
-        std::fs::write(&path, out).with_context(|| format!("write {}", path.display()))?;
+        cur.write(&path)?;
         Ok(path)
+    }
+
+    /// Write (or update the reason of) the `[[accept_finding]]` entry for a keyed finding.
+    pub fn add_finding_entry(
+        repo_dir: &Path,
+        finding: &crate::hollow::HollowFinding,
+        reason: &str,
+    ) -> Result<PathBuf> {
+        let Some(key) = finding
+            .key
+            .as_deref()
+            .filter(|_| finding.kind.is_acceptable())
+        else {
+            anyhow::bail!(
+                "finding kind `{}` cannot be accepted",
+                finding.kind.as_str()
+            );
+        };
+        let r = reason.trim();
+        if r.is_empty() {
+            anyhow::bail!("--reason cannot be empty when accepting a finding");
+        }
+        let path = repo_dir.join(Self::FILENAME);
+        let mut cur = Self::load(repo_dir)?;
+        let entry = AcceptedFindingEntry {
+            key: key.to_string(),
+            kind: Some(finding.kind.as_str().to_string()),
+            file: Some(finding.file.replace('\\', "/")),
+            test: Some(finding.test_name.clone()),
+            reason: r.to_string(),
+        };
+        if let Some(existing) = cur
+            .accept_finding
+            .iter_mut()
+            .find(|e| e.key.trim().eq_ignore_ascii_case(key))
+        {
+            *existing = entry;
+        } else {
+            cur.accept_finding.push(entry);
+        }
+        cur.write(&path)?;
+        Ok(path)
+    }
+
+    fn write(&self, path: &Path) -> Result<()> {
+        let mut out = String::from(
+            "# Accepted equivalent or intentional surviving mutants.\n# Managed by `brakecheck accept <key> --reason \"...\"`.\n",
+        );
+        if !self.accept_finding.is_empty() {
+            out.push_str(
+                "# Accepted audit findings: `brakecheck accept --finding <key> --reason \"...\"`.\n",
+            );
+        }
+        out.push('\n');
+        out.push_str(&toml::to_string_pretty(self)?);
+        std::fs::write(path, out).with_context(|| format!("write {}", path.display()))
     }
 }
 

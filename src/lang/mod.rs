@@ -245,6 +245,7 @@ pub fn audit_file_full(
         for (idx, line) in source.lines().enumerate() {
             if is_file_suppression_line(line) || is_inline_suppression_line(line) {
                 res.findings.push(HollowFinding {
+                    key: None,
                     file: rel_path.to_string(),
                     line: idx + 1,
                     test_name: line.trim().chars().take(60).collect(),

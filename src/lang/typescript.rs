@@ -1820,6 +1820,7 @@ pub fn audit_hollow_tests_detailed(
                     full_call.contains("importOriginal") || full_call.contains("requireActual");
                 if !is_partial && is_ts_self_mock_specifier(rel_path, subj, mod_txt) {
                     findings.push(HollowFinding {
+                        key: None,
                         file: rel_path.to_string(),
                         line: node_line(node),
                         test_name: format!("{fname}({mod_txt})"),
@@ -1921,6 +1922,7 @@ pub fn audit_hollow_tests_detailed(
                             )
                         };
                         findings.push(HollowFinding {
+                            key: None,
                             file: rel_path.to_string(),
                             line: node_line(node),
                             test_name: tname,
@@ -1986,6 +1988,7 @@ pub fn audit_hollow_tests_detailed(
 
                 if expect_count == 0 {
                     findings.push(HollowFinding {
+                        key: None,
                         file: rel_path.to_string(),
                         line,
                         test_name: test_name.clone(),
@@ -2002,6 +2005,7 @@ pub fn audit_hollow_tests_detailed(
                     && tautology_count == expect_count
                 {
                     findings.push(HollowFinding {
+                        key: None,
                         file: rel_path.to_string(),
                         line,
                         test_name: test_name.clone(),
@@ -2015,6 +2019,7 @@ pub fn audit_hollow_tests_detailed(
                     });
                 } else if strong_count == 0 && mock_only_count == expect_count {
                     findings.push(HollowFinding {
+                        key: None,
                         file: rel_path.to_string(),
                         line,
                         test_name: test_name.clone(),
@@ -2028,6 +2033,7 @@ pub fn audit_hollow_tests_detailed(
                     });
                 } else if strong_count == 0 {
                     findings.push(HollowFinding {
+                        key: None,
                         file: rel_path.to_string(),
                         line,
                         test_name: test_name.clone(),
@@ -2047,6 +2053,7 @@ pub fn audit_hollow_tests_detailed(
                 };
                 if flagged_catches > 0 {
                     findings.push(HollowFinding {
+                        key: None,
                         file: rel_path.to_string(),
                         line,
                         test_name,
