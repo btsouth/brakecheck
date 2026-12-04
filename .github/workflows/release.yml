@@ -4,12 +4,19 @@ on:
   push:
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+"
+  # Publishes an existing release to npm again, for a release whose npm job failed.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Released tag to publish to npm, for example v0.6.0"
+        required: true
 
 permissions:
   contents: write
 
 jobs:
   test:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -164,3 +171,45 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -fa v1 -m "Update v1 to ${TAG_NAME}"
           git push origin v1 --force
+
+  # npm trusted publishing: no token is stored. npmjs.com trusts this workflow
+  # file (package settings, Trusted Publisher: btsouth/brakecheck, release.yml).
+  npm:
+    needs: publish
+    if: ${{ always() && (github.event_name == 'workflow_dispatch' || needs.publish.result == 'success') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG_NAME: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Check the tag
+        shell: bash
+        run: |
+          [[ "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a release tag: $TAG_NAME"; exit 1; }
+          # The launcher downloads the release archives, so the release must be out first.
+          curl -fsSL -o /dev/null "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG_NAME}/SHA256SUMS.txt"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG_NAME }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Publish the npm launcher
+        working-directory: npm
+        shell: bash
+        run: |
+          VER="${TAG_NAME#v}"
+          PKG="$(jq -r .version package.json)"
+          [ "$PKG" = "$VER" ] || { echo "npm/package.json is $PKG, the tag is $VER"; exit 1; }
+          if [ "$(npm view "brakecheck@$VER" version 2>/dev/null)" = "$VER" ]; then
+            echo "brakecheck@$VER is already on npm"
+            exit 0
+          fi
+          npm --version
+          npm publish --provenance --access public
