@@ -178,6 +178,32 @@ if not items:  # brakecheck:ignore
 
 Add `// brakecheck:ignore-file` (or `# brakecheck:ignore-file`) near the top of a file to skip it entirely.
 
+## Accepting an audit finding
+
+`brakecheck audit` (and the audit part of a diff run) judges a test from its source. Some tests it flags are fine: a Go helper process relaunched by another test, a test whose job is that a call does not raise, an exact `toHaveBeenCalledWith` interaction test. When you have read the test and it really checks what it should, accept that one finding with a reason. It is not a way past the gate for a test that checks nothing.
+
+Each acceptable finding (`zero-assertions`, `weak-assertions-only`, `tautological-assertion`, `mock-call-only`, `self-mock`, `swallowed-error`) shows a key next to it. Tampering findings such as `test-skipped` or `suppression-added` have none and cannot be accepted.
+
+```bash
+brakecheck accept --finding 1a2b3c4d --reason "helper process, relaunched by TestRun with -test.run"
+```
+
+This adds an entry to `.brakecheck-accept.toml`:
+
+```toml
+[[accept_finding]]
+key = "1a2b3c4d"
+kind = "zero-assertions"
+file = "pkg/run_test.go"
+test = "TestHelperProcess"
+reason = "helper process, relaunched by TestRun with -test.run"
+```
+
+- An accepted finding leaves `findings`, the counts, the health score and the gates. `brakecheck audit` prints how many were accepted; `--all` lists them with their reasons, and the JSON report has them in `accepted_findings`.
+- A diff run lists accepted findings of the tests the change touched, with their reasons, and flags a newly added entry as `suppression-added` (MEDIUM with a reason, HIGH without), so the PR that accepts a finding shows it.
+- An entry applies only when its key matches and its reason is not empty. If its `kind`, `file` or `test` disagree with the finding the key belongs to, it does nothing. An entry that matches no finding is listed as a warning by a whole-repo `brakecheck audit` with no paths.
+- The key comes from the kind, the file, the test name and which same-named test in that file it is (the first, the second, ...). A second hollow test with the same name gets its own key and is reported. Adding or fixing a same-named test above an accepted one can move the accept to the other one; the count stays right. Renaming or moving the test gives it a new key and leaves the old entry unused.
+
 ## How long it takes
 
 `brakecheck audit` runs no tests. It takes about a second on a repo with thousands of tests.

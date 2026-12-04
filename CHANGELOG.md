@@ -2,6 +2,22 @@
 
 All notable changes to `brakecheck` are documented here.
 
+## [0.9.0] - Unreleased
+
+### Accept an audit finding with a reason
+Some tests the audit flags are fine, such as a Go helper process, a test that a call does not raise, or an exact interaction check. After reading one, you can now accept that finding in `.brakecheck-accept.toml` instead of living with the warning:
+
+```bash
+brakecheck accept --finding <key> --reason "..."
+```
+
+The key is shown next to each acceptable finding (`zero-assertions`, `weak-assertions-only`, `tautological-assertion`, `mock-call-only`, `self-mock`, `swallowed-error`). The command writes an `[[accept_finding]]` entry with the key, kind, file, test and reason. An unknown key fails with exit 2 and writes nothing. Tampering findings cannot be accepted.
+
+- Accepted findings leave `findings`, the counts, the health score and the gates. `brakecheck audit` prints how many were accepted (`--all` lists them) and its JSON has the new fields `accepted_count`, `accepted_findings` and `unused_accepts` (entries that matched nothing).
+- Findings that can be accepted carry a new `key` field in JSON, and the key is shown in the terminal and Markdown reports.
+- A diff run flags a newly added `[[accept_finding]]` entry as `suppression-added`, and lists the accepted findings of tests the change touched, with their reasons, in the new `accepted_findings` field and in the terminal and Markdown reports. `accepted_count` still counts mutants only.
+- `brakecheck accept <key>` for mutants and `[[accept]]` entries work as before. brakecheck 0.8.0 and older ignore the new table.
+
 ## [0.8.0] - 2026-12-04
 
 ### Breaking: the JSON report only says what happened
