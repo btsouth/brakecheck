@@ -895,10 +895,97 @@ struct RustModuleHelpers {
     imported: BTreeSet<String>,
 }
 
-impl RustModuleHelpers {
+/// The module helpers one test can reach. Names imported by a file-level `use` count only for a
+/// test at the file root (a test in a nested `mod` does not see that `use`), and not when the test
+/// body rebinds the name (a nested `fn`, a `let` binding or a closure parameter).
+struct RustTestModuleView<'a> {
+    helpers: &'a RustModuleHelpers,
+    imported_in_scope: bool,
+    rebound: BTreeSet<String>,
+}
+
+impl<'a> RustTestModuleView<'a> {
+    fn for_test(
+        helpers: &'a RustModuleHelpers,
+        test_fn: Node<'_>,
+        body: Node<'_>,
+        source: &str,
+    ) -> Self {
+        let imported_in_scope = test_fn.parent().is_some_and(|p| p.kind() == "source_file");
+        let mut rebound = BTreeSet::new();
+        if imported_in_scope && !helpers.imported.is_empty() {
+            rust_rebound_names(body, source, &mut rebound);
+        }
+        Self {
+            helpers,
+            imported_in_scope,
+            rebound,
+        }
+    }
+
     fn is_helper_call(&self, func_node: Node<'_>, source: &str) -> bool {
         match func_node.kind() {
-            "identifier" => self.imported.contains(node_text(func_node, source)),
+            "identifier" => {
+                let name = node_text(func_node, source);
+                self.imported_in_scope
+                    && self.helpers.imported.contains(name)
+                    && !self.rebound.contains(name)
+            }
+            _ => self.helpers.is_qualified_call(func_node, source),
+        }
+    }
+}
+
+/// Names a function body binds itself: nested `fn` items, identifiers in `let` patterns and in
+/// closure parameters.
+fn rust_rebound_names(node: Node<'_>, source: &str, out: &mut BTreeSet<String>) {
+    fn pattern_idents(node: Node<'_>, source: &str, out: &mut BTreeSet<String>) {
+        if node.kind() == "identifier" {
+            out.insert(node_text(node, source).to_string());
+        }
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) {
+            pattern_idents(ch, source, out);
+        }
+    }
+    match node.kind() {
+        "function_item" => {
+            if let Some(name) = node.child_by_field_name("name") {
+                out.insert(node_text(name, source).to_string());
+            }
+        }
+        "let_declaration" => {
+            if let Some(pat) = node.child_by_field_name("pattern") {
+                pattern_idents(pat, source, out);
+            }
+        }
+        "closure_expression" => {
+            if let Some(params) = node.child_by_field_name("parameters") {
+                let mut c = params.walk();
+                for p in params.named_children(&mut c) {
+                    // `|x: i32|` is a `parameter` whose pattern is `x`; skip the type.
+                    let pat = if p.kind() == "parameter" {
+                        p.child_by_field_name("pattern")
+                    } else {
+                        Some(p)
+                    };
+                    if let Some(pat) = pat {
+                        pattern_idents(pat, source, out);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut c = node.walk();
+    for ch in node.named_children(&mut c) {
+        rust_rebound_names(ch, source, out);
+    }
+}
+
+impl RustModuleHelpers {
+    fn is_qualified_call(&self, func_node: Node<'_>, source: &str) -> bool {
+        match func_node.kind() {
             "scoped_identifier" => {
                 let compact: String = node_text(func_node, source)
                     .chars()
@@ -1112,7 +1199,7 @@ pub fn audit_hollow_tests_with_ctx(
         node: Node<'_>,
         source: &str,
         helpers: &RustTestHelpers,
-        module_helpers: &RustModuleHelpers,
+        module_helpers: &RustTestModuleView<'_>,
     ) -> bool {
         if rust_has_direct_assertion(node, source) {
             return true;
@@ -1213,7 +1300,12 @@ pub fn audit_hollow_tests_with_ctx(
                         .unwrap_or(false);
                     if !has_result_ret
                         && let Some(body) = node.child_by_field_name("body")
-                        && !has_rust_assertion(body, source, helpers, module_helpers)
+                        && !has_rust_assertion(
+                            body,
+                            source,
+                            helpers,
+                            &RustTestModuleView::for_test(module_helpers, node, body, source),
+                        )
                     {
                         findings.push(HollowFinding {
                             file: rel_path.to_string(),
@@ -1456,6 +1548,71 @@ fn same_name_in_a_nested_module() {
         // Without the module file every test is flagged.
         let files = [("Cargo.toml", "[package]"), ("tests/it.rs", test_file)];
         assert_eq!(rust_zero_assertion_tests(&files, "tests/it.rs").len(), 7);
+    }
+
+    #[test]
+    fn rust_imported_helper_counts_only_at_the_file_root_and_unshadowed() {
+        let test_file = r#"
+mod common;
+use common::check;
+
+#[test]
+fn imported_helper() {
+    check(1);
+}
+#[test]
+fn shadowed_by_a_nested_fn() {
+    fn check(_x: i32) {}
+    check(2);
+}
+#[test]
+fn shadowed_by_a_closure() {
+    let check = |_x: i32| {};
+    check(2);
+}
+#[test]
+fn shadowed_by_a_closure_parameter() {
+    let run = |check: fn(i32)| check(2);
+    run(common::setup_fn());
+}
+#[test]
+fn shadowed_by_a_tuple_let() {
+    let (check, _y) = (|_x: i32| {}, 1);
+    check(2);
+}
+#[test]
+fn qualified_call_is_not_shadowed() {
+    fn check(_x: i32) {}
+    common::check(1);
+}
+mod inner {
+    fn check(_x: i32) {}
+    #[test]
+    fn nested_module_test() {
+        check(2);
+    }
+    #[test]
+    fn nested_module_qualified() {
+        super::common::check(1);
+    }
+}
+"#;
+        let files = [
+            ("Cargo.toml", "[package]"),
+            ("tests/it.rs", test_file),
+            ("tests/common.rs", COMMON),
+        ];
+        assert_eq!(
+            rust_zero_assertion_tests(&files, "tests/it.rs"),
+            vec![
+                "nested_module_qualified",
+                "nested_module_test",
+                "shadowed_by_a_closure",
+                "shadowed_by_a_closure_parameter",
+                "shadowed_by_a_nested_fn",
+                "shadowed_by_a_tuple_let",
+            ]
+        );
     }
 
     #[test]
