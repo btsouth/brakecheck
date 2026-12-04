@@ -300,6 +300,8 @@ impl ExecPlan {
 pub struct BaselineTimeout {
     pub secs: u64,
     pub label: String,
+    /// The limit asked for, when the 5 s floor raised it.
+    pub raised_from: Option<u64>,
 }
 
 impl BaselineTimeout {
@@ -308,15 +310,23 @@ impl BaselineTimeout {
             // Same floor as the timeout actually applied to the baseline run.
             secs: requested_secs.max(5),
             label: label.to_string(),
+            raised_from: (requested_secs < 5).then_some(requested_secs),
         }
     }
 }
 
 impl std::fmt::Display for BaselineTimeout {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let raised = match self.raised_from {
+            Some(asked) => format!(
+                " (the limit of {asked}s was raised to the {}s minimum)",
+                self.secs
+            ),
+            None => String::new(),
+        };
         write!(
             f,
-            "baseline tests failed before mutating ({}): exceeded {}s; raise the limit with --baseline-timeout-secs <seconds> (or baseline_timeout_secs in .brakecheck.toml)",
+            "baseline tests failed before mutating ({}): exceeded {}s{raised}; raise the limit with --baseline-timeout-secs <seconds> (or baseline_timeout_secs in .brakecheck.toml)",
             self.label, self.secs
         )
     }
@@ -331,6 +341,21 @@ pub struct BaselineFailed {
     /// Vite refused a file outside its allowed roots (`Denied ID ...`), which happens in a
     /// shadow copy whose `node_modules` is a symlink into the real repo.
     pub vite_denied_id: bool,
+    /// The output names a Python module that could not be imported.
+    missing_python_module: bool,
+}
+
+impl BaselineFailed {
+    /// Adds a pointer to `python` in `.brakecheck.toml` when a Python module was not found: the
+    /// tests most likely ran under an interpreter without the project's packages. The caller
+    /// decides whether a `python` setting was already given.
+    pub fn point_to_python_setting(&mut self) {
+        if self.missing_python_module {
+            self.message.push_str(
+                "\nhint: a Python module was not found, so the tests may have run under the wrong interpreter; set `python = \"path/to/venv/bin/python\"` in .brakecheck.toml to pick the project's environment",
+            );
+        }
+    }
 }
 
 impl std::fmt::Display for BaselineFailed {
@@ -1048,6 +1073,18 @@ fn vitest_config_rel(work_dir: &Path, project_root: &Path, args: &[String]) -> O
     }
 }
 
+/// `canonicalize` on Windows returns verbatim paths (`\\?\C:\x`, `\\?\UNC\host\share\x`), which
+/// Vite does not match against the ordinary paths it resolves. Give the plain form instead.
+fn plain_path_string(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    match path.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_string(),
+        _ => path.to_string(),
+    }
+}
+
 /// In a shadow copy `node_modules` is a symlink into the real repo, so Vite resolves packages to
 /// real paths outside its allowed root and refuses asset imports such as
 /// `Denied ID .../node_modules/pkg/font.woff2?url`. Write a wrapper next to the project's vitest
@@ -1071,7 +1108,7 @@ fn add_shadow_vite_fs_allow(work_dir: &Path, project_root: &Path, args: &mut Vec
         if std::fs::symlink_metadata(&nm).is_ok_and(|m| m.file_type().is_symlink())
             && let Ok(real) = std::fs::canonicalize(&nm)
         {
-            real_node_modules.push(real.to_string_lossy().to_string());
+            real_node_modules.push(plain_path_string(&real.to_string_lossy()));
         }
         if d == work_dir {
             break;
@@ -2538,6 +2575,27 @@ pub fn parse_failure_details(output: &str) -> (Option<String>, Option<String>) {
     (test, line)
 }
 
+/// pytest stops before any test runs when a test file cannot be imported. The file is named in a
+/// `____ ERROR collecting tests/test_app.py ____` header and the error follows as `E   ...`.
+/// Used only for a failing baseline, where `parse_failure_details` found no test.
+fn pytest_collection_error(output: &str) -> (Option<String>, Option<String>) {
+    let plain = strip_ansi(output);
+    let mut lines = plain.lines();
+    while let Some(raw) = lines.next() {
+        let header = raw.trim().trim_matches('_').trim();
+        let Some(file) = header.strip_prefix("ERROR collecting ") else {
+            continue;
+        };
+        let line = lines
+            .take_while(|l| !l.starts_with("___") && !l.starts_with("==="))
+            .find_map(|l| l.strip_prefix("E   "))
+            .map(|l| clean_snippet(l, 200))
+            .filter(|l| !l.is_empty());
+        return (Some(file.trim().to_string()), line);
+    }
+    (None, None)
+}
+
 /// Split the rest of a pytest summary line (`path::test[param] - message`) into id and message.
 /// The id ends at the first ` - ` outside its `[...]`: a parametrized id can hold ` - ` itself,
 /// and so can the message.
@@ -3190,7 +3248,11 @@ pub fn run_mutants(
         } else {
             ""
         };
-        let first_failure = match parse_failure_details(&base_out) {
+        let details = match parse_failure_details(&base_out) {
+            (None, _) => pytest_collection_error(&base_out),
+            found => found,
+        };
+        let first_failure = match details {
             (Some(test), line) if base_status == MutantStatus::Killed => match line {
                 Some(line) => format!("first failure: {test}: {line}\n"),
                 None => format!("first failure: {test}\n"),
@@ -3204,6 +3266,8 @@ pub fn run_mutants(
                 tail.trim()
             ),
             vite_denied_id: output_has_vite_denied_id(&base_out),
+            missing_python_module: base_out.contains("ModuleNotFoundError")
+                || base_out.contains("No module named"),
         }
         .into());
     }
@@ -3224,7 +3288,7 @@ pub fn run_mutants(
             )?;
             if !ignored_files.is_empty() {
                 eprintln!(
-                    "brakecheck: warning: --cmd still passed with the changed files made unparseable; their mutants are reported as not covered and are not run"
+                    "brakecheck: warning: --cmd still passed with the changed files made unparseable; their mutants are not run and are reported as not run"
                 );
             }
         }
@@ -3249,6 +3313,9 @@ pub fn run_mutants(
         {
             let mut o = MutantOutcome::new(m, MutantStatus::Survived, 0);
             o.covered = Some(false);
+            if ignored_files.contains(&m.file) {
+                o.ran = Some(false);
+            }
             outcomes.push(o);
         } else {
             to_execute.push(m);
@@ -4314,6 +4381,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn verbatim_windows_paths_lose_their_prefix() {
+        assert_eq!(
+            plain_path_string(r"\\?\C:\work\app\node_modules"),
+            r"C:\work\app\node_modules"
+        );
+        assert_eq!(
+            plain_path_string(r"\\?\UNC\host\share\app\node_modules"),
+            r"\\host\share\app\node_modules"
+        );
+        for kept in [
+            r"C:\work\node_modules",
+            "/home/u/app/node_modules",
+            r"\\?\Volume{0b1e}\node_modules",
+        ] {
+            assert_eq!(plain_path_string(kept), kept);
+        }
+    }
+
+    /// The real `node_modules` path written into the wrapper must be a plain drive path, not the
+    /// `\\?\` form `canonicalize` returns on Windows, and must survive as a JS string.
+    #[cfg(windows)]
+    #[test]
+    fn shadow_vitest_wrapper_gets_a_plain_drive_path_on_windows() {
+        let real_tmp = tempfile::tempdir().unwrap();
+        let shadow_tmp = tempfile::tempdir().unwrap();
+        let real = real_tmp.path();
+        let shadow = shadow_tmp.path();
+        std::fs::create_dir_all(real.join("node_modules/demo-font")).unwrap();
+        std::fs::write(shadow.join("vite.config.mjs"), "export default {};\n").unwrap();
+        std::os::windows::fs::symlink_dir(real.join("node_modules"), shadow.join("node_modules"))
+            .expect("create a directory symlink (needs admin or developer mode)");
+
+        let mut args = vec!["run".to_string()];
+        add_shadow_vite_fs_allow(shadow, shadow, &mut args);
+        assert_eq!(args, ["run", "--config", VITEST_SHADOW_CONFIG]);
+        let wrapper = std::fs::read_to_string(shadow.join(VITEST_SHADOW_CONFIG)).unwrap();
+        let list = wrapper
+            .split_once("const extra = [resolve(here, \".\"), ...")
+            .and_then(|(_, rest)| rest.split_once("];"))
+            .map(|(list, _)| list)
+            .unwrap_or_else(|| panic!("no allow list in wrapper:\n{wrapper}"));
+        // A JSON string literal is a valid JS string literal.
+        let paths: Vec<String> = serde_json::from_str(list).unwrap();
+        let canon = std::fs::canonicalize(real.join("node_modules"))
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert!(canon.starts_with(r"\\?\"), "{canon}");
+        assert_eq!(paths, [canon.trim_start_matches(r"\\?\").to_string()]);
+        let p = paths[0].as_bytes();
+        assert!(
+            p[0].is_ascii_alphabetic() && p[1] == b':' && p[2] == b'\\',
+            "{paths:?}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn shadow_vitest_gets_fs_allow_wrapper_and_real_repo_is_untouched() {
@@ -4470,6 +4594,44 @@ mod tests {
                 canon(shadow),
                 canon(&real.join("node_modules"))
             ]
+        );
+    }
+
+    #[test]
+    fn pytest_collection_error_names_the_file_and_the_import_error() {
+        let out = "\
+==================================== ERRORS ====================================
+\x1b[31m______________________ ERROR collecting tests/test_app.py ______________________\x1b[0m
+ImportError while importing test module '/tmp/r/tests/test_app.py'.
+Traceback:
+tests/test_app.py:1: in <module>
+    import requests
+E   ModuleNotFoundError: No module named 'requests'
+=========================== short test summary info ============================
+ERROR tests/test_app.py
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+";
+        assert_eq!(parse_failure_details(out).0, None);
+        assert_eq!(
+            pytest_collection_error(out),
+            (
+                Some("tests/test_app.py".to_string()),
+                Some("ModuleNotFoundError: No module named 'requests'".to_string())
+            )
+        );
+        assert_eq!(pytest_collection_error("1 failed\n"), (None, None));
+
+        // The error line is looked for in the first failing file's own section only.
+        let two = "\
+______________________ ERROR collecting tests/test_a.py ______________________
+Traceback:
+______________________ ERROR collecting tests/test_b.py ______________________
+E   ModuleNotFoundError: No module named 'other'
+=========================== short test summary info ============================
+";
+        assert_eq!(
+            pytest_collection_error(two),
+            (Some("tests/test_a.py".to_string()), None)
         );
     }
 

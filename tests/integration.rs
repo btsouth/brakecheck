@@ -1,6 +1,100 @@
 use assert_cmd::Command;
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::process::Command as StdCmd;
+use std::sync::{Mutex, OnceLock};
+
+/// The brakecheck binary with a result cache of its own for each test (`XDG_CACHE_HOME`, which
+/// brakecheck reads first on every OS), emptied the first time the test uses it. A test suite run
+/// inside a brakecheck run (brakecheck on brakecheck) then never replays or holds the outer run's
+/// cache. Runs within one test share it, as a user's runs would; a test that passes its own
+/// `XDG_CACHE_HOME` overrides it. Go's build cache also defaults to `XDG_CACHE_HOME`, so it is
+/// pinned where it was, to keep Go fixtures from rebuilding the standard library.
+fn brakecheck_cmd() -> Result<Command, assert_cmd::cargo::CargoError> {
+    let mut cmd = Command::cargo_bin("brakecheck")?;
+    cmd.env("XDG_CACHE_HOME", test_cache_dir());
+    if let Some(go_cache) = go_build_cache() {
+        cmd.env("GOCACHE", go_cache);
+    }
+    Ok(cmd)
+}
+
+/// `<target>/tmp/bc-cache/<test name>`. Tests run on threads named after them; with one test
+/// thread libtest may run them all on `main`, and they then share one directory.
+fn test_cache_dir() -> PathBuf {
+    static EMPTIED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let name = std::thread::current()
+        .name()
+        .unwrap_or("unnamed")
+        .replace("::", "-");
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("bc-cache")
+        .join(&name);
+    if EMPTIED.lock().unwrap().insert(name) {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn go_build_cache() -> Option<&'static str> {
+    static GOCACHE: OnceLock<Option<String>> = OnceLock::new();
+    GOCACHE
+        .get_or_init(|| {
+            if std::env::var_os("GOCACHE").is_some() {
+                return None;
+            }
+            let out = StdCmd::new("go").args(["env", "GOCACHE"]).output().ok()?;
+            let dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (out.status.success() && !dir.is_empty()).then_some(dir)
+        })
+        .as_deref()
+}
+
+/// Each test gets its own brakecheck cache, so a cached result can only come from the same test.
+#[test]
+fn integration_runs_use_a_cache_of_their_own() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("app.py"), CLAMP_PY).unwrap();
+    std::fs::write(root.join("check.py"), CLAMP_CHECK_PY).unwrap();
+    let cache = test_cache_dir();
+    assert!(cache.starts_with(env!("CARGO_TARGET_TMPDIR")), "{cache:?}");
+    assert!(
+        cache.ends_with("integration_runs_use_a_cache_of_their_own") || cache.ends_with("main"),
+        "{cache:?}"
+    );
+    let cmd = format!("{} check.py", py_bin());
+    let out = brakecheck_cmd()
+        .unwrap()
+        .arg("-C")
+        .arg(root)
+        .args(["--files", "app.py", "--cmd", &cmd, "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let entries = walk_files(&cache.join("brakecheck"));
+    assert!(!entries.is_empty(), "nothing cached under {cache:?}");
+}
+
+fn walk_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(walk_files(&p));
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
 
 fn git(dir: &Path, args: &[&str]) {
     let out = StdCmd::new("git")
@@ -23,11 +117,7 @@ fn git(dir: &Path, args: &[&str]) {
 
 #[test]
 fn demo_runs_end_to_end_and_catches_survivors_and_hollow_tests() {
-    let output = Command::cargo_bin("brakecheck")
-        .unwrap()
-        .arg("--demo")
-        .output()
-        .unwrap();
+    let output = brakecheck_cmd().unwrap().arg("--demo").output().unwrap();
     assert!(
         output.status.success(),
         "stderr: {}",
@@ -78,7 +168,7 @@ class Svc:
     )
     .unwrap();
 
-    let output = Command::cargo_bin("brakecheck")
+    let output = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -159,7 +249,7 @@ test('smoke call with zero assertions', () => {
     )
     .unwrap();
 
-    let output = Command::cargo_bin("brakecheck")
+    let output = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -234,7 +324,7 @@ mod tests {
 ";
     std::fs::write(root.join("src/lib.rs"), new_rs).unwrap();
 
-    let output = Command::cargo_bin("brakecheck")
+    let output = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -285,7 +375,7 @@ fn noisy_test_output_over_100kb_does_not_deadlock() {
     )
     .unwrap();
 
-    let output = Command::cargo_bin("brakecheck")
+    let output = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -309,7 +399,7 @@ fn noisy_test_output_over_100kb_does_not_deadlock() {
 fn non_git_directory_fails_cleanly_and_subdir_resolves_root() {
     // Regression test for H7 (non-git dir must fail cleanly; subdir `-C pkg` must find repo root!).
     let non_git = tempfile::tempdir().unwrap();
-    let bad = Command::cargo_bin("brakecheck")
+    let bad = brakecheck_cmd()
         .unwrap()
         .args(["-C", non_git.path().to_str().unwrap()])
         .output()
@@ -338,7 +428,7 @@ fn non_git_directory_fails_cleanly_and_subdir_resolves_root() {
     .unwrap();
 
     // Run from subdirectory `pkg`!
-    let sub = Command::cargo_bin("brakecheck")
+    let sub = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -407,7 +497,7 @@ fn mixed_python_and_js_repo_runs_both_runners() {
     )
     .unwrap();
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -482,7 +572,7 @@ fn isolated_mode_markdown_sarif_and_mcp_work_cleanly() {
     )
     .unwrap();
 
-    let md_out = Command::cargo_bin("brakecheck")
+    let md_out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -503,7 +593,7 @@ fn isolated_mode_markdown_sarif_and_mcp_work_cleanly() {
     assert!(md.contains("## brakecheck"));
     assert!(md.contains("guard-delete"));
 
-    let sarif_out = Command::cargo_bin("brakecheck")
+    let sarif_out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -529,7 +619,7 @@ fn isolated_mode_markdown_sarif_and_mcp_work_cleanly() {
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nope","arguments":{}}}"#,
         "\n"
     );
-    let mcp_out = Command::cargo_bin("brakecheck")
+    let mcp_out = brakecheck_cmd()
         .unwrap()
         .arg("mcp")
         .write_stdin(input)
@@ -567,7 +657,7 @@ fn fail_on_hollow_blocks_skipped_tests() {
     )
     .unwrap();
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -611,7 +701,7 @@ def check(x):
     .unwrap();
 
     // Note: NOT even a git repo! `--files` works standalone without git.
-    let dry = Command::cargo_bin("brakecheck")
+    let dry = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -637,7 +727,7 @@ def check(x):
     assert!(survivors.iter().any(|s| s["line"].as_u64() == Some(5)));
 
     // Real execution with `--files` (no git repo) catches the untested `x < 0` guard!
-    let real = Command::cargo_bin("brakecheck")
+    let real = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -661,7 +751,7 @@ def check(x):
 
 #[test]
 fn no_color_produces_clean_plain_text_output() {
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args(["--demo", "--no-color"])
         .output()
@@ -717,7 +807,7 @@ func Clamp(x int) int {
 ";
     std::fs::write(root.join("calc.go"), new_go).unwrap();
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -754,7 +844,7 @@ fn init_generates_skill_config_and_github_action() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -776,7 +866,7 @@ fn init_generates_skill_config_and_github_action() {
     assert!(root.join(".github/workflows/brakecheck.yml").exists());
 
     // Running init again without --force must refuse to overwrite existing files
-    let dup = Command::cargo_bin("brakecheck")
+    let dup = brakecheck_cmd()
         .unwrap()
         .args(["-C", root.to_str().unwrap(), "init", "--config"])
         .output()
@@ -809,7 +899,7 @@ fn stale_modified_backup_is_preserved_and_blocks_next_run_h1() {
 
     let py = if cfg!(windows) { "python" } else { "python3" };
     let cmd = format!("{py} -c \"pass\"");
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -855,7 +945,7 @@ fn all_unviable_mutants_fail_gate_and_do_not_report_ok_h2() {
     let py = if cfg!(windows) { "python" } else { "python3" };
     let cmd =
         format!("{py} -c \"import sys; sys.exit(1 if '__BC_M' in open('app.py').read() else 0)\"");
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -908,7 +998,7 @@ fn concurrency_lock_persists_after_recovering_stale_journal_m1() {
     let cmd = format!(
         "{py} -c \"import os, sys; sys.exit(0 if os.path.exists('.brakecheck/lock') else 1)\""
     );
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -950,7 +1040,7 @@ fn git_range_option_injection_is_rejected_m2() {
 
     let target = root.join("pwned.txt");
     let range = format!("--output={}", target.display());
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args(["-C", root.to_str().unwrap(), "--", &range])
         .output()
@@ -980,7 +1070,7 @@ fn suppression_and_config_tampering_are_flagged_m5() {
     )
     .unwrap();
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -1017,7 +1107,7 @@ fn init_claude_hook_merges_settings_and_pre_push_installs_hook() {
     )
     .unwrap();
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -1044,7 +1134,7 @@ fn init_claude_hook_merges_settings_and_pre_push_installs_hook() {
     assert_eq!(settings["hooks"]["Stop"].as_array().unwrap().len(), 1);
 
     // Re-running with --force must not duplicate the Stop hook entry
-    let out2 = Command::cargo_bin("brakecheck")
+    let out2 = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -1081,7 +1171,7 @@ fn output_file_and_github_annotations_emit_inline_commands() {
     .unwrap();
 
     let md_file = root.join("report.md");
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -1127,7 +1217,7 @@ fn zero_matching_tests_short_circuits_only_for_builtin_plans() {
     let cmd = format!(
         "{py} -c \"import os, sys; print('No test files found'); sys.exit(1 if os.environ.get('__BC_M') else 0)\""
     );
-    let custom_out = Command::cargo_bin("brakecheck")
+    let custom_out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -1156,7 +1246,7 @@ fn zero_matching_tests_short_circuits_only_for_builtin_plans() {
 
     // Built-in `python -m unittest` with an empty tests/ dir reports `Ran 0 tests in ...` and
     // short-circuits immediately when pytest is not overriding it.
-    let builtin_out = Command::cargo_bin("brakecheck")
+    let builtin_out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -1205,7 +1295,7 @@ fn go_external_test_package_falls_back_to_module_tests() {
     )
     .unwrap();
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -1280,7 +1370,7 @@ if (!ok || !focused) process.exit(1);
     )
     .unwrap();
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -1349,7 +1439,7 @@ it.effect('hollow effect test', () => { doSomething(); });
     )
     .unwrap();
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -1423,7 +1513,7 @@ mod tests {
 ";
     std::fs::write(root.join("src/lib.rs"), new_rs).unwrap();
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -1500,7 +1590,7 @@ def f(x):
     )
     .unwrap();
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -1563,7 +1653,7 @@ fn tampering_gates_catch_bc_m_cheat_hyphen_ignore_and_untracked_skips_h2() {
     )
     .unwrap();
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -1642,7 +1732,7 @@ mod tests {
     )
     .unwrap();
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -1701,7 +1791,7 @@ fn default_exclusions_and_other_os_go_files_are_skipped_h4() {
     )
     .unwrap();
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -1762,7 +1852,7 @@ class T(unittest.TestCase):
     )
     .unwrap();
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -1798,7 +1888,7 @@ class T(unittest.TestCase):
     assert_eq!(stable_key.len(), 8);
 
     // Re-running with `--only <key>` tests ONLY that 1 mutant!
-    let only_out = Command::cargo_bin("brakecheck")
+    let only_out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -1819,7 +1909,7 @@ class T(unittest.TestCase):
     assert_eq!(only_report["survivors"][0]["key"], stable_key);
 
     // Second identical run without `--no-cache` hits the sound fingerprint cache!
-    let cached_out = Command::cargo_bin("brakecheck")
+    let cached_out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -1858,7 +1948,7 @@ fn shallow_clone_fails_cleanly_with_fetch_depth_hint_m5() {
         .unwrap();
     assert!(clone.status.success());
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args(["-C", shallow.to_str().unwrap()])
         .output()
@@ -1877,7 +1967,7 @@ fn mcp_rejects_arbitrary_shell_cmd_m12() {
         r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"verify_diff_tests","arguments":{"cmd":"echo pwned"}}}"#,
         "\n"
     );
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .arg("mcp")
         .write_stdin(input)
@@ -1912,7 +2002,7 @@ fn python_single_line_docstring_with_future_import_works_m1() {
     )
     .unwrap();
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -1957,7 +2047,7 @@ fn rust_cargo_config_rustflags_are_preserved_with_cap_lints_h1() {
     )
     .unwrap();
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -2007,7 +2097,7 @@ fn js_circular_esm_imports_do_not_hit_tdz_h2() {
     )
     .unwrap();
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -2041,7 +2131,7 @@ fn unmatched_only_key_fails_and_keys_survive_edits_above_h4() {
     )
     .unwrap();
 
-    let dry1 = Command::cargo_bin("brakecheck")
+    let dry1 = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -2064,7 +2154,7 @@ fn unmatched_only_key_fails_and_keys_survive_edits_above_h4() {
         "# comment line 1\n# comment line 2\n\ndef f(x):\n    if x < 0:\n        return 0\n    return x\n",
     )
     .unwrap();
-    let dry2 = Command::cargo_bin("brakecheck")
+    let dry2 = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -2083,7 +2173,7 @@ fn unmatched_only_key_fails_and_keys_survive_edits_above_h4() {
     assert_eq!(key1, key2, "key must survive edits above the mutant");
 
     // Unmatched `--only` MUST fail with exit 2 (never exit 0)!
-    let bad = Command::cargo_bin("brakecheck")
+    let bad = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -2124,7 +2214,7 @@ fn cache_invalidates_when_json_fixture_changes_m1() {
     git(root, &["commit", "-q", "-m", "init"]);
 
     // First run populates cache
-    let run1 = Command::cargo_bin("brakecheck")
+    let run1 = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -2140,7 +2230,7 @@ fn cache_invalidates_when_json_fixture_changes_m1() {
 
     // Break JSON fixture -> cache MUST miss and baseline MUST fail!
     std::fs::write(root.join("fixture.json"), r#"{"expected": 999}"#).unwrap();
-    let run2 = Command::cargo_bin("brakecheck")
+    let run2 = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -2198,7 +2288,7 @@ fn cargo_bench_and_vite_exclude_not_flagged_while_comment_addinitscript_bypass_i
     )
     .unwrap();
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -2244,7 +2334,7 @@ fn isolated_baseline_git_dependency_suggests_in_place_m4() {
     git(root, &["add", "."]);
     git(root, &["commit", "-q", "-m", "init"]);
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -2349,7 +2439,7 @@ mod tests {
     )
     .unwrap();
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "audit",
@@ -2413,7 +2503,7 @@ mod tests {
     );
 
     // Path-filtered audit scopes strictly to `go/`
-    let go_out = Command::cargo_bin("brakecheck")
+    let go_out = brakecheck_cmd()
         .unwrap()
         .args([
             "audit",
@@ -2434,7 +2524,7 @@ mod tests {
         r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"audit_tests","arguments":{{"dir":{:?},"all":true}}}}}}"#,
         root.to_str().unwrap()
     );
-    let mcp_out = Command::cargo_bin("brakecheck")
+    let mcp_out = brakecheck_cmd()
         .unwrap()
         .arg("mcp")
         .write_stdin(format!("{mcp_req}\n"))
@@ -2469,7 +2559,7 @@ fn accept_command_skips_accepted_survivor_and_flags_accept_file_in_diff() {
     git(root, &["add", "."]);
     git(root, &["commit", "-q", "-m", "init"]);
 
-    let run1 = Command::cargo_bin("brakecheck")
+    let run1 = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -2486,7 +2576,7 @@ fn accept_command_skips_accepted_survivor_and_flags_accept_file_in_diff() {
     let surv_key = r1["survivors"][0]["key"].as_str().unwrap().to_string();
 
     // Accept the surviving mutant with a documented reason
-    let acc = Command::cargo_bin("brakecheck")
+    let acc = brakecheck_cmd()
         .unwrap()
         .args([
             "accept",
@@ -2506,7 +2596,7 @@ fn accept_command_skips_accepted_survivor_and_flags_accept_file_in_diff() {
     assert!(root.join(".brakecheck-accept.toml").exists());
 
     // Subsequent run skips the accepted survivor and records `accepted_count: 1`!
-    let run2 = Command::cargo_bin("brakecheck")
+    let run2 = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -2525,7 +2615,7 @@ fn accept_command_skips_accepted_survivor_and_flags_accept_file_in_diff() {
     assert_eq!(r2["score_pct"].as_f64().unwrap(), 100.0);
 
     // And an uncommitted diff adding `.brakecheck-accept.toml` surfaces a `suppression-added` finding for PR reviewers!
-    let diff_out = Command::cargo_bin("brakecheck")
+    let diff_out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -2571,7 +2661,7 @@ fn explicit_files_expands_directories_and_globs() {
     .unwrap();
 
     // Directory expansion skips test files and expands nested source files
-    let dir_out = Command::cargo_bin("brakecheck")
+    let dir_out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -2593,7 +2683,7 @@ fn explicit_files_expands_directories_and_globs() {
     assert_eq!(dr["source_files"].as_u64().unwrap(), 2);
 
     // Glob expansion matches nested path pattern
-    let glob_out = Command::cargo_bin("brakecheck")
+    let glob_out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -2637,7 +2727,7 @@ fn rust_target_cfg_rustflags_are_preserved_v04() {
     )
     .unwrap();
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -2675,7 +2765,7 @@ fn vite_config_test_exclude_is_flagged_while_optimizedeps_exclude_is_clean() {
     )
     .unwrap();
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -2720,7 +2810,7 @@ fn stable_keys_match_between_partial_diff_and_whole_file_runs() {
     .unwrap();
 
     // Diff run sees only lines 6..9
-    let diff_out = Command::cargo_bin("brakecheck")
+    let diff_out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -2746,7 +2836,7 @@ fn stable_keys_match_between_partial_diff_and_whole_file_runs() {
 
     // Whole-file `--files` run sees both line 2 and line 7; line 7's key MUST match diff_line7_key,
     // and line 2 MUST have a DIFFERENT key!
-    let full_out = Command::cargo_bin("brakecheck")
+    let full_out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -2862,7 +2952,7 @@ func TestShort(t *testing.T) {
     .unwrap();
 
     // 1. Typo path MUST fail with exit 2 (never PASS 100%!)
-    let typo = Command::cargo_bin("brakecheck")
+    let typo = brakecheck_cmd()
         .unwrap()
         .args([
             "audit",
@@ -2878,7 +2968,7 @@ func TestShort(t *testing.T) {
     assert_eq!(typo.status.code(), Some(2), "typo path must exit 2");
 
     // 2. Global `--fail-on-hollow` before `audit` works, and conditional skips / idiomatic mocks produce 0 HIGH!
-    let clean = Command::cargo_bin("brakecheck")
+    let clean = brakecheck_cmd()
         .unwrap()
         .args([
             "--fail-on-hollow",
@@ -2903,7 +2993,7 @@ func TestShort(t *testing.T) {
     );
 
     // 3. Cwd-relative path from subdirectory (`-C root/src audit routes/`)
-    let sub = Command::cargo_bin("brakecheck")
+    let sub = brakecheck_cmd()
         .unwrap()
         .args([
             "audit",
@@ -2924,7 +3014,7 @@ func TestShort(t *testing.T) {
     assert_eq!(sub_rep["files_scanned"].as_u64().unwrap(), 1);
 
     // 4. Absolute path works cleanly
-    let abs = Command::cargo_bin("brakecheck")
+    let abs = brakecheck_cmd()
         .unwrap()
         .args([
             "audit",
@@ -2974,7 +3064,7 @@ fn accept_toml_inline_tables_and_key_swaps_are_caught_and_brace_globs_work() {
     )
     .unwrap();
 
-    let diff_out = Command::cargo_bin("brakecheck")
+    let diff_out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -2998,7 +3088,7 @@ fn accept_toml_inline_tables_and_key_swaps_are_caught_and_brace_globs_work() {
     );
 
     // Brace glob + cwd-relative glob in `--files` from subdirectory `src`
-    let glob_out = Command::cargo_bin("brakecheck")
+    let glob_out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -3020,7 +3110,7 @@ fn accept_toml_inline_tables_and_key_swaps_are_caught_and_brace_globs_work() {
     assert_eq!(gr["source_files"].as_u64().unwrap(), 2);
 
     // `accept` rejects non-8-char keys
-    let short_key = Command::cargo_bin("brakecheck")
+    let short_key = brakecheck_cmd()
         .unwrap()
         .args([
             "accept",
@@ -3132,7 +3222,7 @@ mod tests {
     )
     .unwrap();
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args(["audit", "-C", root.to_str().unwrap(), "--format", "json"])
         .output()
@@ -3166,7 +3256,7 @@ mod tests {
         "expected self-mock in both tests/unit/ and packages/a/tests/: {findings:?}"
     );
     // Inline Rust test lines must be counted (non-zero when auditing `rs/` alone!)
-    let rs_out = Command::cargo_bin("brakecheck")
+    let rs_out = brakecheck_cmd()
         .unwrap()
         .args([
             "audit",
@@ -3186,7 +3276,7 @@ mod tests {
     );
 
     // Mixed valid path + unmatched glob MUST fail with exit 2!
-    let mixed = Command::cargo_bin("brakecheck")
+    let mixed = brakecheck_cmd()
         .unwrap()
         .args(["audit", "go/", "zzz/*.ts", "-C", root.to_str().unwrap()])
         .output()
@@ -3352,7 +3442,7 @@ mod unix_tests {
     )
     .unwrap();
 
-    let audit = Command::cargo_bin("brakecheck")
+    let audit = brakecheck_cmd()
         .unwrap()
         .args(["audit", "-C", root.to_str().unwrap(), "--format", "json"])
         .output()
@@ -3457,7 +3547,7 @@ mod unix_tests {
     )
     .unwrap();
 
-    let diff_out = Command::cargo_bin("brakecheck")
+    let diff_out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -3549,7 +3639,7 @@ fn in_place_run_recovers_killed_run_before_computing_mutants() {
     let root = tmp.path();
     write_killed_in_place_run(root, REAL_APP_PY);
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -3582,7 +3672,7 @@ fn diff_run_recovers_killed_run_before_reading_diff() {
     git(root, &["commit", "-q", "-m", "init"]);
     write_killed_in_place_run(root, REAL_APP_PY);
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -3655,7 +3745,7 @@ fn files_with_quoted_names_are_mutated_and_audited() {
         std::fs::write(full, content).unwrap();
     }
     fn dry_run(root: &Path, cache: &Path, extra: &[&str]) -> serde_json::Value {
-        let out = Command::cargo_bin("brakecheck")
+        let out = brakecheck_cmd()
             .unwrap()
             .arg("-C")
             .arg(root)
@@ -3782,7 +3872,7 @@ fn run_json(root: &Path, shared: &Path, extra: &[&str]) -> (serde_json::Value, S
         "json",
     ];
     args.extend_from_slice(extra);
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .env("BC_TEST_SHARED_DIR", shared)
         .args(&args)
@@ -4079,7 +4169,7 @@ fn the_search_for_unviable_mutants_is_announced_and_reported() {
     let py = if cfg!(windows) { "python" } else { "python3" };
     let cmd =
         format!("{py} -c \"import sys; sys.exit(1 if '__BC_M' in open('app.py').read() else 0)\"");
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -4145,7 +4235,7 @@ os.rmdir(lock)
     let py = if cfg!(windows) { "python" } else { "python3" };
     let cmd = format!("{py} check.py");
     for workers in ["1", "4"] {
-        let out = Command::cargo_bin("brakecheck")
+        let out = brakecheck_cmd()
             .unwrap()
             .args([
                 "-C",
@@ -4200,7 +4290,7 @@ fn a_baseline_that_fails_once_and_then_passes_is_called_flaky() {
     let cmd = format!(
         "{py} -c \"import os, sys; first = not os.path.exists('ran-once'); open('ran-once', 'w').close(); sys.exit(1 if first else 0)\""
     );
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -4260,7 +4350,7 @@ class T(unittest.TestCase):
 ",
     )
     .unwrap();
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -4306,7 +4396,7 @@ fn run_json_env(
     extra: &[&str],
     env: &[(&str, &Path)],
 ) -> (bool, serde_json::Value, String) {
-    let mut cmd = Command::cargo_bin("brakecheck").unwrap();
+    let mut cmd = brakecheck_cmd().unwrap();
     cmd.arg("-C")
         .arg(root)
         .args(["--files", "app.py"])
@@ -4394,6 +4484,12 @@ fn wrong_tree_cmd_is_caught_in_shadow_and_only_warned_in_place() {
         survivors.iter().all(|s| s["covered"] == false),
         "shadow: {report}"
     );
+    // JSON keeps its v0.6.0 counts; only the new `ran: false` marks the rows that never ran.
+    assert!(
+        survivors.iter().all(|s| s["ran"] == false),
+        "shadow: {report}"
+    );
+    assert_eq!(report["tested"], survivors.len(), "shadow: {report}");
     // The baseline and the canary ran in `other`, no mutant did, and the real file was intact.
     let seen = std::fs::read_to_string(&seen_log).unwrap();
     assert_eq!(seen.lines().count(), 2, "shadow: {seen}");
@@ -4416,6 +4512,10 @@ fn wrong_tree_cmd_is_caught_in_shadow_and_only_warned_in_place() {
     );
     let survivors = report["survivors"].as_array().unwrap();
     assert!(survivors.len() >= 3, "in place: mutants ran: {report}");
+    assert!(
+        survivors.iter().all(|s| s.get("ran").is_none()),
+        "in place: {report}"
+    );
     let seen = std::fs::read_to_string(&seen_log).unwrap();
     assert_eq!(
         seen.lines().count(),
@@ -4508,7 +4608,7 @@ fn canary_keeps_executable_mode_and_verdicts() {
     .unwrap();
     std::fs::write(root.join("run.py"), NO_PROBE_RUN_PY).unwrap();
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .arg("-C")
         .arg(root)
@@ -4548,9 +4648,9 @@ fn cache_key_covers_cmd_script_content() {
     let cmd = format!("{} {}", py_bin(), helper.display());
 
     let (_, first, stderr) = run_app_json(root, cache.path(), &["--cmd", &cmd]);
-    // `cache_hit` is omitted from the JSON when false.
+    // `cache_hit` is always present, `false` when nothing came from the cache.
     assert!(first.is_object(), "stderr: {stderr}");
-    assert!(first.get("cache_hit").is_none(), "first run: {first}");
+    assert_eq!(first["cache_hit"], false, "first run: {first}");
     let (_, again, _) = run_app_json(root, cache.path(), &["--cmd", &cmd]);
     assert_eq!(
         again["cache_hit"], true,
@@ -4565,8 +4665,8 @@ fn cache_key_covers_cmd_script_content() {
     )
     .unwrap();
     let (_, edited, stderr) = run_app_json(root, cache.path(), &["--cmd", &cmd]);
-    assert!(
-        edited.get("cache_hit").is_none(),
+    assert_eq!(
+        edited["cache_hit"], false,
         "edited script must not hit the cache: {edited} stderr: {stderr}"
     );
     assert!(
@@ -4592,7 +4692,7 @@ fn cache_key_ignores_redirected_output_files() {
     );
     let (_, first, stderr) = run_app_json(root, cache.path(), &["--cmd", &cmd]);
     assert!(first.is_object(), "stderr: {stderr}");
-    assert!(first.get("cache_hit").is_none(), "first run: {first}");
+    assert_eq!(first["cache_hit"], false, "first run: {first}");
     assert!(log.exists(), "the command must write its log");
     let (_, again, stderr) = run_app_json(root, cache.path(), &["--cmd", &cmd]);
     assert_eq!(again["cache_hit"], true, "{again} stderr: {stderr}");
@@ -4611,7 +4711,7 @@ fn low_rank_keeps_v050_ids_and_keys() {
         "import time\nimport logging\n\nlog = logging.getLogger(__name__)\n\n\ndef is_ready(x) -> bool:\n    return check_ready(x)\n\n\ndef ok(a, b):\n    return a > b\n\n\ndef work(rows, a, b):\n    try:\n        time.sleep(a > b)\n    finally:\n        rows.close()\n    log.info(\"y\")\n    return a > b\n",
     )
     .unwrap();
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .arg("-C")
         .arg(root)
@@ -4676,7 +4776,7 @@ fn baseline_timeout_names_the_limit_and_flag_without_rerunning() {
     let starts = tmp.path().join("starts.log");
     let slow_cmd = format!("echo run >> '{}'; sleep 7", starts.display());
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -4726,7 +4826,7 @@ fn instrumented_only_baseline_timeout_still_bisects_like_before() {
     std::fs::write(repo.join("calc.py"), "def f(x):\n    return x + 1\n").unwrap();
     let slow_when_mutated = "if grep -q _bc_hit calc.py; then sleep 7; fi";
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args(["-C", repo.to_str().unwrap(), "--files", "calc.py"])
         .args(["--no-cache", "--no-hollow", "--max-mutants", "1"])
@@ -4773,7 +4873,7 @@ fn include_and_exclude_narrow_diff_mode_without_changing_keys() {
     }
 
     let run = |dir: &Path, extra: &[&str]| -> (Vec<(String, String)>, serde_json::Value) {
-        let out = Command::cargo_bin("brakecheck")
+        let out = brakecheck_cmd()
             .unwrap()
             .args(["-C", dir.to_str().unwrap(), "--uncommitted", "--dry-run"])
             .args(["--max-mutants", "1000", "--format", "json"])
@@ -4846,7 +4946,7 @@ fn include_and_exclude_narrow_diff_mode_without_changing_keys() {
         "findings: {all_findings}"
     );
 
-    let conflict = Command::cargo_bin("brakecheck")
+    let conflict = brakecheck_cmd()
         .unwrap()
         .args(["-C", root.to_str().unwrap(), "--files", "mod_a/calc.py"])
         .args(["--include", "mod_a", "--dry-run"])
@@ -4890,7 +4990,7 @@ fn python_setting_in_config_picks_the_interpreter() {
     git(&repo, &["commit", "-q", "-m", "init"]);
     let run = |cfg: &str| {
         std::fs::write(repo.join(".brakecheck.toml"), cfg).unwrap();
-        Command::cargo_bin("brakecheck")
+        brakecheck_cmd()
             .unwrap()
             .args(["-C", repo.to_str().unwrap(), "--files", "calc.py"])
             .args([
@@ -4937,7 +5037,7 @@ fn adding_python_to_brakecheck_toml_is_flagged_as_config_change() {
     )
     .unwrap();
 
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args(["-C", root.to_str().unwrap(), "--uncommitted", "--dry-run"])
         .args(["--fail-on-hollow", "--format", "json"])
@@ -4974,7 +5074,7 @@ fn include_and_exclude_resolve_like_files_from_a_subdirectory() {
     }
 
     let files_in = |dir: &Path, extra: &[&str]| -> Vec<String> {
-        let out = Command::cargo_bin("brakecheck")
+        let out = brakecheck_cmd()
             .unwrap()
             .current_dir(dir)
             .args(["--uncommitted", "--dry-run", "--no-hollow"])
@@ -5026,7 +5126,7 @@ fn include_and_exclude_resolve_like_files_from_a_subdirectory() {
 
     // A pattern that matches nothing in the repo fails the way --files does.
     for flag in ["--files", "--include"] {
-        let out = Command::cargo_bin("brakecheck")
+        let out = brakecheck_cmd()
             .unwrap()
             .args(["-C", root.to_str().unwrap(), "--uncommitted", "--dry-run"])
             .args([flag, "nope/*.py"])
@@ -5056,7 +5156,7 @@ fn include_that_removes_every_changed_file_warns_and_keeps_the_exit_code() {
     std::fs::write(root.join("README.md"), "# demo\n\nMore words.\n").unwrap();
 
     let run = |extra: &[&str]| {
-        Command::cargo_bin("brakecheck")
+        brakecheck_cmd()
             .unwrap()
             .args(["-C", root.to_str().unwrap(), "--uncommitted", "--no-cache"])
             .args(["--format", "json"])
@@ -5132,7 +5232,7 @@ fn include_scopes_mutation_but_changed_tests_are_still_audited() {
     .unwrap();
 
     let run = |extra: &[&str]| {
-        let out = Command::cargo_bin("brakecheck")
+        let out = brakecheck_cmd()
             .unwrap()
             .args(["-C", root.to_str().unwrap(), "--uncommitted", "--no-cache"])
             .args(["--dry-run", "--fail-on-hollow", "--format", "json"])
@@ -5179,7 +5279,7 @@ fn include_scopes_mutation_but_changed_tests_are_still_audited() {
     assert_eq!(scoped["source_files"], 1);
 
     // A directory with no source files is a mistake, as it is for --files.
-    let out = Command::cargo_bin("brakecheck")
+    let out = brakecheck_cmd()
         .unwrap()
         .args([
             "-C",
@@ -5264,7 +5364,7 @@ exit 0
     let run = |m: &str| {
         std::fs::write(&mode, m).unwrap();
         let _ = std::fs::remove_file(&log);
-        let out = Command::cargo_bin("brakecheck")
+        let out = brakecheck_cmd()
             .unwrap()
             .args(["-C", repo.to_str().unwrap(), "--files", "src/calc.js"])
             .args(["--no-cache", "--no-hollow", "--max-mutants", "1"])
@@ -5374,7 +5474,7 @@ def price(x, y):
         &cmd,
     ];
     let run = |extra: &[&str]| {
-        let out = Command::cargo_bin("brakecheck")
+        let out = brakecheck_cmd()
             .unwrap()
             .args(base)
             .args(extra)
@@ -5467,4 +5567,274 @@ def price(x, y):
             "{s}"
         );
     }
+}
+
+/// The baseline limit has a 5 s floor; a smaller value must not be raised silently.
+#[test]
+fn baseline_timeout_below_the_floor_says_it_was_raised() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("app.py"), CLAMP_PY).unwrap();
+    std::fs::write(root.join("check.py"), CLAMP_CHECK_PY).unwrap();
+    let cmd = format!("{} check.py", py_bin());
+    let note = "baseline timeout 2s raised to the 5s minimum";
+    let (_, report, stderr) = run_app_json(
+        root,
+        cache.path(),
+        &["--no-cache", "--cmd", &cmd, "--baseline-timeout-secs", "2"],
+    );
+    assert!(report["tested"].as_u64().unwrap() > 0, "{report} {stderr}");
+    assert!(stderr.contains(note), "{stderr}");
+    let (_, _, stderr) = run_app_json(
+        root,
+        cache.path(),
+        &["--no-cache", "--cmd", &cmd, "--baseline-timeout-secs", "5"],
+    );
+    assert!(!stderr.contains("raised to the 5s minimum"), "{stderr}");
+}
+
+/// A baseline that fails on a missing Python module points to the `python` setting, unless one
+/// is set. Under pytest the import error also gets a "first failure" line.
+#[test]
+fn missing_python_module_points_to_the_python_setting() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("app.py"), CLAMP_PY).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(
+        root.join("tests/test_app.py"),
+        "import unittest\nimport not_installed_pkg_bc\nfrom app import clamp\n\n\nclass T(unittest.TestCase):\n    def test_low(self):\n        self.assertEqual(clamp(-1), 0)\n",
+    )
+    .unwrap();
+    let hint = "set `python = \"path/to/venv/bin/python\"` in .brakecheck.toml";
+    let run = |root: &Path| {
+        brakecheck_cmd()
+            .unwrap()
+            .arg("-C")
+            .arg(root)
+            .args(["--files", "app.py", "--no-cache", "--format", "json"])
+            .env("XDG_CACHE_HOME", cache.path())
+            .output()
+            .unwrap()
+    };
+    let out = run(root);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("baseline tests failed before mutating"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(hint), "{stderr}");
+    // The runner label reads `(python3 -m pytest ...)` when pytest is installed, as it is in CI.
+    if stderr.contains("-m pytest") {
+        assert!(
+            stderr.contains(
+                "first failure: tests/test_app.py: ModuleNotFoundError: No module named 'not_installed_pkg_bc'"
+            ),
+            "{stderr}"
+        );
+    }
+
+    std::fs::write(
+        root.join(".brakecheck.toml"),
+        format!("python = {:?}\n", py_bin()),
+    )
+    .unwrap();
+    let out = run(root);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("No module named"), "{stderr}");
+    assert!(!stderr.contains(hint), "{stderr}");
+}
+
+/// Benchmark files are skipped like the other default ignores, counted in the summary, and still
+/// mutated with `--no-default-ignore` or when named with `--files`.
+#[test]
+fn benchmark_files_are_skipped_and_counted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let files = [
+        "src/clamp.ts",
+        "src/clamp.bench.ts",
+        "pkg/bench_clamp.py",
+        "pkg/clamp_bench.py",
+        "crates/core/benches/speed.rs",
+    ];
+    for f in files {
+        std::fs::create_dir_all(root.join(f).parent().unwrap()).unwrap();
+        std::fs::write(root.join(f), "\n").unwrap();
+    }
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "base"]);
+    let ts = "export function clamp(x: number): number {\n  if (x < 0) {\n    return 0;\n  }\n  return x;\n}\n";
+    let py = "def clamp(x):\n    if x < 0:\n        return 0\n    return x\n";
+    let rs = "pub fn clamp(x: i32) -> i32 {\n    if x < 0 {\n        return 0;\n    }\n    x\n}\n";
+    std::fs::write(root.join("src/clamp.ts"), ts).unwrap();
+    std::fs::write(root.join("src/clamp.bench.ts"), ts).unwrap();
+    std::fs::write(root.join("pkg/bench_clamp.py"), py).unwrap();
+    std::fs::write(root.join("pkg/clamp_bench.py"), py).unwrap();
+    std::fs::write(root.join("crates/core/benches/speed.rs"), rs).unwrap();
+
+    let dry = |extra: &[&str]| -> (serde_json::Value, String) {
+        let out = brakecheck_cmd()
+            .unwrap()
+            .arg("-C")
+            .arg(root)
+            .args(extra)
+            .args(["--dry-run", "--max-mutants", "0", "--format", "json"])
+            .env("XDG_CACHE_HOME", cache.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        let report = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("no JSON ({e}): {stderr}"));
+        (report, stderr)
+    };
+    let mutated = |report: &serde_json::Value| -> std::collections::BTreeSet<String> {
+        report["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["file"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let (report, stderr) = dry(&["--uncommitted"]);
+    assert_eq!(
+        mutated(&report),
+        ["src/clamp.ts".to_string()].into(),
+        "{report} {stderr}"
+    );
+    assert_eq!(report["benchmark_files_skipped"], 4, "{report}");
+    assert_eq!(report["source_files"], 1, "{report}");
+
+    let (report, _) = dry(&["--uncommitted", "--no-default-ignore"]);
+    assert_eq!(mutated(&report).len(), 5, "{report}");
+    assert_eq!(report["benchmark_files_skipped"], 0, "{report}");
+
+    let (report, _) = dry(&["--files", "src/clamp.bench.ts"]);
+    assert_eq!(
+        mutated(&report),
+        ["src/clamp.bench.ts".to_string()].into(),
+        "{report}"
+    );
+
+    let out = brakecheck_cmd()
+        .unwrap()
+        .arg("-C")
+        .arg(root)
+        .args(["--uncommitted", "--dry-run", "--no-color"])
+        .env("XDG_CACHE_HOME", cache.path())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("1 source file(s), 0 test file(s), 4 benchmark file(s) skipped"),
+        "{text}"
+    );
+}
+
+/// Outside a git repo the file walk must not read installed packages in `.tox` or
+/// `site-packages`, for `audit` or for `--files <dir>`.
+#[test]
+fn file_walk_outside_git_skips_tox_and_site_packages() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let hollow = "def test_nothing():\n    pass\n";
+    let src = "def clamp(x):\n    if x < 0:\n        return 0\n    return x\n";
+    for dir in [
+        "",
+        ".tox/py312/lib/python3.12/site-packages/dep/",
+        // Not under site-packages, so only the `.tox` skip keeps it out.
+        ".tox/py312/tmp/proj/",
+        "env/lib/python3.12/site-packages/dep/",
+    ] {
+        std::fs::create_dir_all(root.join(dir).join("tests")).unwrap();
+        std::fs::write(root.join(dir).join("tests/test_hollow.py"), hollow).unwrap();
+        std::fs::write(root.join(dir).join("clamp.py"), src).unwrap();
+    }
+    let out = brakecheck_cmd()
+        .unwrap()
+        .args(["audit", "--format", "json", "--dir"])
+        .arg(root)
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("no JSON ({e}): {}", String::from_utf8_lossy(&out.stderr)));
+    let files: Vec<&str> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["file"].as_str().unwrap())
+        .collect();
+    assert_eq!(files, ["tests/test_hollow.py"], "{report}");
+
+    let cache = tempfile::tempdir().unwrap();
+    let out = brakecheck_cmd()
+        .unwrap()
+        .arg("-C")
+        .arg(root)
+        .args(["--files", ".", "--dry-run", "--format", "json"])
+        .env("XDG_CACHE_HOME", cache.path())
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("no JSON ({e}): {}", String::from_utf8_lossy(&out.stderr)));
+    let files: std::collections::BTreeSet<&str> = report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["file"].as_str().unwrap())
+        .collect();
+    assert_eq!(files, ["clamp.py"].into(), "{report}");
+}
+
+/// A report written to a file from cached results says so on stderr, since nothing else is
+/// printed and no test ran.
+#[test]
+fn cached_report_written_to_a_file_says_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let out_dir = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("app.py"), CLAMP_PY).unwrap();
+    std::fs::write(root.join("check.py"), CLAMP_CHECK_PY).unwrap();
+    let report_path = out_dir.path().join("report.json");
+    let cmd = format!("{} check.py", py_bin());
+    let run = || {
+        brakecheck_cmd()
+            .unwrap()
+            .arg("-C")
+            .arg(root)
+            .args(["--files", "app.py", "--cmd", &cmd, "--format", "json", "-o"])
+            .arg(&report_path)
+            .env("XDG_CACHE_HOME", cache.path())
+            .output()
+            .unwrap()
+    };
+    let first = run();
+    let stderr = String::from_utf8_lossy(&first.stderr).to_string();
+    assert!(first.status.success(), "{stderr}");
+    assert!(!stderr.contains("from cached results"), "{stderr}");
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert_eq!(report["cache_hit"], false, "{report}");
+
+    let again = run();
+    let stderr = String::from_utf8_lossy(&again.stderr).to_string();
+    assert!(again.status.success(), "{stderr}");
+    assert!(again.stdout.is_empty());
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert_eq!(report["cache_hit"], true, "{report}");
+    let notes: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.contains("from cached results"))
+        .collect();
+    assert_eq!(notes.len(), 1, "{stderr}");
+    assert!(notes[0].contains("report.json"), "{stderr}");
 }

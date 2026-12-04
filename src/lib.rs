@@ -58,6 +58,19 @@ const DEFAULT_IGNORE_GLOBS: &[&str] = &[
     "**/*.stories.*",
 ];
 
+/// Benchmarks are neither tests nor shipped code, so their mutants always survive. Skipped like the
+/// default ignores above (and kept with them by `--files` and `--no-default-ignore`), but counted
+/// apart so the summary can say how many there were.
+const BENCHMARK_GLOBS: &[&str] = &[
+    // `benches/` is Cargo's folder name. At the top level it has always been ignored whatever it
+    // holds; deeper down only Rust files count, since `src/benches/` can be product code elsewhere.
+    "benches/**",
+    "**/benches/**/*.rs",
+    "**/*.bench.{ts,tsx,js,jsx,mjs}",
+    "**/bench_*.py",
+    "**/*_bench.py",
+];
+
 fn match_segment(pat: &str, seg: &str) -> bool {
     let p: Vec<char> = pat.chars().collect();
     let s: Vec<char> = seg.chars().collect();
@@ -153,12 +166,32 @@ fn is_ignored(rel_path: &str, ignore_globs: &[String]) -> bool {
     ignore_globs.iter().any(|pat| glob_matches(pat, rel_path))
 }
 
-pub fn is_default_ignored_path(rel_path: &str) -> bool {
-    is_default_ignored(rel_path)
+/// Default ignores for the `--files <dir>` walk. A folder the user named that is itself a
+/// benchmark folder is taken at their word: the benchmark patterns do not apply inside it.
+pub fn is_default_ignored_in_dir(rel_path: &str, named_dir_is_benchmarks: bool) -> bool {
+    is_on_default_ignore_list(rel_path) || (!named_dir_is_benchmarks && is_benchmark_file(rel_path))
+}
+
+/// True when a repo-relative folder is, or sits inside, a `benches` folder.
+pub fn is_benchmark_dir(rel_dir: &str) -> bool {
+    rel_dir
+        .replace('\\', "/")
+        .split('/')
+        .any(|seg| seg == "benches")
+}
+
+fn is_on_default_ignore_list(rel_path: &str) -> bool {
+    DEFAULT_IGNORE_GLOBS
+        .iter()
+        .any(|pat| glob_matches(pat, rel_path))
 }
 
 fn is_default_ignored(rel_path: &str) -> bool {
-    DEFAULT_IGNORE_GLOBS
+    is_on_default_ignore_list(rel_path) || is_benchmark_file(rel_path)
+}
+
+fn is_benchmark_file(rel_path: &str) -> bool {
+    BENCHMARK_GLOBS
         .iter()
         .any(|pat| glob_matches(pat, rel_path))
 }
@@ -269,6 +302,8 @@ fn collect_repo_files_for_audit(repo_root: &Path) -> Vec<String> {
                         | "__pycache__"
                         | "coverage"
                         | "vendor"
+                        | ".tox"
+                        | "site-packages"
                 ) {
                     continue;
                 }
@@ -1417,6 +1452,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
 
     let mut source_files = 0usize;
     let mut test_files = 0usize;
+    let mut benchmark_files_skipped = 0usize;
     let mut tests_audited = 0usize;
     let mut candidates = Vec::new();
     let mut hollow_findings = if opts.no_hollow {
@@ -1466,6 +1502,22 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             // Skip default-excluded non-production files (config files, conftest.py, build.rs, benches,
             // examples, migrations, scripts, generated files) unless explicitly passed via `--files` or `--no-default-ignore`.
             if !explicit_files_mode && !opts.no_default_ignore && is_default_ignored(rel_path) {
+                if is_benchmark_file(rel_path) {
+                    if in_scope {
+                        benchmark_files_skipped += 1;
+                    }
+                    // A file that only the benchmark patterns skip is not mutated, but its inline
+                    // Rust tests are still audited, as they were before those patterns existed.
+                    if lang_id == LanguageId::Rust
+                        && !opts.no_hollow
+                        && !is_on_default_ignore_list(rel_path)
+                        && let Ok(mut inline_res) =
+                            lang::audit_hollow_tests_detailed(rel_path, lang_id, &src, lines, false)
+                    {
+                        tests_audited += inline_res.tests_scanned;
+                        hollow_findings.append(&mut inline_res.findings);
+                    }
+                }
                 continue;
             }
             if in_scope {
@@ -1588,6 +1640,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             runner: "dry-run".to_string(),
             source_files,
             test_files,
+            benchmark_files_skipped,
             tests_audited,
             total_candidates,
             accepted_count,
@@ -1618,6 +1671,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             runner: "none".to_string(),
             source_files,
             test_files,
+            benchmark_files_skipped,
             tests_audited,
             total_candidates,
             accepted_count,
@@ -1650,6 +1704,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             runner: cached.runner,
             source_files,
             test_files,
+            benchmark_files_skipped,
             tests_audited,
             total_candidates,
             accepted_count,
@@ -1717,6 +1772,12 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         copied_file_count = usize::MAX;
     }
 
+    if opts.baseline_timeout_secs < 5 {
+        eprintln!(
+            "brakecheck: note: baseline timeout {}s raised to the 5s minimum",
+            opts.baseline_timeout_secs
+        );
+    }
     let groups = runner::partition_mutant_groups(&work_dir, &selected, &opts.cmds);
     let mut all_outcomes = Vec::with_capacity(selected.len());
     let mut all_warnings = scope_warnings;
@@ -1813,7 +1874,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             Err(first_err) if first_err.is::<runner::CanaryRestoreError>() => {
                 return Err(first_err);
             }
-            Err(first_err) => {
+            Err(mut first_err) => {
                 // Check if the UNINSTRUMENTED baseline actually passes.
                 let mut clean_timed_out = false;
                 let clean_plan = runner::prepare_plan_for_group(
@@ -1850,6 +1911,12 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                     return Err(first_err);
                 }
                 if !uninstrumented_ok {
+                    if family == "python"
+                        && opts.python.is_none()
+                        && let Some(failed) = first_err.downcast_mut::<runner::BaselineFailed>()
+                    {
+                        failed.point_to_python_setting();
+                    }
                     // If running in an isolated shadow copy, check whether tests pass in the real repo
                     // (e.g. tests that shell out to `git` or read repo-relative paths outside the shadow copy).
                     if use_isolated
@@ -2011,6 +2078,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         runner: runner_label,
         source_files,
         test_files,
+        benchmark_files_skipped,
         tests_audited,
         total_candidates,
         accepted_count,
@@ -2030,7 +2098,61 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cmd_script_words, glob_matches};
+    use super::{cmd_script_words, glob_matches, is_benchmark_file, is_default_ignored};
+
+    #[test]
+    fn benchmark_files_are_default_ignored_at_any_depth() {
+        for bench in [
+            "src/index.bench.ts",
+            "index.bench.tsx",
+            "lib/a.bench.js",
+            "a.bench.jsx",
+            "pkg/x/y.bench.mjs",
+            "bench_parse.py",
+            "pkg/bench_parse.py",
+            "parse_bench.py",
+            "pkg/sub/parse_bench.py",
+            "benches/speed.rs",
+            "crates/core/benches/speed.rs",
+            "crates/core/benches/inner/speed.rs",
+        ] {
+            assert!(is_benchmark_file(bench), "{bench}");
+            assert!(is_default_ignored(bench), "{bench}");
+        }
+        for source in [
+            "src/bench.ts",
+            "src/benchmark.ts",
+            "src/index.ts",
+            "src/a.bench.cjs.map",
+            "bench.py",
+            "benchmark_utils.py",
+            "pkg/workbench_ui.py",
+            "src/benches.rs",
+            "crates/core/src/bench.rs",
+            // Below the top level a `benches` folder is only Cargo's when it holds Rust.
+            "src/benches/seating.ts",
+            "app/benches/park.py",
+            "internal/benches/load.go",
+        ] {
+            assert!(!is_benchmark_file(source), "{source}");
+            assert!(!is_default_ignored(source), "{source}");
+        }
+        // `--files <dir>`: a named benchmark folder is taken at the user's word, anything else
+        // keeps skipping benchmark files inside it.
+        assert!(super::is_benchmark_dir("crates/core/benches"));
+        assert!(super::is_benchmark_dir("crates/core/benches/inner"));
+        assert!(!super::is_benchmark_dir("crates/core/src"));
+        assert!(!super::is_default_ignored_in_dir(
+            "crates/core/benches/speed.rs",
+            true
+        ));
+        assert!(super::is_default_ignored_in_dir(
+            "crates/core/benches/speed.rs",
+            false
+        ));
+        // The older default ignores still apply inside a named benchmark folder.
+        assert!(super::is_default_ignored_in_dir("benches/speed.rs", true));
+    }
 
     #[test]
     fn cmd_script_words_keep_code_and_skip_output_files() {

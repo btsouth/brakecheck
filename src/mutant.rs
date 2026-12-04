@@ -193,7 +193,8 @@ pub struct MutantOutcome {
     #[serde(default)]
     pub covered: Option<bool>,
     /// Test file in the same package whose name matches this source file by convention, if one
-    /// exists. Filled for survivors only; `null` on every other entry.
+    /// exists. Filled for survivors; on a kill it is the file of `failed_test` when that id names
+    /// one. `null` otherwise.
     #[serde(default)]
     pub nearest_test: Option<String>,
     /// The test that failed with this mutant active, as the runner printed it.
@@ -210,6 +211,11 @@ pub struct MutantOutcome {
     /// when rerun alone: the failure that did not reproduce.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreproduced_failure: Option<String>,
+    /// `false` on a mutant that was not run because a custom `--cmd` still passed with its file
+    /// made unparseable (the command tests another tree). Absent on every other entry. Such a
+    /// mutant is still counted under `tested` and `survived_count`, as in v0.6.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran: Option<bool>,
 }
 
 impl MutantOutcome {
@@ -233,6 +239,7 @@ impl MutantOutcome {
             failure_line: None,
             confirmed: None,
             unreproduced_failure: None,
+            ran: None,
         }
     }
 }

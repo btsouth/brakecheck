@@ -265,7 +265,7 @@ pub fn collect_mutants(
                             let bool_none =
                                 repl == "None" && python_returns_bool(node, expr, source);
                             let mut hint = format!(
-                                "Assert the return value at {}:{} — returning `{repl}` left all tests passing.",
+                                "Assert the return value at {}:{}; returning `{repl}` left all tests passing.",
                                 rel_path, line
                             );
                             if bool_none {

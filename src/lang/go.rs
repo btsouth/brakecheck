@@ -310,7 +310,97 @@ pub fn collect_mutants(
     }
 
     walk(tree.root_node(), rel_path, source, changed_lines, &mut out);
+    let paths = import_paths(tree.root_node(), source);
+    if imports_prometheus(&paths) {
+        // With a third-party atomic package in the same file a bare `.Inc()` cannot be told from
+        // a metric, so only the `.WithLabelValues(...)` chains rank low there.
+        let chains_only = imports_third_party_atomic(&paths);
+        for m in out.iter_mut().filter(|m| m.kind == MutantKind::CallDelete) {
+            // The statement and its call share a span, so this finds the call itself.
+            let node = tree
+                .root_node()
+                .descendant_for_byte_range(m.start_byte, m.end_byte);
+            let call = match node {
+                Some(n) if n.kind() == "expression_statement" => n.named_child(0),
+                other => other,
+            };
+            if call.is_some_and(|c| is_prometheus_update(c, source, chains_only)) {
+                m.impact = Impact::Low;
+            }
+        }
+    }
     Ok(out)
+}
+
+/// Import paths of the file, without their quotes.
+fn import_paths<'a>(root: Node<'_>, source: &'a str) -> Vec<&'a str> {
+    let mut cursor = root.walk();
+    root.named_children(&mut cursor)
+        .filter(|n| n.kind() == "import_declaration")
+        .flat_map(|decl| {
+            // Every quoted string in an import declaration is a path.
+            node_text(decl, source).split('"').skip(1).step_by(2)
+        })
+        .collect()
+}
+
+/// True when the file imports a Prometheus client package: a path with a segment that is exactly
+/// `prometheus` (`github.com/prometheus/client_golang/prometheus` and its subpackages), so a
+/// lookalike such as `acme/prometheus-lite` does not count.
+fn imports_prometheus(paths: &[&str]) -> bool {
+    paths
+        .iter()
+        .any(|p| p.contains('/') && p.split('/').any(|seg| seg == "prometheus"))
+}
+
+/// True when the file imports a third-party `atomic` package (`go.uber.org/atomic`), whose
+/// counters have `Inc()` too and are real logic. The standard `sync/atomic` types have no `Inc`.
+fn imports_third_party_atomic(paths: &[&str]) -> bool {
+    paths
+        .iter()
+        .any(|p| *p != "sync/atomic" && p.rsplit('/').next() == Some("atomic") && p.contains('/'))
+}
+
+/// A Prometheus metric update used as a statement: `x.Inc()`, `x.Observe(v)`, or any call
+/// chained on `.WithLabelValues(...)`. Only meaningful in a file that imports Prometheus: a bare
+/// `.Inc()` elsewhere can be real logic (an atomic counter).
+fn is_prometheus_update(call: Node<'_>, source: &str, chains_only: bool) -> bool {
+    if call.kind() != "call_expression" {
+        return false;
+    }
+    let Some(func) = call
+        .child_by_field_name("function")
+        .filter(|f| f.kind() == "selector_expression")
+    else {
+        return false;
+    };
+    let method = func
+        .child_by_field_name("field")
+        .map(|f| node_text(f, source))
+        .unwrap_or("");
+    let no_args = call
+        .child_by_field_name("arguments")
+        .is_some_and(|a| a.named_child_count() == 0);
+    if !chains_only && ((method == "Inc" && no_args) || method == "Observe") {
+        return true;
+    }
+    let mut operand = func.child_by_field_name("operand");
+    while let Some(op) = operand {
+        operand = match op.kind() {
+            "call_expression" => {
+                let f = op.child_by_field_name("function");
+                if f.and_then(|f| f.child_by_field_name("field"))
+                    .is_some_and(|n| node_text(n, source) == "WithLabelValues")
+                {
+                    return true;
+                }
+                f
+            }
+            "selector_expression" => op.child_by_field_name("operand"),
+            _ => None,
+        };
+    }
+    false
 }
 
 /// A literal operand whose value is known without running anything.
@@ -923,6 +1013,85 @@ func Work(db *DB, rows *Rows, zw *gzip.Writer, names []string) {
         assert_eq!(imp("s.logger.Infof"), Impact::Low);
         assert_eq!(imp("closeAccount(db)"), Impact::Critical);
         assert_eq!(imp("db.Save(names)"), Impact::Critical);
+    }
+
+    #[test]
+    fn prometheus_updates_rank_low_only_in_a_file_that_imports_prometheus() {
+        let with_import = r#"package demo
+
+import (
+	"sync/atomic"
+
+	"github.com/prometheus/client_golang/prometheus"
+)
+
+func Serve(code string, secs float64, n *atomic.Int64) {
+	requestsTotal.Inc()
+	latency.Observe(secs)
+	requests.WithLabelValues(code).Add(2)
+	s.metrics.reqs.WithLabelValues(code, "x").Inc()
+	n.Add(1)
+	gauge.Set(secs)
+	counter.Inc(3)
+	db.Save(code)
+}
+"#;
+        let lines: BTreeSet<usize> = (1..=20).collect();
+        let m = collect_mutants("demo.go", with_import, &lines).unwrap();
+        let imp = |m: &[Mutant], needle: &str| {
+            m.iter()
+                .find(|x| x.kind == MutantKind::CallDelete && x.original.contains(needle))
+                .unwrap_or_else(|| panic!("no call-delete for {needle}"))
+                .impact
+        };
+        assert_eq!(imp(&m, "requestsTotal.Inc()"), Impact::Low);
+        assert_eq!(imp(&m, "latency.Observe(secs)"), Impact::Low);
+        assert_eq!(
+            imp(&m, "requests.WithLabelValues(code).Add(2)"),
+            Impact::Low
+        );
+        assert_eq!(
+            imp(&m, "reqs.WithLabelValues(code, \"x\").Inc()"),
+            Impact::Low
+        );
+        // Other updates keep their rank, and so does an `Inc` that takes arguments.
+        assert_eq!(imp(&m, "n.Add(1)"), Impact::Critical);
+        assert_eq!(imp(&m, "gauge.Set(secs)"), Impact::Critical);
+        assert_eq!(imp(&m, "counter.Inc(3)"), Impact::Critical);
+        assert_eq!(imp(&m, "db.Save(code)"), Impact::Critical);
+
+        // Without a Prometheus import a bare `.Inc()` is real logic (an atomic counter).
+        let plain =
+            with_import.replace("\t\"github.com/prometheus/client_golang/prometheus\"\n", "");
+        assert!(!plain.contains("prometheus"));
+        let m = collect_mutants("demo.go", &plain, &lines).unwrap();
+        for needle in [
+            "requestsTotal.Inc()",
+            "latency.Observe(secs)",
+            "requests.WithLabelValues(code).Add(2)",
+        ] {
+            assert_eq!(imp(&m, needle), Impact::Critical, "{needle}");
+        }
+
+        // A package that only has `prometheus` inside a longer name is not the client.
+        let lookalike = with_import.replace(
+            "github.com/prometheus/client_golang/prometheus",
+            "github.com/acme/prometheus-lite",
+        );
+        let m = collect_mutants("demo.go", &lookalike, &lines).unwrap();
+        assert_eq!(imp(&m, "requestsTotal.Inc()"), Impact::Critical);
+
+        // Next to a third-party atomic package a bare `.Inc()` may be a real counter, so only
+        // the label chains rank low.
+        let with_atomic = with_import.replace("\"sync/atomic\"", "\"go.uber.org/atomic\"");
+        assert!(with_atomic.contains("go.uber.org/atomic"));
+        let m = collect_mutants("demo.go", &with_atomic, &lines).unwrap();
+        assert_eq!(imp(&m, "requestsTotal.Inc()"), Impact::Critical);
+        assert_eq!(imp(&m, "latency.Observe(secs)"), Impact::Critical);
+        assert_eq!(
+            imp(&m, "requests.WithLabelValues(code).Add(2)"),
+            Impact::Low
+        );
     }
 
     #[test]

@@ -431,7 +431,7 @@ pub fn collect_mutants(
                             replacement: repl,
                             display_replacement: display_repl,
                             hint: format!(
-                                "Assert the return value at {}:{} — replacing `{}` with an empty/undefined value kept tests green.",
+                                "Assert the return value at {}:{}; replacing `{}` with an empty/undefined value kept tests green.",
                                 rel_path,
                                 line,
                                 clean_snippet(expr_txt, 56)
@@ -479,7 +479,7 @@ pub fn collect_mutants(
                             replacement: repl,
                             display_replacement: format!("=> {display_repl}"),
                             hint: format!(
-                                "Assert the arrow function's return value at {}:{} — replacing `{}` kept tests green.",
+                                "Assert the arrow function's return value at {}:{}; replacing `{}` kept tests green.",
                                 rel_path,
                                 node_line(body),
                                 clean_snippet(body_txt, 56)
@@ -533,7 +533,7 @@ pub fn collect_mutants(
                                 replacement: String::new(),
                                 display_replacement: "/* call deleted */".to_string(),
                                 hint: format!(
-                                    "Verify the side effect of `{}` at {}:{} — deleting this call left all tests passing.",
+                                    "Verify the side effect of `{}` at {}:{}; deleting this call left all tests passing.",
                                     clean_snippet(orig, 60),
                                     rel_path,
                                     line
@@ -1623,7 +1623,7 @@ pub fn audit_hollow_tests_detailed(
                         detail: format!(
                             "Test file mocks `{mod_txt}`, which resolves to the module under test (`{subj}`)."
                         ),
-                        hint: "Mock external boundaries (DB/HTTP/clock), not the module under test — or use importOriginal for partial spies."
+                        hint: "Mock external boundaries (DB/HTTP/clock), not the module under test, or use importOriginal for partial spies."
                             .to_string(),
                     });
                 }
