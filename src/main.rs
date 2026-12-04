@@ -187,7 +187,16 @@ fn run() -> Result<ExitCode> {
     }
 
     let opts = RunOptions::from_cli(&cli)?;
-    let report = brakecheck::run_pipeline(&opts)?;
+    let report = match brakecheck::run_pipeline(&opts) {
+        Ok(report) => report,
+        Err(err) => {
+            // A report left at `-o` by an earlier run would read as this run's result.
+            if let Some(ref out_path) = opts.output_path {
+                remove_stale_report(out_path);
+            }
+            return Err(err);
+        }
+    };
 
     let rendered = match opts.format {
         OutputFormat::Terminal => render_terminal(&report, opts.show_all, opts.use_color),
@@ -227,5 +236,17 @@ fn run() -> Result<ExitCode> {
         Ok(ExitCode::SUCCESS)
     } else {
         Ok(ExitCode::from(1))
+    }
+}
+
+/// Removes the file at `-o` after a failed run, so it cannot be mistaken for this run's report.
+/// Only a regular file: a directory or a symlink is left alone.
+fn remove_stale_report(path: &std::path::Path) {
+    let is_file = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file());
+    if is_file && std::fs::remove_file(path).is_ok() {
+        eprintln!(
+            "brakecheck: removed {} because this run failed and wrote no report",
+            path.display()
+        );
     }
 }

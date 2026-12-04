@@ -7096,3 +7096,117 @@ fn isolated_copies_link_node_modules_and_leave_it_intact() {
         .collect();
     assert!(left.is_empty(), "isolated copies left behind: {left:?}");
 }
+
+/// A run that fails after its options were accepted (here a failing baseline) removes the report
+/// an earlier run left at `-o`, so a script that ignores the exit code cannot read stale results.
+/// A usage error leaves the file alone, and so does a failed run when the path is a directory or
+/// a symlink.
+#[test]
+fn a_failed_run_removes_the_stale_report_at_the_output_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("app.py"), CLAMP_PY).unwrap();
+    std::fs::write(root.join("check.py"), "raise SystemExit(1)\n").unwrap();
+    let report = root.join("out/report.json");
+    std::fs::create_dir_all(report.parent().unwrap()).unwrap();
+    let cmd = format!("{} check.py", py_bin());
+    let run = |files: &str, out_path: &Path| {
+        brakecheck_cmd()
+            .unwrap()
+            .arg("-C")
+            .arg(root)
+            .args(["--files", files, "--no-cache", "--cmd", &cmd])
+            .args(["--format", "json", "-o"])
+            .arg(out_path)
+            .output()
+            .unwrap()
+    };
+
+    // A usage error (the named file does not exist): nothing ran, the file stays.
+    std::fs::write(&report, "{\"stale\": true}").unwrap();
+    let out = run("missing.py", &report);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(report.exists(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let out = run("app.py", &report);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("baseline tests failed before mutating"),
+        "{stderr}"
+    );
+    assert!(
+        !report.exists(),
+        "the stale report is still there: {stderr}"
+    );
+    assert!(
+        stderr.contains("brakecheck: removed ")
+            && stderr.contains("report.json because this run failed and wrote no report"),
+        "{stderr}"
+    );
+
+    // A directory at the path is not touched.
+    let dir = root.join("out/dir.json");
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = run("app.py", &dir);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(dir.is_dir());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("brakecheck: removed"));
+
+    // Neither is a symlink, nor the file it points to.
+    #[cfg(unix)]
+    {
+        let target = tmp.path().join("kept.json");
+        std::fs::write(&target, "{}").unwrap();
+        let link = root.join("out/link.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let out = run("app.py", &link);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{}");
+    }
+}
+
+/// `--files benches` on a top-level `benches/` folder: its files are skipped by the default
+/// ignore list, and the error says so instead of claiming the folder has no source files.
+#[test]
+fn a_named_folder_skipped_by_the_default_ignore_list_says_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("benches")).unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    std::fs::write(
+        root.join("benches/speed.rs"),
+        "pub fn clamp(x: i32) -> i32 {\n    if x < 0 {\n        return 0;\n    }\n    x\n}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("docs/notes.md"), "notes\n").unwrap();
+    let run = |files: &str| {
+        let out = brakecheck_cmd()
+            .unwrap()
+            .arg("-C")
+            .arg(root)
+            .args(["--files", files, "--dry-run"])
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+    let (code, stderr) = run("benches");
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains(
+            "directory 'benches' has 1 source file, but the default ignore list skips it; pass --no-default-ignore to include it"
+        ),
+        "{stderr}"
+    );
+    // A folder with no source files at all keeps the old message.
+    let (code, stderr) = run("docs");
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("directory 'docs' contains 0 supported source files"),
+        "{stderr}"
+    );
+}
