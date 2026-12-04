@@ -1717,6 +1717,12 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         copied_file_count = usize::MAX;
     }
 
+    if opts.baseline_timeout_secs < 5 {
+        eprintln!(
+            "brakecheck: note: baseline timeout {}s raised to the 5s minimum",
+            opts.baseline_timeout_secs
+        );
+    }
     let groups = runner::partition_mutant_groups(&work_dir, &selected, &opts.cmds);
     let mut all_outcomes = Vec::with_capacity(selected.len());
     let mut all_warnings = scope_warnings;

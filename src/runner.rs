@@ -300,6 +300,8 @@ impl ExecPlan {
 pub struct BaselineTimeout {
     pub secs: u64,
     pub label: String,
+    /// The limit asked for, when the 5 s floor raised it.
+    pub raised_from: Option<u64>,
 }
 
 impl BaselineTimeout {
@@ -308,15 +310,23 @@ impl BaselineTimeout {
             // Same floor as the timeout actually applied to the baseline run.
             secs: requested_secs.max(5),
             label: label.to_string(),
+            raised_from: (requested_secs < 5).then_some(requested_secs),
         }
     }
 }
 
 impl std::fmt::Display for BaselineTimeout {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let raised = match self.raised_from {
+            Some(asked) => format!(
+                " (the limit of {asked}s was raised to the {}s minimum)",
+                self.secs
+            ),
+            None => String::new(),
+        };
         write!(
             f,
-            "baseline tests failed before mutating ({}): exceeded {}s; raise the limit with --baseline-timeout-secs <seconds> (or baseline_timeout_secs in .brakecheck.toml)",
+            "baseline tests failed before mutating ({}): exceeded {}s{raised}; raise the limit with --baseline-timeout-secs <seconds> (or baseline_timeout_secs in .brakecheck.toml)",
             self.label, self.secs
         )
     }

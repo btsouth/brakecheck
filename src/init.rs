@@ -449,4 +449,16 @@ mod tests {
         assert!(msg.contains("exceeded 5s"), "{msg}");
         assert!(msg.contains("--baseline-timeout-secs"), "{msg}");
     }
+
+    #[test]
+    fn baseline_timeout_below_the_floor_names_both_limits() {
+        let msg = crate::runner::BaselineTimeout::new(2, "pytest").to_string();
+        assert!(
+            msg.contains("exceeded 5s (the limit of 2s was raised to the 5s minimum)"),
+            "{msg}"
+        );
+        let msg = crate::runner::BaselineTimeout::new(30, "pytest").to_string();
+        assert!(msg.contains("exceeded 30s;"), "{msg}");
+        assert!(!msg.contains("minimum"), "{msg}");
+    }
 }

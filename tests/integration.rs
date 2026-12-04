@@ -5478,3 +5478,28 @@ def price(x, y):
         );
     }
 }
+
+/// The baseline limit has a 5 s floor; a smaller value must not be raised silently.
+#[test]
+fn baseline_timeout_below_the_floor_says_it_was_raised() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("app.py"), CLAMP_PY).unwrap();
+    std::fs::write(root.join("check.py"), CLAMP_CHECK_PY).unwrap();
+    let cmd = format!("{} check.py", py_bin());
+    let note = "baseline timeout 2s raised to the 5s minimum";
+    let (_, report, stderr) = run_app_json(
+        root,
+        cache.path(),
+        &["--no-cache", "--cmd", &cmd, "--baseline-timeout-secs", "2"],
+    );
+    assert!(report["tested"].as_u64().unwrap() > 0, "{report} {stderr}");
+    assert!(stderr.contains(note), "{stderr}");
+    let (_, _, stderr) = run_app_json(
+        root,
+        cache.path(),
+        &["--no-cache", "--cmd", &cmd, "--baseline-timeout-secs", "5"],
+    );
+    assert!(!stderr.contains("raised to the 5s minimum"), "{stderr}");
+}
