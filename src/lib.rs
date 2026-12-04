@@ -1518,8 +1518,9 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                     if lang_id == LanguageId::Rust
                         && !opts.no_hollow
                         && !is_on_default_ignore_list(rel_path)
-                        && let Ok(mut inline_res) =
-                            lang::audit_hollow_tests_detailed(rel_path, lang_id, &src, lines, false)
+                        && let Ok(mut inline_res) = lang::audit_hollow_tests_detailed(
+                            rel_path, lang_id, &src, lines, false, &audit_ctx,
+                        )
                     {
                         tests_audited += inline_res.tests_scanned;
                         hollow_findings.append(&mut inline_res.findings);
