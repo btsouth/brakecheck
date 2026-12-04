@@ -11,6 +11,9 @@ pub struct RunReport {
     pub dry_run: bool,
     pub source_files: usize,
     pub test_files: usize,
+    /// Changed benchmark files (`*.bench.ts`, `bench_*.py`, `benches/`) skipped as not mutable.
+    #[serde(default)]
+    pub benchmark_files_skipped: usize,
     #[serde(default)]
     pub tests_audited: usize,
     pub total_candidates: usize,
@@ -55,6 +58,7 @@ pub struct ReportInput {
     pub runner: String,
     pub source_files: usize,
     pub test_files: usize,
+    pub benchmark_files_skipped: usize,
     pub tests_audited: usize,
     pub total_candidates: usize,
     pub accepted_count: usize,
@@ -79,6 +83,7 @@ impl RunReport {
             runner,
             source_files,
             test_files,
+            benchmark_files_skipped,
             tests_audited,
             total_candidates,
             accepted_count,
@@ -182,6 +187,7 @@ impl RunReport {
             dry_run,
             source_files,
             test_files,
+            benchmark_files_skipped,
             tests_audited,
             total_candidates,
             accepted_count,
@@ -313,8 +319,16 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
         c_bold(&report.repo, color),
         c_dim(&format!("({})", report.diff_range), color)
     ));
+    let bench_note = if report.benchmark_files_skipped > 0 {
+        format!(
+            ", {} benchmark file(s) skipped",
+            report.benchmark_files_skipped
+        )
+    } else {
+        String::new()
+    };
     out.push_str(&format!(
-        "  {}   {} source file(s), {} test file(s)\n",
+        "  {}   {} source file(s), {} test file(s){bench_note}\n",
         c_dim("diff", color),
         report.source_files,
         report.test_files
@@ -1202,6 +1216,7 @@ mod tests {
             runner: "python3 -m unittest".into(),
             source_files: 1,
             test_files: 1,
+            benchmark_files_skipped: 0,
             tests_audited: 0,
             total_candidates: 9,
             accepted_count: 0,

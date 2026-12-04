@@ -5557,3 +5557,92 @@ fn missing_python_module_points_to_the_python_setting() {
     assert!(stderr.contains("No module named"), "{stderr}");
     assert!(!stderr.contains(hint), "{stderr}");
 }
+
+/// Benchmark files are skipped like the other default ignores, counted in the summary, and still
+/// mutated with `--no-default-ignore` or when named with `--files`.
+#[test]
+fn benchmark_files_are_skipped_and_counted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let files = [
+        "src/clamp.ts",
+        "src/clamp.bench.ts",
+        "pkg/bench_clamp.py",
+        "pkg/clamp_bench.py",
+        "crates/core/benches/speed.rs",
+    ];
+    for f in files {
+        std::fs::create_dir_all(root.join(f).parent().unwrap()).unwrap();
+        std::fs::write(root.join(f), "\n").unwrap();
+    }
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "base"]);
+    let ts = "export function clamp(x: number): number {\n  if (x < 0) {\n    return 0;\n  }\n  return x;\n}\n";
+    let py = "def clamp(x):\n    if x < 0:\n        return 0\n    return x\n";
+    let rs = "pub fn clamp(x: i32) -> i32 {\n    if x < 0 {\n        return 0;\n    }\n    x\n}\n";
+    std::fs::write(root.join("src/clamp.ts"), ts).unwrap();
+    std::fs::write(root.join("src/clamp.bench.ts"), ts).unwrap();
+    std::fs::write(root.join("pkg/bench_clamp.py"), py).unwrap();
+    std::fs::write(root.join("pkg/clamp_bench.py"), py).unwrap();
+    std::fs::write(root.join("crates/core/benches/speed.rs"), rs).unwrap();
+
+    let dry = |extra: &[&str]| -> (serde_json::Value, String) {
+        let out = Command::cargo_bin("brakecheck")
+            .unwrap()
+            .arg("-C")
+            .arg(root)
+            .args(extra)
+            .args(["--dry-run", "--max-mutants", "0", "--format", "json"])
+            .env("XDG_CACHE_HOME", cache.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        let report = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("no JSON ({e}): {stderr}"));
+        (report, stderr)
+    };
+    let mutated = |report: &serde_json::Value| -> std::collections::BTreeSet<String> {
+        report["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["file"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let (report, stderr) = dry(&["--uncommitted"]);
+    assert_eq!(
+        mutated(&report),
+        ["src/clamp.ts".to_string()].into(),
+        "{report} {stderr}"
+    );
+    assert_eq!(report["benchmark_files_skipped"], 4, "{report}");
+    assert_eq!(report["source_files"], 1, "{report}");
+
+    let (report, _) = dry(&["--uncommitted", "--no-default-ignore"]);
+    assert_eq!(mutated(&report).len(), 5, "{report}");
+    assert_eq!(report["benchmark_files_skipped"], 0, "{report}");
+
+    let (report, _) = dry(&["--files", "src/clamp.bench.ts"]);
+    assert_eq!(
+        mutated(&report),
+        ["src/clamp.bench.ts".to_string()].into(),
+        "{report}"
+    );
+
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .arg("-C")
+        .arg(root)
+        .args(["--uncommitted", "--dry-run", "--no-color"])
+        .env("XDG_CACHE_HOME", cache.path())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("1 source file(s), 0 test file(s), 4 benchmark file(s) skipped"),
+        "{text}"
+    );
+}

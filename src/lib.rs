@@ -58,6 +58,16 @@ const DEFAULT_IGNORE_GLOBS: &[&str] = &[
     "**/*.stories.*",
 ];
 
+/// Benchmarks are neither tests nor shipped code, so their mutants always survive. Skipped like the
+/// default ignores above (and kept with them by `--files` and `--no-default-ignore`), but counted
+/// apart so the summary can say how many there were.
+const BENCHMARK_GLOBS: &[&str] = &[
+    "**/benches/**",
+    "**/*.bench.{ts,tsx,js,jsx,mjs}",
+    "**/bench_*.py",
+    "**/*_bench.py",
+];
+
 fn match_segment(pat: &str, seg: &str) -> bool {
     let p: Vec<char> = pat.chars().collect();
     let s: Vec<char> = seg.chars().collect();
@@ -159,6 +169,13 @@ pub fn is_default_ignored_path(rel_path: &str) -> bool {
 
 fn is_default_ignored(rel_path: &str) -> bool {
     DEFAULT_IGNORE_GLOBS
+        .iter()
+        .any(|pat| glob_matches(pat, rel_path))
+        || is_benchmark_file(rel_path)
+}
+
+fn is_benchmark_file(rel_path: &str) -> bool {
+    BENCHMARK_GLOBS
         .iter()
         .any(|pat| glob_matches(pat, rel_path))
 }
@@ -1417,6 +1434,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
 
     let mut source_files = 0usize;
     let mut test_files = 0usize;
+    let mut benchmark_files_skipped = 0usize;
     let mut tests_audited = 0usize;
     let mut candidates = Vec::new();
     let mut hollow_findings = if opts.no_hollow {
@@ -1466,6 +1484,9 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             // Skip default-excluded non-production files (config files, conftest.py, build.rs, benches,
             // examples, migrations, scripts, generated files) unless explicitly passed via `--files` or `--no-default-ignore`.
             if !explicit_files_mode && !opts.no_default_ignore && is_default_ignored(rel_path) {
+                if in_scope && is_benchmark_file(rel_path) {
+                    benchmark_files_skipped += 1;
+                }
                 continue;
             }
             if in_scope {
@@ -1588,6 +1609,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             runner: "dry-run".to_string(),
             source_files,
             test_files,
+            benchmark_files_skipped,
             tests_audited,
             total_candidates,
             accepted_count,
@@ -1618,6 +1640,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             runner: "none".to_string(),
             source_files,
             test_files,
+            benchmark_files_skipped,
             tests_audited,
             total_candidates,
             accepted_count,
@@ -1650,6 +1673,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             runner: cached.runner,
             source_files,
             test_files,
+            benchmark_files_skipped,
             tests_audited,
             total_candidates,
             accepted_count,
@@ -2023,6 +2047,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         runner: runner_label,
         source_files,
         test_files,
+        benchmark_files_skipped,
         tests_audited,
         total_candidates,
         accepted_count,
@@ -2042,7 +2067,41 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cmd_script_words, glob_matches};
+    use super::{cmd_script_words, glob_matches, is_benchmark_file, is_default_ignored};
+
+    #[test]
+    fn benchmark_files_are_default_ignored_at_any_depth() {
+        for bench in [
+            "src/index.bench.ts",
+            "index.bench.tsx",
+            "lib/a.bench.js",
+            "a.bench.jsx",
+            "pkg/x/y.bench.mjs",
+            "bench_parse.py",
+            "pkg/bench_parse.py",
+            "parse_bench.py",
+            "pkg/sub/parse_bench.py",
+            "benches/speed.rs",
+            "crates/core/benches/speed.rs",
+            "crates/core/benches/inner/speed.rs",
+        ] {
+            assert!(is_benchmark_file(bench), "{bench}");
+            assert!(is_default_ignored(bench), "{bench}");
+        }
+        for source in [
+            "src/bench.ts",
+            "src/benchmark.ts",
+            "src/index.ts",
+            "src/a.bench.cjs.map",
+            "bench.py",
+            "benchmark_utils.py",
+            "pkg/workbench_ui.py",
+            "src/benches.rs",
+            "crates/core/src/bench.rs",
+        ] {
+            assert!(!is_benchmark_file(source), "{source}");
+        }
+    }
 
     #[test]
     fn cmd_script_words_keep_code_and_skip_output_files() {
