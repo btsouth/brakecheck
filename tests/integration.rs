@@ -5503,3 +5503,57 @@ fn baseline_timeout_below_the_floor_says_it_was_raised() {
     );
     assert!(!stderr.contains("raised to the 5s minimum"), "{stderr}");
 }
+
+/// A baseline that fails on a missing Python module points to the `python` setting, unless one
+/// is set. Under pytest the import error also gets a "first failure" line.
+#[test]
+fn missing_python_module_points_to_the_python_setting() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("app.py"), CLAMP_PY).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(
+        root.join("tests/test_app.py"),
+        "import unittest\nimport not_installed_pkg_bc\nfrom app import clamp\n\n\nclass T(unittest.TestCase):\n    def test_low(self):\n        self.assertEqual(clamp(-1), 0)\n",
+    )
+    .unwrap();
+    let hint = "set `python = \"path/to/venv/bin/python\"` in .brakecheck.toml";
+    let run = |root: &Path| {
+        Command::cargo_bin("brakecheck")
+            .unwrap()
+            .arg("-C")
+            .arg(root)
+            .args(["--files", "app.py", "--no-cache", "--format", "json"])
+            .env("XDG_CACHE_HOME", cache.path())
+            .output()
+            .unwrap()
+    };
+    let out = run(root);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("baseline tests failed before mutating"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(hint), "{stderr}");
+    if stderr.contains("(pytest") {
+        assert!(
+            stderr.contains(
+                "first failure: tests/test_app.py: ModuleNotFoundError: No module named 'not_installed_pkg_bc'"
+            ),
+            "{stderr}"
+        );
+    }
+
+    std::fs::write(
+        root.join(".brakecheck.toml"),
+        format!("python = {:?}\n", py_bin()),
+    )
+    .unwrap();
+    let out = run(root);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("No module named"), "{stderr}");
+    assert!(!stderr.contains(hint), "{stderr}");
+}

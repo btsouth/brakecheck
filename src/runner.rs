@@ -341,6 +341,21 @@ pub struct BaselineFailed {
     /// Vite refused a file outside its allowed roots (`Denied ID ...`), which happens in a
     /// shadow copy whose `node_modules` is a symlink into the real repo.
     pub vite_denied_id: bool,
+    /// The output names a Python module that could not be imported.
+    missing_python_module: bool,
+}
+
+impl BaselineFailed {
+    /// Adds a pointer to `python` in `.brakecheck.toml` when a Python module was not found: the
+    /// tests most likely ran under an interpreter without the project's packages. The caller
+    /// decides whether a `python` setting was already given.
+    pub fn point_to_python_setting(&mut self) {
+        if self.missing_python_module {
+            self.message.push_str(
+                "\nhint: a Python module was not found, so the tests may have run under the wrong interpreter; set `python = \"path/to/venv/bin/python\"` in .brakecheck.toml to pick the project's environment",
+            );
+        }
+    }
 }
 
 impl std::fmt::Display for BaselineFailed {
@@ -2551,6 +2566,27 @@ pub fn parse_failure_details(output: &str) -> (Option<String>, Option<String>) {
 /// Split the rest of a pytest summary line (`path::test[param] - message`) into id and message.
 /// The id ends at the first ` - ` outside its `[...]`: a parametrized id can hold ` - ` itself,
 /// and so can the message.
+/// pytest stops before any test runs when a test file cannot be imported. The file is named in a
+/// `____ ERROR collecting tests/test_app.py ____` header and the error follows as `E   ...`.
+/// Used only for a failing baseline, where `parse_failure_details` found no test.
+fn pytest_collection_error(output: &str) -> (Option<String>, Option<String>) {
+    let plain = strip_ansi(output);
+    let mut lines = plain.lines();
+    while let Some(raw) = lines.next() {
+        let header = raw.trim().trim_matches('_').trim();
+        let Some(file) = header.strip_prefix("ERROR collecting ") else {
+            continue;
+        };
+        let line = lines
+            .take_while(|l| !l.starts_with("___") && !l.starts_with("==="))
+            .find_map(|l| l.strip_prefix("E   "))
+            .map(|l| clean_snippet(l, 200))
+            .filter(|l| !l.is_empty());
+        return (Some(file.trim().to_string()), line);
+    }
+    (None, None)
+}
+
 fn split_pytest_summary(rest: &str) -> (&str, &str) {
     let mut depth = 0usize;
     for (at, c) in rest.char_indices() {
@@ -3200,7 +3236,11 @@ pub fn run_mutants(
         } else {
             ""
         };
-        let first_failure = match parse_failure_details(&base_out) {
+        let details = match parse_failure_details(&base_out) {
+            (None, _) => pytest_collection_error(&base_out),
+            found => found,
+        };
+        let first_failure = match details {
             (Some(test), line) if base_status == MutantStatus::Killed => match line {
                 Some(line) => format!("first failure: {test}: {line}\n"),
                 None => format!("first failure: {test}\n"),
@@ -3214,6 +3254,8 @@ pub fn run_mutants(
                 tail.trim()
             ),
             vite_denied_id: output_has_vite_denied_id(&base_out),
+            missing_python_module: base_out.contains("ModuleNotFoundError")
+                || base_out.contains("No module named"),
         }
         .into());
     }
@@ -4484,6 +4526,31 @@ mod tests {
                 canon(&real.join("node_modules"))
             ]
         );
+    }
+
+    #[test]
+    fn pytest_collection_error_names_the_file_and_the_import_error() {
+        let out = "\
+==================================== ERRORS ====================================
+\x1b[31m______________________ ERROR collecting tests/test_app.py ______________________\x1b[0m
+ImportError while importing test module '/tmp/r/tests/test_app.py'.
+Traceback:
+tests/test_app.py:1: in <module>
+    import requests
+E   ModuleNotFoundError: No module named 'requests'
+=========================== short test summary info ============================
+ERROR tests/test_app.py
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+";
+        assert_eq!(parse_failure_details(out).0, None);
+        assert_eq!(
+            pytest_collection_error(out),
+            (
+                Some("tests/test_app.py".to_string()),
+                Some("ModuleNotFoundError: No module named 'requests'".to_string())
+            )
+        );
+        assert_eq!(pytest_collection_error("1 failed\n"), (None, None));
     }
 
     #[test]

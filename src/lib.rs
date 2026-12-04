@@ -1819,7 +1819,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             Err(first_err) if first_err.is::<runner::CanaryRestoreError>() => {
                 return Err(first_err);
             }
-            Err(first_err) => {
+            Err(mut first_err) => {
                 // Check if the UNINSTRUMENTED baseline actually passes.
                 let mut clean_timed_out = false;
                 let clean_plan = runner::prepare_plan_for_group(
@@ -1856,6 +1856,12 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                     return Err(first_err);
                 }
                 if !uninstrumented_ok {
+                    if family == "python"
+                        && opts.python.is_none()
+                        && let Some(failed) = first_err.downcast_mut::<runner::BaselineFailed>()
+                    {
+                        failed.point_to_python_setting();
+                    }
                     // If running in an isolated shadow copy, check whether tests pass in the real repo
                     // (e.g. tests that shell out to `git` or read repo-relative paths outside the shadow copy).
                     if use_isolated
