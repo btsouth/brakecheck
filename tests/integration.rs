@@ -6527,7 +6527,7 @@ exit 0
     assert_ne!(out.status.code(), Some(2), "stderr: {stderr}");
     assert!(!calls.is_empty() && calls.iter().all(|w| !w), "{calls:?}");
     let rep: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(rep["runner"], "vitest related (1 file(s))");
+    assert_eq!(rep["runner"], "vitest related (1 file)");
     assert!(!rep.to_string().contains("wrapper config"), "{rep}");
 
     // Denied ID: one plain baseline, then the wrapped retry, with a warning saying so.
@@ -6540,7 +6540,7 @@ exit 0
         "{calls:?}"
     );
     let rep: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(rep["runner"], "vitest related (1 file(s))");
+    assert_eq!(rep["runner"], "vitest related (1 file)");
     let warnings = rep["warnings"].as_array().unwrap();
     assert!(
         warnings.iter().any(|w| w
@@ -6556,16 +6556,16 @@ exit 0
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "stderr: {stderr}");
     assert!(
-        stderr.contains("baseline tests failed before mutating (vitest related (1 file(s)))"),
+        stderr.contains("baseline tests failed before mutating (vitest related (1 file))"),
         "stderr: {stderr}"
     );
     assert!(stderr.contains("Denied ID"), "stderr: {stderr}");
     assert!(!stderr.contains("Dynamic require"), "stderr: {stderr}");
 }
 
-/// Entries 13, 15, 16 and 17 of the field notes: dry-run JSON keeps `survivors` and
-/// `score_pct: 100.0` for v0.5.0 scripts but adds `candidates`, survivors carry a nested
-/// `nearest_test`, progress reaches stderr when it is not a TTY, and the sample rule is shown.
+/// Entries 13, 15, 16 and 17 of the field notes: dry-run JSON lists the planned mutants only in
+/// `candidates`, with no survivors and a `null` score, survivors carry a nested `nearest_test`,
+/// progress reaches stderr when it is not a TTY, and the sample rule is shown.
 #[test]
 fn reports_show_candidates_sample_rule_progress_and_nearest_test() {
     let tmp = tempfile::tempdir().unwrap();

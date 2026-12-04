@@ -228,7 +228,7 @@ fn scope_from_explicit_files(repo_dir: &Path, files: &[String]) -> Result<DiffSc
     let label = if files.len() == 1 {
         format!("file: {}", files[0])
     } else {
-        format!("{} explicit file(s)", files.len())
+        format!("{} explicit files", files.len())
     };
     Ok(DiffScope {
         label,
@@ -1952,8 +1952,13 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         scope_warnings.push(w);
     } else if path_filtered > 0 {
         eprintln!(
-            "brakecheck: note: --include/--exclude skipped {path_filtered} of {} changed file(s)",
-            scope.changed_lines.len()
+            "brakecheck: note: --include/--exclude skipped {path_filtered} of {} changed {}",
+            scope.changed_lines.len(),
+            if scope.changed_lines.len() == 1 {
+                "file"
+            } else {
+                "files"
+            }
         );
     }
 
@@ -2368,12 +2373,12 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                 let search_at_once = search_copy_dirs.len() + 1;
                 if search_at_once > 1 {
                     eprintln!(
-                        "brakecheck: note: the tests fail with all {} mutants compiled in and pass without them; searching for the mutant(s) that break the build or the suite, {search_at_once} test runs at a time",
+                        "brakecheck: note: the tests fail with all {} mutants compiled in and pass without them; searching for the mutants that break the build or the suite, {search_at_once} test runs at a time",
                         group_mutants.len()
                     );
                 } else {
                     eprintln!(
-                        "brakecheck: note: the tests fail with all {} mutants compiled in and pass without them; searching for the mutant(s) that break the build or the suite, one test run at a time",
+                        "brakecheck: note: the tests fail with all {} mutants compiled in and pass without them; searching for the mutants that break the build or the suite, one test run at a time",
                         group_mutants.len()
                     );
                 }
@@ -2529,11 +2534,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
 
     all_outcomes.sort_by_key(|o| (o.impact, o.id));
     dedup_warnings(&mut all_warnings);
-    let runner_label = if runner_labels.is_empty() {
-        "none".to_string()
-    } else {
-        runner_labels.join(" + ")
-    };
+    let runner_label = join_runner_labels(&runner_labels);
 
     let has_unviable = all_outcomes
         .iter()
@@ -2577,6 +2578,22 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         dry_run: false,
         cache_hit: false,
     }))
+}
+
+/// The runner labels of a run's groups, each named once: groups that ran the same command
+/// (common with `--in-place`) used to repeat it (`vitest related (1 file) + vitest related (1 file)`).
+fn join_runner_labels(labels: &[String]) -> String {
+    let mut unique: Vec<&str> = Vec::new();
+    for l in labels {
+        if !unique.contains(&l.as_str()) {
+            unique.push(l);
+        }
+    }
+    if unique.is_empty() {
+        "none".to_string()
+    } else {
+        unique.join(" + ")
+    }
 }
 
 #[cfg(test)]
@@ -2685,6 +2702,23 @@ mod tests {
         assert_eq!(v["not_run_count"], 1, "{v}");
         assert_eq!(v["not_run"][0]["key"], "aaaa0002", "{v}");
         assert_eq!(v["not_run"][0]["status"], "not_run", "{v}");
+    }
+
+    #[test]
+    fn a_runner_label_shared_by_several_groups_is_named_once() {
+        let labels = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(join_runner_labels(&[]), "none");
+        assert_eq!(
+            join_runner_labels(&labels(&[
+                "vitest related (1 file)",
+                "vitest related (1 file)"
+            ])),
+            "vitest related (1 file)"
+        );
+        assert_eq!(
+            join_runner_labels(&labels(&["go test", "cargo test", "go test"])),
+            "go test + cargo test"
+        );
     }
 
     #[test]

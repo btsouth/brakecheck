@@ -1533,7 +1533,7 @@ fn detect_js_plan(
                 ]);
                 (
                     a,
-                    format!("vp test related ({} file(s))", rel_files.len()),
+                    format!("vp test related ({})", files_label(rel_files.len())),
                     true,
                 )
             } else {
@@ -1589,7 +1589,7 @@ fn detect_js_plan(
                 ]);
                 (
                     a,
-                    format!("vitest related ({} file(s))", rel_files.len()),
+                    format!("vitest related ({})", files_label(rel_files.len())),
                     true,
                 )
             } else {
@@ -1900,7 +1900,7 @@ fn detect_python_plan(
             for f in rel {
                 args.push(f.clone());
             }
-            format!("{base_label} ({} matched file(s))", rel.len())
+            format!("{base_label} ({})", matched_files_label(rel.len()))
         } else {
             base_label
         };
@@ -1975,7 +1975,7 @@ fn detect_python_plan(
                 for f in rel {
                     args.push(f.clone());
                 }
-                format!("uv run pytest ({} matched file(s))", rel.len())
+                format!("uv run pytest ({})", matched_files_label(rel.len()))
             } else {
                 "uv run pytest".to_string()
             };
@@ -2008,7 +2008,7 @@ fn detect_python_plan(
                 for f in rel {
                     args.push(f.clone());
                 }
-                format!("poetry run pytest ({} matched file(s))", rel.len())
+                format!("poetry run pytest ({})", matched_files_label(rel.len()))
             } else {
                 "poetry run pytest".to_string()
             };
@@ -2896,6 +2896,20 @@ pub fn parse_failure_details(output: &str) -> (Option<String>, Option<String>) {
     (test, line)
 }
 
+/// "1 file", "2 files": the count in a targeted runner's label.
+fn files_label(n: usize) -> String {
+    if n == 1 {
+        "1 file".to_string()
+    } else {
+        format!("{n} files")
+    }
+}
+
+/// "1 matched file", "2 matched files".
+fn matched_files_label(n: usize) -> String {
+    format!("{n} matched {}", if n == 1 { "file" } else { "files" })
+}
+
 /// pytest stops before any test runs when a test file cannot be imported. The file is named in a
 /// `____ ERROR collecting tests/test_app.py ____` header and the error follows as `E   ...`.
 /// Used only for a failing baseline, where `parse_failure_details` found no test.
@@ -3634,9 +3648,13 @@ pub fn run_mutants(
 
     if zero_tests_ran {
         eprintln!(
-            "brakecheck: note: 0 matching tests ran for {} ({} mutant(s) survived immediately; pass --all-tests to run the full suite)",
+            "brakecheck: note: 0 matching tests ran for {} ({} survived immediately; pass --all-tests to run the full suite)",
             plan.label(),
-            mutants.len()
+            if mutants.len() == 1 {
+                "1 mutant".to_string()
+            } else {
+                format!("{} mutants", mutants.len())
+            }
         );
         let mut outcomes: Vec<MutantOutcome> = mutants
             .iter()
@@ -4357,7 +4375,7 @@ mod tests {
         let name_re = r"^clamp \(edges\) (?:> )?neg\.x\+1 \[a\] (?:> )?goes to 0$";
 
         let related = labelled_plan(
-            "vitest related (2 file(s))",
+            "vitest related (2 files)",
             "node_modules/.bin/vitest",
             &[
                 "related",
@@ -4468,7 +4486,7 @@ mod tests {
             unreachable!()
         };
         let custom = ExecPlan::Shell {
-            label: "vitest related (2 file(s))".into(),
+            label: "vitest related (2 files)".into(),
             program,
             args,
             cwd,
@@ -4477,7 +4495,7 @@ mod tests {
             allow_zero_test_fast_path: false,
         };
         assert!(custom.single_test_plan_for(&o).is_none());
-        for label in ["vp test related (1 file(s))", "node --test", "bun test"] {
+        for label in ["vp test related (1 file)", "node --test", "bun test"] {
             let p = labelled_plan(label, "x", &["related", "--run"], Path::new("."));
             assert!(p.single_test_plan_for(&o).is_none(), "{label}");
         }
@@ -5058,7 +5076,7 @@ mod tests {
             .unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
             ExecPlan::Shell {
-                label: "vitest related (1 file(s))".into(),
+                label: "vitest related (1 file)".into(),
                 program: bin.to_string_lossy().into(),
                 args: ["related", "src/calc.js", "--run", "--passWithNoTests"]
                     .map(String::from)
