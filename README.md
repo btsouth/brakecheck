@@ -9,7 +9,7 @@ Brake-check your tests before you ship.
 Two complementary workflows in one binary:
 
 1. **Whole-repo test audit (`brakecheck audit`, <1s, zero test execution):** Scan any repo on day one to score test-suite health and find coverage theater: zero-assertion tests, weak-only assertions (`toBeDefined`, `not.toThrow`), tautologies (`expect(true).toBe(true)`), mock-only tests, self-mocking tests (`vi.mock('./auth')` inside `auth.test.ts`), empty `catch` blocks, and skipped/ignored tests (`.skip`, `.only`, `#[ignore]`, `t.Skip`, `@pytest.mark.skip`).
-2. **Diff & subsystem mutation testing (`brakecheck`, seconds):** When a coding agent (or a teammate) opens a PR with "all tests pass", `brakecheck` deliberately breaks only the logic changed in the git diff (or targeted `--files <dir-or-glob>`), re-runs affected tests in isolated shadow workspaces, and shows every guard, return value, side-effect call, or boundary check whose removal left tests green. Also catches PR test tampering (newly skipped/deleted tests, added suppressions, harness checks, or weakened runner configs).
+2. **Diff & subsystem mutation testing (`brakecheck`):** When a coding agent (or a teammate) opens a PR with "all tests pass", `brakecheck` deliberately breaks only the logic changed in the git diff (or targeted `--files <dir-or-glob>`), re-runs affected tests in isolated shadow workspaces, and shows every guard, return value, side-effect call, or boundary check whose removal left tests green. Also catches PR test tampering (newly skipped/deleted tests, added suppressions, harness checks, or weakened runner configs). A run takes about one test run per mutant, split across workers, so its time depends on how long your tests take (see [How long it takes](#how-long-it-takes)).
 
 ## Install
 
@@ -167,6 +167,23 @@ if not items:  # brakecheck:ignore
 
 Add `// brakecheck:ignore-file` (or `# brakecheck:ignore-file`) near the top of a file to skip it entirely.
 
+## How long it takes
+
+`brakecheck audit` runs no tests. It takes about a second on a repo with thousands of tests.
+
+A mutation run costs about one test run for each mutant that survives, and less for each one that is killed, split across the workers. With more than one worker each kill is rechecked alone, which adds up to two runs of the test that failed, or of the whole command when one test cannot be run alone (a custom `--cmd`). Go reruns the whole package for each mutant and Rust reruns all of its test binaries.
+
+- A suite that takes a few seconds and a normal PR diff: seconds to a minute or two.
+- A suite that takes a minute or more per run and dozens of mutants: many minutes. Measured: 120 mutants against a 28 second test run on 4 workers took 9 minutes, and 40 mutants against a Go package whose tests take 137 seconds took 28 minutes on 8 workers.
+
+To keep a run short:
+
+- `brakecheck --dry-run` lists the mutants without running any tests, so you see the count first.
+- Only the changed code is mutated. A narrower range, `--include` and `--exclude`, or `--files <dir>` mutates less.
+- `--max-mutants N` caps how many mutants run, taking the highest impact ones from each file in turn (default 40, `0` for no cap).
+- `-j N` sets the number of workers (default: one less than the CPU count, between 1 and 6).
+- A rerun on an unchanged tree comes from the cache, and `--only <key>` reruns a single mutant.
+
 ## How it stays fast and safe
 
 - **Diff-scoped Tree-sitter AST with default exclusions:** Parses TS/TSX/JS/JSX, Python, Go, and Rust natively. Skips comments, imports, type annotations, logger/tracing calls, config files (`*.config.*`, `conftest.py`), `build.rs`, benches, examples, migrations, generated code, `const fn` / `#![no_std]`, and non-host OS code (`*_windows.go`, `#[cfg(...)]`).
@@ -186,7 +203,7 @@ Skip detection in the test audit treats a skip under a condition as intentional 
 |---|---|---|---|---|
 | **Languages** | TS/JS, Python, Go, Rust | Single language | Rust only | Varies |
 | **Whole-repo test-integrity audit (<1s)** | Yes (`brakecheck audit`) | No | No | Partial |
-| **Mutation scope** | Git diff or `--files <dir/glob>` (seconds) | Full repo or incremental | Full crate or `--in-diff` | Static only |
+| **Mutation scope** | Git diff or `--files <dir/glob>` | Full repo or incremental | Full crate or `--in-diff` | Static only |
 | **Hollow-test, self-mock & tampering audit** | Yes | No | No | Partial |
 | **Closed-loop agent MCP + Skill + Stop hook** | Yes | No | No | No |
 | **Where alternatives win** | Fast diff mutation + instant whole-repo audit | Deeper whole-repo operator catalog for one language | Deep Rust-specific type/trait mutators across whole crates | Style/lint rules outside test integrity |
