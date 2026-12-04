@@ -1379,7 +1379,8 @@ struct TsFileFacts {
 
 /// Which Testing Library query roots the file can use: `screen` / `within` imported by those
 /// names from a module whose name starts with `@testing-library/`, and never declared, assigned
-/// or used in the file other than as `screen.<query>` / `within(...)`.
+/// or used in the file other than as `screen.<query>` / `within(...)`. Neither counts in a file
+/// that mocks a `@testing-library/` module (`vi.mock`, `vi.doMock`, `jest.mock`, `jest.doMock`).
 #[derive(Clone, Copy, Default)]
 struct TestingLibrary {
     screen: bool,
@@ -1424,6 +1425,10 @@ fn collect_testing_library(root: Node<'_>, source: &str) -> TestingLibrary {
                 specifiers(node, source, from_tl, tl);
                 return;
             }
+            "call_expression" if is_testing_library_mock(node, source) => {
+                misused.screen = true;
+                misused.within = true;
+            }
             "identifier"
             | "shorthand_property_identifier"
             | "shorthand_property_identifier_pattern" => {
@@ -1465,6 +1470,45 @@ fn collect_testing_library(root: Node<'_>, source: &str) -> TestingLibrary {
         screen: tl.screen && !misused.screen,
         within: tl.within && !misused.within,
     }
+}
+
+/// `vi.mock`, `vi.doMock`, `jest.mock` or `jest.doMock` whose first argument is a module specifier
+/// (a string, or `import("...")`) that starts with `@testing-library/`.
+fn is_testing_library_mock(call: Node<'_>, source: &str) -> bool {
+    let is_mock_fn = call.child_by_field_name("function").is_some_and(|f| {
+        let name: String = node_text(f, source)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        matches!(
+            name.as_str(),
+            "vi.mock" | "vi.doMock" | "jest.mock" | "jest.doMock"
+        )
+    });
+    if !is_mock_fn {
+        return false;
+    }
+    let mut first = call
+        .child_by_field_name("arguments")
+        .and_then(|a| a.named_child(0));
+    if let Some(inner) = first
+        .filter(|f| f.kind() == "call_expression")
+        .filter(|f| {
+            f.child_by_field_name("function")
+                .is_some_and(|g| g.kind() == "import")
+        })
+        .and_then(|f| f.child_by_field_name("arguments"))
+        .and_then(|a| a.named_child(0))
+    {
+        first = Some(inner);
+    }
+    first
+        .filter(|a| matches!(a.kind(), "string" | "template_string"))
+        .is_some_and(|a| {
+            node_text(a, source)
+                .trim_matches(|c| c == '\'' || c == '"' || c == '`')
+                .starts_with("@testing-library/")
+        })
 }
 
 /// `screen.getBy*(...)`, `screen.getAllBy*(...)`, `within(...).getBy*(...)`,
@@ -2675,6 +2719,42 @@ test("wrapped", () => { expect(screen.getByText("x") || fallback).toBeTruthy(); 
                 "wrapped",
             ]
         );
+    }
+
+    #[test]
+    fn testing_library_rule_is_off_when_the_library_is_mocked() {
+        let tests = r#"
+test("mocked screen", () => { render(<App />); expect(screen.getByText("hello")).toBeTruthy(); });
+test("mocked within", () => { expect(within(row).getByText("a")).toBeTruthy(); });
+"#;
+        let both = vec!["mocked screen".to_string(), "mocked within".to_string()];
+        let import = "import { screen, render, within } from \"@testing-library/react\";";
+        for mock in [
+            "vi.mock(\"@testing-library/react\", () => ({ screen: { getByText: () => ({}) }, render: () => {} }));",
+            "vi.doMock('@testing-library/dom');",
+            "jest.mock(`@testing-library/react`, () => ({}));",
+            "jest.doMock(\"@testing-library/user-event\");",
+            "vi.mock(import(\"@testing-library/react\"), () => ({}));",
+        ] {
+            let src = format!("{import}\n{mock}\n{tests}");
+            assert_eq!(
+                ts_flagged(&src, FindingKind::WeakAssertionsOnly),
+                both,
+                "{mock}"
+            );
+        }
+        // Mocking another module leaves the rule on.
+        for mock in [
+            "vi.mock(\"./api\");",
+            "jest.mock(\"testing-library-utils\");",
+            "loadFixture(\"@testing-library/react\");",
+        ] {
+            let src = format!("{import}\n{mock}\n{tests}");
+            assert!(
+                ts_flagged(&src, FindingKind::WeakAssertionsOnly).is_empty(),
+                "{mock}"
+            );
+        }
     }
 
     #[test]
