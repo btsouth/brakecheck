@@ -7433,6 +7433,7 @@ fn accept_finding_removes_one_same_named_finding_and_leaves_the_rest() {
         .unwrap();
     let m = String::from_utf8_lossy(&md.stdout);
     assert!(m.contains("1 accepted in `.brakecheck-accept.toml`"), "{m}");
+    assert!(m.contains("| Issue | Location | Test | Reason |"), "{m}");
     assert!(m.contains("drives the job runner"), "{m}");
 
     // A later same-named hollow test is still reported.
@@ -7541,7 +7542,10 @@ fn accepted_finding_leaves_the_gate_and_a_bad_entry_does_nothing() {
         .unwrap();
     let t = String::from_utf8_lossy(&term.stdout);
     assert!(
-        t.contains("warning:") && t.contains("[deadbeef]") && t.contains("matched no finding"),
+        t.contains("warning:")
+            && t.contains("[deadbeef]")
+            && t.contains("tests/gone.py, test_gone)")
+            && t.contains("matched no finding"),
         "{t}"
     );
 }
@@ -7620,8 +7624,20 @@ fn diff_run_flags_new_finding_entries_per_table_and_lists_accepted_findings() {
         ),
     )
     .unwrap();
+    // Touch the accept file too: an entry already in the base is not flagged again.
+    let mut accept = std::fs::read_to_string(root.join(".brakecheck-accept.toml")).unwrap();
+    accept.push_str("\n# reviewed\n");
+    std::fs::write(root.join(".brakecheck-accept.toml"), accept).unwrap();
     let out = diff("json");
     let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        !r["hollow_findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["kind"] == "suppression-added"),
+        "{r}"
+    );
     assert_eq!(r["accepted_findings"].as_array().unwrap().len(), 1, "{r}");
     assert_eq!(
         r["accepted_findings"][0]["reason"],

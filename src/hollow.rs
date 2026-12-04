@@ -364,6 +364,14 @@ mod tests {
             finding_key("zero-assertions", "a", "bc", 0),
             finding_key("zero-assertions", "ab", "c", 0)
         );
+        assert_ne!(
+            finding_key("zero-assertionsa", "b", "c", 0),
+            finding_key("zero-assertions", "ab", "c", 0)
+        );
+        assert_ne!(
+            finding_key("zero-assertions", "a", "t", 11),
+            finding_key("zero-assertions", "a", "t1", 1)
+        );
     }
 
     #[test]
