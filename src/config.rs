@@ -1079,7 +1079,7 @@ mod tests {
         let raw = std::fs::read_to_string(root.join(AcceptedSurvivorsFile::FILENAME)).unwrap();
         assert!(raw.starts_with("# Accepted equivalent or intentional surviving mutants.\n"));
         assert!(raw.contains("brakecheck accept --finding"), "{raw}");
-        assert!(raw.contains("--reason \\\"...\\\"`.\n\n["), "{raw}");
+        assert!(raw.contains("--reason \"...\"`.\n\n["), "{raw}");
         let f = AcceptedSurvivorsFile::load(root).unwrap();
         let mutant_keys: Vec<&str> = f.accept.iter().map(|e| e.key.as_str()).collect();
         assert_eq!(mutant_keys, ["aaaa0001", "aaaa0003"]);
