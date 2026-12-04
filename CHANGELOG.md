@@ -2,6 +2,28 @@
 
 All notable changes to `brakecheck` are documented here.
 
+## [0.6.0] - 2026-12-03
+
+### A mutant could be reported as caught when no test failed because of it
+- **Kills from parallel runs are rechecked alone.** With `-j` above 1, several copies of the suite run at once. If they collided on something outside the repo (a port, a database, a fixed temp path), or a timing sensitive test failed under load, that failure was counted as a kill for whichever mutant was active, and a real gap looked covered. Every kill seen in a parallel run now has to fail again with nothing else running. A mutant that passes alone is a survivor with `unreproduced_failure`, and the report warns that the suite is not safe to run in parallel. On such suites the score drops to its true value.
+- **A suite that breaks itself stops the run.** A failed or timed out run can leave something behind (a lock, a file, a database row) that fails every run after it, with any `-j`. Those failures were counted as kills. After the mutants have run, the tests now run once more with every mutant switched off. If they fail, brakecheck exits 2 with `baseline tests failed after the mutants ran` and prints no report. Make the tests clean up when they fail.
+- **A `--cmd` that tests another tree is caught.** A script that changes directory, or runs an installed copy, tested unmutated code, so every mutant survived and the report read as a test gap. In the isolated copy brakecheck now checks that the command really loads the changed files. If it does not, the mutants are reported with `covered: false` and a warning, and are not run. With `--in-place` you get a warning only.
+- **Editing the `--cmd` script no longer replays old results.** The result cache now takes the content of the scripts the command runs into account.
+
+### What changes in your results
+- **Parallel runs cost more.** The recheck is one extra test run per kill (the failing test alone for pytest, Go and Rust, the whole command for other runners), and there is one more run at the end whenever something was killed. With a custom `--cmd` or a JS runner, `-j N` can be slower than `-j 1` when most mutants die.
+- **A new impact level, `low`.** Deleted `sleep`, log and metrics calls, `close` calls in a Go `defer` or a `finally` block, and `return None` for a bool in Python were `critical` and crowded out mutants that matter. They are now `low` and sorted last. With `--max-mutants` they are also picked last, so a capped run can test a different sample than before and number its mutants differently. Mutant keys do not change. In SARIF and GitHub annotations a surviving `low` mutant is a note, no longer an error.
+- **Fewer false alarms from `audit` in Python.** A test whose point is that a call does not raise is now medium, no longer high, when its name says so or when its only call is one a sibling test asserts raises. Tests that assert through an expected exception (a `try` that ends in `raise AssertionError` with a specific `except`, or awaiting a task the test just cancelled) are no longer reported as swallowed errors.
+- **New JSON fields.** `killed_mutants` lists every kill with `failed_test` and `failure_line`, and `confirmed` for parallel runs. `selection` says how a capped sample was picked. A dry run adds `candidates`. `covered` and `nearest_test` are now always present on survivors and are `null` when unknown, where they used to be left out. No existing field was renamed or removed.
+- **`nearest_test` is filled more often.** It also finds a test file in the same package whose name matches the source file.
+- **Failures say more.** A failing baseline names the first failing test and its first failure line. A baseline that is too slow says which limit it exceeded and names `--baseline-timeout-secs`, after two runs where it used to take three.
+- **Long runs are no longer silent.** Progress goes to stderr in logs too, at most one line every 30 seconds, and the output says how a capped sample was picked. When some mutants break the build, brakecheck says that it is searching for them one test run at a time. That search ignores `-j` and used to look like a hung run.
+- **Vitest suites that failed only in the isolated copy.** Vite refuses files reached through the linked `node_modules` (`Denied ID`). When the baseline fails that way, brakecheck runs it again with a config that allows them and says so in the report.
+
+### New options
+- **`--include` and `--exclude`** limit which changed files a diff run mutates, for example `--include src/core`. Changed tests are still audited wherever they are.
+- **`python` in `.brakecheck.toml`** names the interpreter for Python tests, for a venv that lives outside the repo.
+
 ## [0.5.0] - 2026-11-29
 
 ### Fixes and new checks
