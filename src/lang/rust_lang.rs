@@ -1051,8 +1051,9 @@ fn rust_module_file(rel_path: &str, name: &str, ctx: &AuditContext) -> Option<St
 
 /// Names of the top-level functions of a module file that assert in their own body, by the rule
 /// used for same-file helpers (an assertion macro, in test code). `module_is_test` says the
-/// module is test code as a whole (a test path, or declared from test code); a file that starts
-/// with `#![cfg(test)]` is too.
+/// module is test code as a whole (a test path, or declared from test code). An inner
+/// `#![cfg(...)]` at the top of the file does not make it test code: `any(test, feature = "x")`
+/// is production code, and telling the forms apart is left alone.
 fn rust_module_file_helpers(text: &str, module_is_test: bool) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let Ok(mut parser) = make_parser() else {
@@ -1062,12 +1063,6 @@ fn rust_module_file_helpers(text: &str, module_is_test: bool) -> BTreeSet<String
         return out;
     };
     let root = tree.root_node();
-    let mut c = root.walk();
-    let module_is_test = module_is_test
-        || root.named_children(&mut c).any(|item| {
-            item.kind() == "inner_attribute_item"
-                && attr_is_cfg_with_test(&node_text(item, text).replacen("#![", "#[", 1))
-        });
     let mut c = root.walk();
     for item in root.named_children(&mut c) {
         if item.kind() == "function_item"
@@ -1769,18 +1764,18 @@ mod tests {
     }
 
     #[test]
-    fn rust_mod_file_marked_cfg_test_inside_is_test_code() {
+    fn rust_mod_file_with_an_inner_cfg_is_not_test_code() {
         let lib = "mod helpers;\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn uses_helper() {\n        helpers::check(1);\n    }\n}\n";
         let helpers =
             |attr: &str| format!("{attr}\npub fn check(x: i32) {{\n    assert_eq!(x, 1);\n}}\n");
         let flagged = vec!["uses_helper".to_string()];
-        let none: Vec<String> = Vec::new();
-        for (attr, expected) in [
-            ("#![cfg(test)]", &none),
-            ("#![cfg(all(test, unix))]", &none),
-            ("#![cfg(not(test))]", &flagged),
-            ("#![allow(dead_code)]", &flagged),
-            ("", &flagged),
+        for attr in [
+            "#![cfg(test)]",
+            "#![cfg(all(test, unix))]",
+            "#![cfg(any(test, feature = \"std\"))]",
+            "#![cfg(not(test))]",
+            "#![allow(dead_code)]",
+            "",
         ] {
             let module = helpers(attr);
             let files = [
@@ -1789,8 +1784,8 @@ mod tests {
                 ("src/helpers.rs", module.as_str()),
             ];
             assert_eq!(
-                &rust_zero_assertion_tests(&files, "src/lib.rs"),
-                expected,
+                rust_zero_assertion_tests(&files, "src/lib.rs"),
+                flagged,
                 "{attr}"
             );
         }

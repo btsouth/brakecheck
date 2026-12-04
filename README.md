@@ -171,7 +171,7 @@ Add `// brakecheck:ignore-file` (or `# brakecheck:ignore-file`) near the top of 
 
 `brakecheck audit` runs no tests. It takes about a second on a repo with thousands of tests.
 
-A mutation run costs about one test run for each mutant that survives, and less for each one that is killed, split across the workers. Each kill is rechecked, which adds up to two short reruns. Go always reruns the whole package for each mutant.
+A mutation run costs about one test run for each mutant that survives, and less for each one that is killed, split across the workers. With more than one worker each kill is rechecked alone, which adds up to two runs of the test that failed, or of the whole command when one test cannot be run alone (a custom `--cmd`). Go reruns the whole package for each mutant and Rust reruns all of its test binaries.
 
 - A suite that takes a few seconds and a normal PR diff: seconds to a minute or two.
 - A suite that takes a minute or more per run and dozens of mutants: many minutes. Measured: 120 mutants against a 28 second test run on 4 workers took 9 minutes, and 40 mutants against a Go package whose tests take 137 seconds took 28 minutes on 8 workers.
@@ -180,7 +180,7 @@ To keep a run short:
 
 - `brakecheck --dry-run` lists the mutants without running any tests, so you see the count first.
 - Only the changed code is mutated. A narrower range, `--include` and `--exclude`, or `--files <dir>` mutates less.
-- `--max-mutants N` caps how many mutants run, keeping the highest impact ones (default 40, `0` for no cap).
+- `--max-mutants N` caps how many mutants run, taking the highest impact ones from each file in turn (default 40, `0` for no cap).
 - `-j N` sets the number of workers (default: one less than the CPU count, between 1 and 6).
 - A rerun on an unchanged tree comes from the cache, and `--only <key>` reruns a single mutant.
 
