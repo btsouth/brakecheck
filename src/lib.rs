@@ -2603,7 +2603,7 @@ mod tests {
             std::fs::create_dir_all(&shadow).unwrap();
             link_shared_dep_dir(&repo_fwd.join("node_modules"), &shadow.join("node_modules"))
                 .unwrap();
-            assert!(junction::exists(&shadow.join("node_modules")).unwrap());
+            assert!(junction::exists(shadow.join("node_modules")).unwrap());
             assert_eq!(
                 std::fs::read_to_string(shadow.join("node_modules/pkg/index.js")).unwrap(),
                 "real\n"
@@ -2621,7 +2621,7 @@ mod tests {
                 &mut count,
             )
             .unwrap();
-            assert!(junction::exists(&worker.join("node_modules")).unwrap());
+            assert!(junction::exists(worker.join("node_modules")).unwrap());
             assert_eq!(
                 std::fs::read_to_string(worker.join("node_modules/pkg/index.js")).unwrap(),
                 "real\n"

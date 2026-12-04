@@ -7044,7 +7044,10 @@ fn isolated_copies_link_node_modules_and_leave_it_intact() {
         assert_ne!(s["ran"], false, "{report}");
         // A worker copy without node_modules fails every test there; the recheck would turn
         // those kills back into survivors and say so here.
-        assert!(s.get("unreproduced_failure").is_none_or(|v| v.is_null()), "{report}");
+        assert!(
+            s.get("unreproduced_failure").is_none_or(|v| v.is_null()),
+            "{report}"
+        );
     }
     assert_eq!(report["workers"], 3, "{report}");
     assert!(report.get("warnings").is_none(), "{report}");
