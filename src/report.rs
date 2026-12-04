@@ -1417,6 +1417,45 @@ mod tests {
     }
 
     #[test]
+    fn survivor_rows_show_the_change_and_fold_long_lists() {
+        let mut first = outcome(1, MutantStatus::Survived);
+        first.nearest_test = Some("tests/test_calc.py".into());
+        let mut rows = vec![first];
+        rows.extend((2..=17).map(|id| outcome(id, MutantStatus::Survived)));
+        let r = build(rows, false, None, None);
+        let text = render_terminal(&r, false, false);
+        assert!(text.contains("- if x < 0: return -1\n"), "{text}");
+        assert!(text.contains("+ # guard deleted\n"), "{text}");
+        assert!(text.contains("test: tests/test_calc.py\n"), "{text}");
+        assert!(text.contains("... +5 more"), "{text}");
+        // No benchmark file was skipped, so the summary does not mention any.
+        assert!(!text.contains("benchmark file"), "{text}");
+        let md = render_markdown(&r);
+        assert!(
+            md.contains(
+                "| Impact | Kind | Coverage | Location | Broken code |\n|---|---|---|---|---|\n| **"
+            ),
+            "{md}"
+        );
+        assert!(md.contains("<details><summary>Show 2 more"), "{md}");
+        assert!(
+            md.contains("`calc.py:16`: `if x < 0: return -1` -> `# guard deleted`\n"),
+            "{md}"
+        );
+        assert!(md.contains("\n</details>\n\n"), "{md}");
+    }
+
+    #[test]
+    fn a_test_id_with_spaces_before_its_separator_names_no_file() {
+        assert_eq!(
+            test_file_of("tests/test_calc.py::test_low"),
+            Some("tests/test_calc.py".to_string())
+        );
+        assert_eq!(test_file_of("some suite.py::test_low"), None);
+        assert_eq!(test_file_of("TestClamp/low"), None);
+    }
+
+    #[test]
     fn kill_rows_describe_the_mutation_and_name_the_failing_test_file() {
         let survivor_hint = "Add a test exercising the guard at calc.py:2 so removing it fails.";
         let with = |failed: Option<&str>| {

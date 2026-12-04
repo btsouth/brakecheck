@@ -460,5 +460,9 @@ mod tests {
         let msg = crate::runner::BaselineTimeout::new(30, "pytest").to_string();
         assert!(msg.contains("exceeded 30s;"), "{msg}");
         assert!(!msg.contains("minimum"), "{msg}");
+        // Exactly the floor was asked for, so nothing was raised.
+        let msg = crate::runner::BaselineTimeout::new(5, "pytest").to_string();
+        assert!(msg.contains("exceeded 5s;"), "{msg}");
+        assert!(!msg.contains("minimum"), "{msg}");
     }
 }

@@ -4620,6 +4620,19 @@ ERROR tests/test_app.py
             )
         );
         assert_eq!(pytest_collection_error("1 failed\n"), (None, None));
+
+        // The error line is looked for in the first failing file's own section only.
+        let two = "\
+______________________ ERROR collecting tests/test_a.py ______________________
+Traceback:
+______________________ ERROR collecting tests/test_b.py ______________________
+E   ModuleNotFoundError: No module named 'other'
+=========================== short test summary info ============================
+";
+        assert_eq!(
+            pytest_collection_error(two),
+            (Some("tests/test_a.py".to_string()), None)
+        );
     }
 
     #[test]
