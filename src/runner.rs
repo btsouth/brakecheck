@@ -3249,6 +3249,9 @@ pub fn run_mutants(
         {
             let mut o = MutantOutcome::new(m, MutantStatus::Survived, 0);
             o.covered = Some(false);
+            if ignored_files.contains(&m.file) {
+                o.ran = Some(false);
+            }
             outcomes.push(o);
         } else {
             to_execute.push(m);

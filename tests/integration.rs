@@ -4394,6 +4394,12 @@ fn wrong_tree_cmd_is_caught_in_shadow_and_only_warned_in_place() {
         survivors.iter().all(|s| s["covered"] == false),
         "shadow: {report}"
     );
+    // JSON keeps its v0.6.0 counts; only the new `ran: false` marks the rows that never ran.
+    assert!(
+        survivors.iter().all(|s| s["ran"] == false),
+        "shadow: {report}"
+    );
+    assert_eq!(report["tested"], survivors.len(), "shadow: {report}");
     // The baseline and the canary ran in `other`, no mutant did, and the real file was intact.
     let seen = std::fs::read_to_string(&seen_log).unwrap();
     assert_eq!(seen.lines().count(), 2, "shadow: {seen}");
@@ -4416,6 +4422,10 @@ fn wrong_tree_cmd_is_caught_in_shadow_and_only_warned_in_place() {
     );
     let survivors = report["survivors"].as_array().unwrap();
     assert!(survivors.len() >= 3, "in place: mutants ran: {report}");
+    assert!(
+        survivors.iter().all(|s| s.get("ran").is_none()),
+        "in place: {report}"
+    );
     let seen = std::fs::read_to_string(&seen_log).unwrap();
     assert_eq!(
         seen.lines().count(),
