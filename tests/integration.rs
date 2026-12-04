@@ -6950,3 +6950,111 @@ fn cached_report_written_to_a_file_says_so() {
     assert_eq!(notes.len(), 1, "{stderr}");
     assert!(notes[0].contains("report.json"), "{stderr}");
 }
+
+/// The isolated copies reach `node_modules` through a link (a symlink, or on Windows a directory
+/// junction) and run with several workers. The link must work for the repo path git prints
+/// (forward slashes on Windows), and removing the copies must leave the real `node_modules` alone.
+#[test]
+fn isolated_copies_link_node_modules_and_leave_it_intact() {
+    let tmp = tempfile::tempdir().unwrap();
+    // No space in the repo path: a quoted path hid the old `mklink` failure.
+    let root = tmp.path().join("repo");
+    let temp_root = tmp.path().join("bc tmp");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::create_dir_all(root.join("node_modules/limits")).unwrap();
+    std::fs::create_dir_all(&temp_root).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"sample","type":"module"}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
+    let pkg_json = r#"{"name":"limits","type":"module","main":"index.js"}"#;
+    let pkg_index = "export const MAX = 10;\n";
+    std::fs::write(root.join("node_modules/limits/package.json"), pkg_json).unwrap();
+    std::fs::write(root.join("node_modules/limits/index.js"), pkg_index).unwrap();
+    std::fs::write(
+        root.join("src/clamp.js"),
+        "export function clamp(x) {\n  return x;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/clamp.test.js"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { clamp } from '../src/clamp.js';\ntest('keeps a value', () => { assert.equal(clamp(3), 3); });\n",
+    )
+    .unwrap();
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "init"]);
+
+    // Line 4 needs `MAX` from node_modules and is never tested above the limit, so its mutants
+    // survive. If a copy could not reach node_modules every test there would fail, and they
+    // would come back killed.
+    std::fs::write(
+        root.join("src/clamp.js"),
+        "import { MAX } from 'limits';\nexport function clamp(x) {\n  if (x < 0) return 0;\n  if (x > MAX) return MAX;\n  return x;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/clamp.test.js"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { clamp } from '../src/clamp.js';\ntest('keeps a value', () => { assert.equal(clamp(3), 3); });\ntest('raises a negative', () => { assert.equal(clamp(-5), 0); });\n",
+    )
+    .unwrap();
+
+    let out = brakecheck_cmd()
+        .unwrap()
+        .arg("-C")
+        .arg(&root)
+        .args([
+            "--uncommitted",
+            "--no-cache",
+            "--workers",
+            "3",
+            "--format",
+            "json",
+        ])
+        .env("TMPDIR", &temp_root)
+        .env("TMP", &temp_root)
+        .env("TEMP", &temp_root)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(
+        !stderr.contains("falling back to atomic in-place"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("could not be made"), "stderr: {stderr}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let lines = |key: &str| -> Vec<u64> {
+        let mut v: Vec<u64> = report[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["line"].as_u64().unwrap())
+            .collect();
+        v.sort();
+        v
+    };
+    // The boundary flip on line 3 is equivalent (`x <= 0` also returns 0 for 0), so it survives.
+    assert_eq!(lines("killed_mutants"), [3, 3], "{report}");
+    assert_eq!(lines("survivors"), [3, 4, 4, 4], "{report}");
+    for s in report["survivors"].as_array().unwrap() {
+        assert_ne!(s["ran"], false, "{report}");
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(root.join("node_modules/limits/index.js")).unwrap(),
+        pkg_index
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("node_modules/limits/package.json")).unwrap(),
+        pkg_json
+    );
+    let left: Vec<_> = std::fs::read_dir(&temp_root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert!(left.is_empty(), "isolated copies left behind: {left:?}");
+}
