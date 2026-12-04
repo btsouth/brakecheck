@@ -5174,6 +5174,39 @@ mod tests {
         }
 
         #[test]
+        fn a_test_that_fails_alone_makes_the_suite_prove_itself_clean_again() {
+            // The whole command was already seen to pass clean for mutant 1. Then `test_y`
+            // fails alone without a mutant: that failed run may have left something behind, so
+            // the command has to pass clean once more before it decides for mutant 2. Mutant 3
+            // names the same test: it is known to fail alone and nothing failed since, so it
+            // goes straight to the whole command.
+            let tmp = tempfile::tempdir().unwrap();
+            let log = tmp.path().join("runs");
+            let plan = pytest_like_plan(&log, &["|t.py::test_y"]);
+            let mut outcomes = vec![
+                killed_by_test_x(1),
+                killed_by_test_x(2),
+                killed_by_test_x(3),
+            ];
+            outcomes[1].failed_test = Some("t.py::test_y".into());
+            outcomes[2].failed_test = Some("t.py::test_y".into());
+            assert_eq!(confirm(&plan, &mut outcomes), [0, 1, 2]);
+            assert_eq!(
+                runs(&log),
+                [
+                    "|t.py::test_x",
+                    "1|t.py::test_x",
+                    "|",
+                    "1|",
+                    "|t.py::test_y",
+                    "|",
+                    "2|",
+                    "3|"
+                ]
+            );
+        }
+
+        #[test]
         fn a_kill_that_only_shows_in_the_whole_suite_is_still_a_kill() {
             let tmp = tempfile::tempdir().unwrap();
             let log = tmp.path().join("runs");
