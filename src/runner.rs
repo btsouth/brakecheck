@@ -3014,12 +3014,15 @@ fn describe_failure(o: &MutantOutcome) -> String {
 ///
 /// A rerun can only be trusted while the suite still passes without a mutant. That is checked
 /// before the first whole-command rerun (the parallel phase may have left something broken for
-/// a while) and again once every run is over (`suite_still_passes_clean`).
+/// a while) and again once every run is over (`suite_still_passes_clean`). Every mutant rerun
+/// whose failure confirms a kill comes after a clean run of the same thing (the single test or
+/// the whole command) that passed, with no failed run in between: after any rerun fails, both
+/// checks are made again (`after_failed_rerun`).
 struct KillRecheck<'a> {
     plan: &'a ExecPlan,
     timeout: Duration,
     clean_timeout: Duration,
-    /// Does this test pass when run alone without any mutant?
+    /// Does this test pass when run alone without any mutant? Forgotten after any failed rerun.
     passes_alone: BTreeMap<String, bool>,
     /// Tests that passed alone with a mutant on. Running them alone again tells nothing, so
     /// later kills that name them go straight to the whole command.
@@ -3033,6 +3036,15 @@ struct KillRecheck<'a> {
 }
 
 impl KillRecheck<'_> {
+    /// A rerun failed or timed out, and that can leave behind the very thing a recheck has to
+    /// rule out (a lock, a temp file). No earlier clean pass vouches for the state after it, so
+    /// the next mutant rerun, alone or of the whole command, first needs a clean run of the same
+    /// thing that passes.
+    fn after_failed_rerun(&mut self) {
+        self.passes_alone.clear();
+        self.suite_checked = false;
+    }
+
     /// Returns `false` when the mutant passed alone and the kill was retracted.
     fn recheck(&mut self, o: &mut MutantOutcome) -> Result<bool> {
         if o.status == MutantStatus::Killed
@@ -3041,16 +3053,26 @@ impl KillRecheck<'_> {
         {
             // The single-test plan's label names the test it selects.
             let test = single.label().to_string();
-            let clean_timeout = self.clean_timeout;
-            let clean = *self.passes_alone.entry(test.clone()).or_insert_with(|| {
-                execute_plan_with_probe(&single, None, None, clean_timeout).0
-                    == MutantStatus::Survived
-            });
+            let clean = match self.passes_alone.get(&test) {
+                Some(&known) => known,
+                None => {
+                    let passed = execute_plan_with_probe(&single, None, None, self.clean_timeout).0
+                        == MutantStatus::Survived;
+                    if !passed {
+                        self.after_failed_rerun();
+                    }
+                    self.passes_alone.insert(test.clone(), passed);
+                    passed
+                }
+            };
             if clean {
                 let (status, _code, _ms, out) =
                     execute_plan_with_probe(&single, Some(o.id), None, self.timeout);
                 if status == MutantStatus::Killed {
                     record_failure(o, &out);
+                }
+                if status != MutantStatus::Survived {
+                    self.after_failed_rerun();
                 }
                 if is_kill(status) {
                     o.confirmed = Some(true);
@@ -3071,6 +3093,9 @@ impl KillRecheck<'_> {
         }
         let (status, _code, duration_ms, out) =
             execute_plan_with_probe(self.plan, Some(o.id), None, self.timeout);
+        if status != MutantStatus::Survived {
+            self.after_failed_rerun();
+        }
         Ok(match status {
             MutantStatus::Killed | MutantStatus::Timeout => {
                 o.status = status;
@@ -4909,6 +4934,105 @@ mod tests {
             );
         }
 
+        /// `t.py::test_x` finds a lock left by the run before it, removes it and fails with
+        /// "stale lock" once its checks are done. Mutants 1 and 2 are really caught by it and
+        /// always leave the lock (they fail before the test removes it); mutant 3 is not caught.
+        fn stale_lock_plan(dir: &Path) -> ExecPlan {
+            let script = format!(
+                "cd '{}'; echo \"$__BC_M|$2\" >> runs; stale=; \
+                 if [ -e lock ]; then rm lock; stale=1; fi; \
+                 case \"$__BC_M\" in 1|2) touch lock; echo 'FAILED t.py::test_x - boom'; exit 1;; esac; \
+                 if [ -n \"$stale\" ]; then echo 'FAILED t.py::test_x - stale lock'; exit 1; fi",
+                dir.display()
+            );
+            ExecPlan::Shell {
+                label: "sh".into(),
+                program: "sh".into(),
+                args: vec!["-c".into(), script, "pytest".into(), "-x".into()],
+                cwd: dir.to_path_buf(),
+                extra_env: Vec::new(),
+                is_custom_cmd: false,
+                allow_zero_test_fast_path: false,
+            }
+        }
+
+        /// A confirmed kill's own rerun fails on purpose and leaves the lock. The next recheck
+        /// that names the same test must not reuse the earlier clean pass of that test: it runs
+        /// the test clean again, which finds the lock, so only the whole command can decide.
+        #[test]
+        fn one_worker_recheck_does_not_trust_a_clean_pass_from_before_a_failed_rerun() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (outcomes, _) = run_one_worker(&stale_lock_plan(tmp.path()));
+            let status: Vec<MutantStatus> = outcomes.iter().map(|o| o.status).collect();
+            assert_eq!(
+                status,
+                [
+                    MutantStatus::Killed,
+                    MutantStatus::Killed,
+                    MutantStatus::Survived
+                ]
+            );
+            assert_eq!(outcomes[1].confirmed, Some(true));
+            assert_eq!(outcomes[1].failure_line.as_deref(), Some("boom"));
+            assert_eq!(outcomes[2].confirmed, None);
+            assert_eq!(
+                outcomes[2].unreproduced_failure.as_deref(),
+                Some("t.py::test_x: stale lock")
+            );
+            assert_eq!(
+                runs(&tmp.path().join("runs")),
+                [
+                    "|",
+                    "1|",
+                    "2|",
+                    "3|",
+                    "|t.py::test_x",
+                    "2|t.py::test_x",
+                    "|t.py::test_x",
+                    "|",
+                    "3|",
+                    "|"
+                ]
+            );
+        }
+
+        #[test]
+        fn parallel_recheck_does_not_trust_a_clean_pass_from_before_a_failed_rerun() {
+            let tmp = tempfile::tempdir().unwrap();
+            let plan = stale_lock_plan(tmp.path());
+            let mut outcomes = vec![
+                killed_by_test_x(1),
+                killed_by_test_x(2),
+                killed_by_test_x(3),
+            ];
+            assert_eq!(confirm(&plan, &mut outcomes), [2]);
+            assert_eq!(
+                outcomes.iter().map(|o| o.confirmed).collect::<Vec<_>>(),
+                [Some(true), Some(true), None]
+            );
+            assert_eq!(outcomes[1].failure_line.as_deref(), Some("boom"));
+            assert_eq!(outcomes[2].status, MutantStatus::Survived);
+            assert_eq!(
+                outcomes[2].unreproduced_failure.as_deref(),
+                Some("t.py::test_x: boom")
+            );
+            // Mutant 1 leaves the lock, so the clean run before mutant 2 fails on it; the whole
+            // command decides mutant 2 after a clean pass. The same again for mutant 3.
+            assert_eq!(
+                runs(&tmp.path().join("runs")),
+                [
+                    "|t.py::test_x",
+                    "1|t.py::test_x",
+                    "|t.py::test_x",
+                    "|",
+                    "2|",
+                    "|t.py::test_x",
+                    "|",
+                    "3|"
+                ]
+            );
+        }
+
         #[test]
         fn one_worker_without_a_single_test_rerun_changes_nothing() {
             let tmp = tempfile::tempdir().unwrap();
@@ -4970,6 +5094,7 @@ mod tests {
                 [
                     format!("|{one}"),
                     format!("1|{one}"),
+                    format!("|{one}"),
                     format!("2|{one}"),
                     "|related src/calc.js --run --passWithNoTests".to_string(),
                     "2|related src/calc.js --run --passWithNoTests".to_string(),
@@ -5002,7 +5127,8 @@ mod tests {
             assert_eq!(confirm(&plan, &mut outcomes), [1]);
             // What the test said when it failed alone replaces what it said in company.
             assert_eq!(outcomes[0].failure_line.as_deref(), Some("boom"));
-            // The test passes alone without a mutant (checked once), fails alone with mutant 1,
+            // The test passes alone without a mutant, fails alone with mutant 1, passes alone
+            // without a mutant again (mutant 1's failed run may have left something behind) and
             // passes alone with mutant 2. Then the whole command decides for mutant 2, after it
             // has been seen to pass without a mutant.
             assert_eq!(
@@ -5010,6 +5136,7 @@ mod tests {
                 [
                     "|t.py::test_x",
                     "1|t.py::test_x",
+                    "|t.py::test_x",
                     "2|t.py::test_x",
                     "|",
                     "2|"
@@ -5037,7 +5164,11 @@ mod tests {
             );
             let mut outcomes = vec![killed_by_test_x(1), killed_by_test_x(2)];
             assert_eq!(confirm(&plan, &mut outcomes), [1]);
-            assert_eq!(runs(&log), ["|t.py::test_x", "|", "1|", "2|"]);
+            // Every failed run is followed by a clean run before the next mutant run.
+            assert_eq!(
+                runs(&log),
+                ["|t.py::test_x", "|", "1|", "|t.py::test_x", "|", "2|"]
+            );
             assert_eq!(outcomes[0].confirmed, Some(true));
             assert_eq!(outcomes[1].status, MutantStatus::Survived);
         }

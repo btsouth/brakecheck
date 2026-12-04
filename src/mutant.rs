@@ -203,8 +203,11 @@ pub struct MutantOutcome {
     /// First failure line of the run that killed this mutant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_line: Option<String>,
-    /// Set on kills from a parallel run: `true` when the failure was reproduced with nothing
-    /// else running, `false` when the kill was accepted from the parallel run alone.
+    /// Set on kills that were rechecked: every kill from a parallel run, and at one worker a
+    /// kill that followed a failed run where the failing test can be rerun alone. `true` when
+    /// the failure was reproduced with nothing else running, right after a clean run of the same
+    /// test or command passed; `false` when the rerun could not start and the kill stands
+    /// unchecked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmed: Option<bool>,
     /// Set on a survivor that failed once while other mutants were running and then passed

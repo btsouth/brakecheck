@@ -4058,10 +4058,11 @@ fn unittest_parallel_kills_are_rechecked_one_test_at_a_time() {
     }
     let runs = std::fs::read_to_string(&log).unwrap();
     let single = "-k *test_calc.T.test_b_negative_is_clamped";
-    // Once without a mutant, then once per kill.
+    // Per kill: once without a mutant (a confirmed kill's failed rerun may leave something
+    // behind for the next one), then once with it.
     assert_eq!(
         runs.lines().filter(|l| l.ends_with(single)).count(),
-        1 + killed.len(),
+        2 * killed.len(),
         "{runs}"
     );
 }
@@ -4433,6 +4434,158 @@ assert calc.double(3) == 6
         "the real file under venv was instrumented: {stderr}"
     );
     assert_eq!(std::fs::read_to_string(&real_calc).unwrap(), calc);
+}
+
+/// `test_x` takes a lock in the shared dir and removes it only when its checks pass; finding a
+/// lock already there, it removes it and fails with "stale lock" once its checks are done. So a
+/// real kill leaves the lock and the run after it fails. Without the `enabled` file in the
+/// shared dir no lock is used. A `collide-<id>` file makes the run of mutant `<id>` fail once
+/// with "stale lock", standing in for a collision in the parallel phase, which a test cannot
+/// schedule.
+fn write_pytest_suite_with_a_stale_lock(root: &Path) {
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(root.join("pkg/__init__.py"), "").unwrap();
+    std::fs::write(root.join("pkg/calc.py"), "def clamp(x):\n    return x\n").unwrap();
+    std::fs::write(
+        root.join("tests/test_calc.py"),
+        "\
+import os
+from pkg.calc import clamp
+
+
+def test_x():
+    shared = os.environ['BC_TEST_SHARED_DIR']
+    once = os.path.join(shared, 'collide-' + os.environ.get('__BC_M', ''))
+    if os.path.exists(once):
+        os.remove(once)
+        raise AssertionError('stale lock')
+    lock = os.path.join(shared, 'lock')
+    use_lock = os.path.exists(os.path.join(shared, 'enabled'))
+    stale = use_lock and os.path.isdir(lock)
+    if stale:
+        os.rmdir(lock)
+    if use_lock:
+        os.mkdir(lock)
+    assert clamp(-5) == 0
+    assert clamp(5) == 5
+    clamp(50)  # reaches the upper guard without checking it
+    if use_lock:
+        os.rmdir(lock)
+    assert not stale, 'stale lock'
+",
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    std::fs::write(
+        root.join("pkg/calc.py"),
+        "def clamp(x):\n    if x < 0:\n        return 0\n    if x > 10:\n        return 10\n    return x\n",
+    )
+    .unwrap();
+}
+
+/// A confirmed kill's own single-test rerun fails on purpose and can leave the very leftover
+/// the recheck is there to catch. The next kill rechecked with the same test used to skip its
+/// clean run, because that test had passed clean before, and was confirmed on the leftover
+/// ("stale lock", `confirmed: true`). At `-j 1` and `-j 4` the verdicts must equal those of the
+/// same suite without the leftover, the false kill ends a survivor with `unreproduced_failure`,
+/// and the real kills stay confirmed.
+#[test]
+fn a_recheck_is_not_confirmed_on_a_leftover_from_the_recheck_before() {
+    let has_pytest = StdCmd::new(if cfg!(windows) { "python" } else { "python3" })
+        .args(["-m", "pytest", "--version"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_pytest {
+        eprintln!("skipped: pytest is not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let clean = tmp.path().join("clean");
+    let shared = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&clean).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("enabled"), "").unwrap();
+    write_pytest_suite_with_a_stale_lock(&root);
+
+    let (reference, _) = run_json(&root, &clean, &["--workers", "1"]);
+    assert!(
+        !keys_of(&reference["killed_mutants"]).is_empty()
+            && !keys_of(&reference["survivors"]).is_empty(),
+        "reference: {reference}"
+    );
+    let check = |report: &serde_json::Value| -> serde_json::Value {
+        assert_eq!(
+            keys_of(&report["killed_mutants"]),
+            keys_of(&reference["killed_mutants"]),
+            "report: {report}"
+        );
+        assert_eq!(
+            keys_of(&report["survivors"]),
+            keys_of(&reference["survivors"]),
+            "report: {report}"
+        );
+        let kills = report["killed_mutants"].as_array().unwrap();
+        assert!(
+            kills.iter().any(|k| k["confirmed"] == true),
+            "report: {report}"
+        );
+        assert!(
+            kills.iter().all(|k| !k["failure_line"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("stale lock")),
+            "report: {report}"
+        );
+        let retracted: Vec<&serde_json::Value> = report["survivors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| {
+                s["unreproduced_failure"]
+                    .as_str()
+                    .is_some_and(|f| f.contains("stale lock"))
+            })
+            .collect();
+        assert!(!retracted.is_empty(), "report: {report}");
+        retracted[0].clone()
+    };
+
+    let (one, _) = run_json(&root, &shared, &["--workers", "1"]);
+    let false_kill = check(&one);
+    // At -j 1 only kills that followed a failed run are rechecked.
+    assert!(
+        one["killed_mutants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k.get("confirmed").is_none()),
+        "report: {one}"
+    );
+
+    // In parallel every kill is rechecked; the false kill's run is made to fail once.
+    std::fs::write(shared.join(format!("collide-{}", false_kill["id"])), "").unwrap();
+    let (four, _) = run_json(&root, &shared, &["--workers", "4"]);
+    check(&four);
+    for k in four["killed_mutants"].as_array().unwrap() {
+        assert_eq!(k["confirmed"], true, "report: {four}");
+    }
+    assert!(
+        four["survivors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["key"] == false_kill["key"]
+                && s["unreproduced_failure"]
+                    .as_str()
+                    .is_some_and(|f| f.contains("stale lock"))),
+        "report: {four}"
+    );
 }
 
 /// Writes a Go module with packages `a` and `b`. In each, every mutant in `bad.go` breaks the
