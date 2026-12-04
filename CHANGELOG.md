@@ -2,6 +2,10 @@
 
 All notable changes to `brakecheck` are documented here.
 
+## [0.8.0] - Unreleased
+
+- **Rust `audit`: unit tests in `src/` reach helpers in a test module file.** A test in `mod tests` that calls `super::helpers::check(..)`, or `crate::helpers::check(..)` in a crate root, is no longer assertion free when `helpers` is a `#[cfg(test)] mod helpers;` file whose `check` asserts. A module file that starts with `#![cfg(test)]` counts as test code. A helper that does not assert, one of the same name in another module, and `super::` from a deeper `mod` are still reported.
+
 ## [0.7.1] - 2026-12-04
 
 ### Output fixes

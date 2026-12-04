@@ -885,14 +885,17 @@ fn classify_rust_ignore_attr(attr_item: Node<'_>, source: &str) -> Option<Findin
 }
 
 /// Asserting helpers a test reaches through a `mod name;` file beside it: calls written
-/// `name::helper(...)`, and `helper(...)` brought in by a top-level `use name::helper;` or
-/// `use name::{helper, ...};`.
+/// `name::helper(...)` (or `crate::name::helper(...)` in a crate root, `super::name::helper(...)`
+/// from a `mod` declared at the file root), and `helper(...)` brought in by a top-level
+/// `use name::helper;` or `use name::{helper, ...};`.
 #[derive(Default)]
 struct RustModuleHelpers {
     /// `name::helper`
     qualified: BTreeSet<String>,
     /// `helper` (imported by name)
     imported: BTreeSet<String>,
+    /// The audited file is a crate root, so `crate::name` is the `name` declared in it.
+    crate_root: bool,
 }
 
 /// The module helpers one test can reach. Names imported by a file-level `use` count only for a
@@ -902,6 +905,8 @@ struct RustTestModuleView<'a> {
     helpers: &'a RustModuleHelpers,
     imported_in_scope: bool,
     rebound: BTreeSet<String>,
+    /// The test sits in a `mod` declared at the file root, so `super::name` is the file's `name`.
+    super_is_file_root: bool,
 }
 
 impl<'a> RustTestModuleView<'a> {
@@ -916,10 +921,19 @@ impl<'a> RustTestModuleView<'a> {
         if imported_in_scope && !helpers.imported.is_empty() {
             rust_rebound_names(body, source, &mut rebound);
         }
+        let mut mod_depth = 0;
+        let mut cur = test_fn.parent();
+        while let Some(p) = cur {
+            if p.kind() == "mod_item" {
+                mod_depth += 1;
+            }
+            cur = p.parent();
+        }
         Self {
             helpers,
             imported_in_scope,
             rebound,
+            super_is_file_root: mod_depth == 1,
         }
     }
 
@@ -931,7 +945,21 @@ impl<'a> RustTestModuleView<'a> {
                     && self.helpers.imported.contains(name)
                     && !self.rebound.contains(name)
             }
-            _ => self.helpers.is_qualified_call(func_node, source),
+            "scoped_identifier" => {
+                let compact: String = node_text(func_node, source)
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                let local = if let Some(rest) = compact.strip_prefix("crate::") {
+                    self.helpers.crate_root.then_some(rest)
+                } else if let Some(rest) = compact.strip_prefix("super::") {
+                    self.super_is_file_root.then_some(rest)
+                } else {
+                    Some(compact.as_str())
+                };
+                local.is_some_and(|path| self.helpers.qualified.contains(path))
+            }
+            _ => false,
         }
     }
 }
@@ -983,19 +1011,21 @@ fn rust_rebound_names(node: Node<'_>, source: &str, out: &mut BTreeSet<String>) 
     }
 }
 
-impl RustModuleHelpers {
-    fn is_qualified_call(&self, func_node: Node<'_>, source: &str) -> bool {
-        match func_node.kind() {
-            "scoped_identifier" => {
-                let compact: String = node_text(func_node, source)
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .collect();
-                self.qualified.contains(&compact)
-            }
-            _ => false,
-        }
-    }
+/// `dir` is a package's `tests/` folder (beside its `Cargo.toml`), whose files are crate roots.
+fn rust_is_crate_test_root(dir: &str, ctx: &AuditContext) -> bool {
+    dir.rsplit('/').next() == Some("tests")
+        && ctx.exists(&context::join(context::parent_dir(dir), "Cargo.toml"))
+}
+
+/// `rel_path` is a crate root: `src/lib.rs` or `src/main.rs` of a package, or a file directly in
+/// its `tests/`.
+fn rust_is_crate_root(rel_path: &str, ctx: &AuditContext) -> bool {
+    let dir = context::parent_dir(rel_path);
+    let file = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    rust_is_crate_test_root(dir, ctx)
+        || (matches!(file, "lib.rs" | "main.rs")
+            && dir.rsplit('/').next() == Some("src")
+            && ctx.exists(&context::join(context::parent_dir(dir), "Cargo.toml")))
 }
 
 /// The file a `mod name;` declared in `rel_path` loads, following Rust's lookup: from a crate
@@ -1005,8 +1035,7 @@ fn rust_module_file(rel_path: &str, name: &str, ctx: &AuditContext) -> Option<St
     let dir = context::parent_dir(rel_path);
     let file = rel_path.rsplit('/').next().unwrap_or(rel_path);
     let stem = file.strip_suffix(".rs")?;
-    let is_crate_test_root = dir.rsplit('/').next() == Some("tests")
-        && ctx.exists(&context::join(context::parent_dir(dir), "Cargo.toml"));
+    let is_crate_test_root = rust_is_crate_test_root(dir, ctx);
     let base = if matches!(file, "lib.rs" | "main.rs" | "mod.rs") || is_crate_test_root {
         dir.to_string()
     } else {
@@ -1022,7 +1051,8 @@ fn rust_module_file(rel_path: &str, name: &str, ctx: &AuditContext) -> Option<St
 
 /// Names of the top-level functions of a module file that assert in their own body, by the rule
 /// used for same-file helpers (an assertion macro, in test code). `module_is_test` says the
-/// module is test code as a whole (a test path, or declared from test code).
+/// module is test code as a whole (a test path, or declared from test code); a file that starts
+/// with `#![cfg(test)]` is too.
 fn rust_module_file_helpers(text: &str, module_is_test: bool) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let Ok(mut parser) = make_parser() else {
@@ -1032,6 +1062,12 @@ fn rust_module_file_helpers(text: &str, module_is_test: bool) -> BTreeSet<String
         return out;
     };
     let root = tree.root_node();
+    let mut c = root.walk();
+    let module_is_test = module_is_test
+        || root.named_children(&mut c).any(|item| {
+            item.kind() == "inner_attribute_item"
+                && attr_is_cfg_with_test(&node_text(item, text).replacen("#![", "#[", 1))
+        });
     let mut c = root.walk();
     for item in root.named_children(&mut c) {
         if item.kind() == "function_item"
@@ -1075,7 +1111,10 @@ fn collect_rust_module_helpers(
     source: &str,
     ctx: &AuditContext,
 ) -> RustModuleHelpers {
-    let mut out = RustModuleHelpers::default();
+    let mut out = RustModuleHelpers {
+        crate_root: rust_is_crate_root(rel_path, ctx),
+        ..RustModuleHelpers::default()
+    };
     let file_is_test = is_rust_test_file_path(rel_path);
     // `name` -> asserting helpers of its file, for each top-level `mod name;` that resolves.
     let mut modules: BTreeMap<String, Arc<BTreeSet<String>>> = BTreeMap::new();
@@ -1595,6 +1634,12 @@ mod inner {
     fn nested_module_qualified() {
         super::common::check(1);
     }
+    mod deeper {
+        #[test]
+        fn super_is_not_the_file_root() {
+            super::common::check(1);
+        }
+    }
 }
 "#;
         let files = [
@@ -1605,14 +1650,150 @@ mod inner {
         assert_eq!(
             rust_zero_assertion_tests(&files, "tests/it.rs"),
             vec![
-                "nested_module_qualified",
                 "nested_module_test",
                 "shadowed_by_a_closure",
                 "shadowed_by_a_closure_parameter",
                 "shadowed_by_a_nested_fn",
                 "shadowed_by_a_tuple_let",
+                "super_is_not_the_file_root",
             ]
         );
+    }
+
+    const QUIET: &str = "pub fn check(_x: i32) {}\npub fn setup() -> i32 {\n    1\n}\n";
+
+    #[test]
+    fn rust_unit_tests_reach_mod_file_helpers_through_crate_and_super() {
+        let lib = r#"
+#[cfg(test)]
+mod helpers;
+#[cfg(test)]
+mod quiet;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn super_path() {
+        super::helpers::check(1);
+    }
+    #[test]
+    fn crate_path() {
+        crate::helpers::check(1);
+    }
+    #[test]
+    fn helper_without_assert() {
+        crate::helpers::setup();
+        super::helpers::setup();
+    }
+    #[test]
+    fn never_calls_the_helper() {
+        let _ = 1 + 1;
+    }
+    #[test]
+    fn same_name_in_another_module() {
+        super::quiet::check(1);
+        crate::quiet::check(1);
+    }
+    #[test]
+    fn same_name_in_a_nested_module() {
+        crate::helpers::inner::quiet(1);
+    }
+    mod helpers {
+        pub fn check(_x: i32) {}
+    }
+    mod deeper {
+        #[test]
+        fn super_is_not_the_file_root() {
+            super::helpers::check(1);
+        }
+        #[test]
+        fn crate_from_deeper() {
+            crate::helpers::check(1);
+        }
+    }
+}
+"#;
+        for module_path in ["src/helpers.rs", "src/helpers/mod.rs"] {
+            let files = [
+                ("Cargo.toml", "[package]"),
+                ("src/lib.rs", lib),
+                (module_path, COMMON),
+                ("src/quiet.rs", QUIET),
+            ];
+            assert_eq!(
+                rust_zero_assertion_tests(&files, "src/lib.rs"),
+                vec![
+                    "helper_without_assert",
+                    "never_calls_the_helper",
+                    "same_name_in_a_nested_module",
+                    "same_name_in_another_module",
+                    "super_is_not_the_file_root",
+                ],
+                "{module_path}"
+            );
+        }
+
+        // In a file that is not a crate root, `crate::helpers` is another module than the
+        // `helpers` it declares, while `super::helpers` from its `mod tests` is that one.
+        let net = r#"
+#[cfg(test)]
+mod helpers;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn super_path() {
+        super::helpers::check(1);
+    }
+    #[test]
+    fn crate_path_is_another_module() {
+        crate::helpers::check(1);
+    }
+}
+"#;
+        let files = [
+            ("Cargo.toml", "[package]"),
+            ("src/net.rs", net),
+            ("src/net/helpers.rs", COMMON),
+            ("src/helpers.rs", QUIET),
+        ];
+        assert_eq!(
+            rust_zero_assertion_tests(&files, "src/net.rs"),
+            vec!["crate_path_is_another_module"]
+        );
+        // `src/lib.rs` is a crate root only in a package.
+        let files = [("src/lib.rs", lib), ("src/helpers.rs", COMMON)];
+        assert!(
+            rust_zero_assertion_tests(&files, "src/lib.rs").contains(&"crate_path".to_string())
+        );
+    }
+
+    #[test]
+    fn rust_mod_file_marked_cfg_test_inside_is_test_code() {
+        let lib = "mod helpers;\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn uses_helper() {\n        helpers::check(1);\n    }\n}\n";
+        let helpers =
+            |attr: &str| format!("{attr}\npub fn check(x: i32) {{\n    assert_eq!(x, 1);\n}}\n");
+        let flagged = vec!["uses_helper".to_string()];
+        let none: Vec<String> = Vec::new();
+        for (attr, expected) in [
+            ("#![cfg(test)]", &none),
+            ("#![cfg(all(test, unix))]", &none),
+            ("#![cfg(not(test))]", &flagged),
+            ("#![allow(dead_code)]", &flagged),
+            ("", &flagged),
+        ] {
+            let module = helpers(attr);
+            let files = [
+                ("Cargo.toml", "[package]"),
+                ("src/lib.rs", lib),
+                ("src/helpers.rs", module.as_str()),
+            ];
+            assert_eq!(
+                &rust_zero_assertion_tests(&files, "src/lib.rs"),
+                expected,
+                "{attr}"
+            );
+        }
     }
 
     #[test]
