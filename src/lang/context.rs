@@ -6,18 +6,22 @@
 //! that text came from. Everything derived from other files is computed once per key (a directory
 //! or a module file) and shared, so the cost of an audit stays linear in the size of the files
 //! read, however many files of the same directory are audited.
+//!
+//! On disk, nothing outside the root is reached: every path read or listed is resolved with
+//! symlinks followed, and refused unless its real path is under the root's real path.
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 enum Tree {
     /// No other files are visible (single-file callers and most unit tests).
     None,
-    /// Files under this root, addressed by `/`-separated paths relative to it.
-    Disk(PathBuf),
+    /// Files under this root, addressed by `/`-separated paths relative to it. The second path is
+    /// the root's real path (`None` when it cannot be resolved: nothing is visible).
+    Disk(PathBuf, Option<PathBuf>),
     /// In-memory files keyed by relative path (tests).
     Memory(BTreeMap<String, String>),
 }
@@ -38,7 +42,9 @@ impl AuditContext {
 
     /// A context over the working tree at `root` (the directory audited paths are relative to).
     pub fn on_disk(root: impl Into<PathBuf>) -> Self {
-        Self::with_tree(Tree::Disk(root.into()))
+        let root = root.into();
+        let real = std::fs::canonicalize(&root).ok();
+        Self::with_tree(Tree::Disk(root, real))
     }
 
     /// A context over in-memory files, keyed by relative path.
@@ -68,7 +74,9 @@ impl AuditContext {
         }
         let text = match &self.tree {
             Tree::None => None,
-            Tree::Disk(root) => std::fs::read_to_string(root.join(rel)).ok(),
+            Tree::Disk(root, real) => {
+                within(&root.join(rel), real).and_then(|p| std::fs::read_to_string(p).ok())
+            }
             Tree::Memory(files) => files.get(rel).cloned(),
         };
         if text.is_some() {
@@ -84,7 +92,7 @@ impl AuditContext {
         }
         match &self.tree {
             Tree::None => false,
-            Tree::Disk(root) => root.join(rel).is_file(),
+            Tree::Disk(root, real) => within(&root.join(rel), real).is_some_and(|p| p.is_file()),
             Tree::Memory(files) => files.contains_key(rel),
         }
     }
@@ -97,10 +105,11 @@ impl AuditContext {
         }
         let mut names: Vec<String> = match &self.tree {
             Tree::None => Vec::new(),
-            Tree::Disk(root) => std::fs::read_dir(root.join(rel_dir))
+            Tree::Disk(root, real) => within(&root.join(rel_dir), real)
+                .and_then(|dir| std::fs::read_dir(dir).ok())
                 .map(|rd| {
                     rd.flatten()
-                        .filter(|e| e.path().is_file())
+                        .filter(|e| within(&e.path(), real).is_some_and(|p| p.is_file()))
                         .map(|e| e.file_name().to_string_lossy().to_string())
                         .collect()
                 })
@@ -148,6 +157,14 @@ impl AuditContext {
     pub fn files_read(&self) -> usize {
         self.reads.load(Ordering::Relaxed)
     }
+}
+
+/// The real path of `path` (symlinks followed) when it is under `root_real`.
+fn within(path: &Path, root_real: &Option<PathBuf>) -> Option<PathBuf> {
+    let root_real = root_real.as_ref()?;
+    std::fs::canonicalize(path)
+        .ok()
+        .filter(|p| p.starts_with(root_real))
 }
 
 /// Directory part of a `/`-separated relative path (`""` for a file at the root).
@@ -229,5 +246,40 @@ mod tests {
         assert_eq!(parent_dir("x.go"), "");
         assert_eq!(join("", "x.go"), "x.go");
         assert_eq!(join("p", "x.go"), "p/x.go");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_refuses_symlinks_that_leave_the_root() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.rs"), "outside").unwrap();
+        std::fs::create_dir_all(outside.path().join("dir")).unwrap();
+        std::fs::write(outside.path().join("dir/a_test.go"), "outside").unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tree");
+        std::fs::create_dir_all(root.join("p")).unwrap();
+        std::fs::write(root.join("p/real.rs"), "inside").unwrap();
+        symlink(outside.path().join("secret.rs"), root.join("p/linked.rs")).unwrap();
+        symlink(outside.path().join("dir"), root.join("linkdir")).unwrap();
+        symlink(root.join("p/real.rs"), root.join("p/alias.rs")).unwrap();
+
+        let disk = AuditContext::on_disk(&root);
+        assert_eq!(disk.read("p/linked.rs"), None);
+        assert!(!disk.exists("p/linked.rs"));
+        assert_eq!(disk.read("linkdir/a_test.go"), None);
+        assert!(!disk.exists("linkdir/a_test.go"));
+        assert!(disk.list_dir("linkdir").is_empty());
+        // A link that stays inside the tree is still read.
+        assert_eq!(disk.read("p/alias.rs").as_deref(), Some("inside"));
+        assert_eq!(disk.list_dir("p"), vec!["alias.rs", "real.rs"]);
+
+        // A root reached through a symlink is resolved first, so its own files are visible.
+        let linked_root = dir.path().join("root-link");
+        symlink(&root, &linked_root).unwrap();
+        let via_link = AuditContext::on_disk(&linked_root);
+        assert_eq!(via_link.read("p/real.rs").as_deref(), Some("inside"));
+        assert_eq!(via_link.read("p/linked.rs"), None);
     }
 }
