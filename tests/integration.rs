@@ -4747,6 +4747,57 @@ fn cache_key_covers_cmd_script_content() {
     );
 }
 
+/// The same for a script reached through a wrapper (`env`, `timeout`, `nice`, `sh -c`).
+#[cfg(unix)]
+#[test]
+fn cache_key_covers_a_script_run_through_a_wrapper() {
+    use std::os::unix::fs::PermissionsExt;
+    let scripts = tempfile::tempdir().unwrap();
+    let run = scripts.path().join("run");
+    let write_run = |checks: &str| {
+        std::fs::write(
+            &run,
+            format!(
+                "#!/usr/bin/env python3\nimport os, sys\nsys.path.insert(0, os.getcwd())\nimport app\n{checks}"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let run_path = run.display().to_string();
+    let mut cmds = vec![
+        format!("env BC_WRAPPED=1 {run_path}"),
+        format!("nice -n 1 {run_path}"),
+        format!("bash -c \"{run_path}\""),
+    ];
+    // macOS has no `timeout`.
+    if cfg!(target_os = "linux") {
+        cmds.push(format!("timeout 60 {run_path}"));
+    }
+    for cmd in cmds {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("app.py"), CLAMP_PY).unwrap();
+        write_run("assert app.clamp(-5) == 0\n");
+        let (_, first, stderr) = run_app_json(root, cache.path(), &["--cmd", &cmd]);
+        assert!(first.is_object(), "{cmd}: {stderr}");
+        let (_, again, _) = run_app_json(root, cache.path(), &["--cmd", &cmd]);
+        assert_eq!(
+            again["cache_hit"], true,
+            "{cmd}: unchanged script should hit"
+        );
+        write_run(
+            "assert app.clamp(-5) == 0\nassert app.clamp(5) == 5\nassert app.clamp(50) == 10\n",
+        );
+        let (_, edited, stderr) = run_app_json(root, cache.path(), &["--cmd", &cmd]);
+        assert!(
+            edited.get("cache_hit").is_none(),
+            "{cmd}: edited script must not hit the cache: {edited} stderr: {stderr}"
+        );
+    }
+}
+
 /// A `--cmd` that writes a log must still hit the cache on its second run: the log is output,
 /// not code, and its content changes every run.
 #[test]

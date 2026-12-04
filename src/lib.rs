@@ -1024,7 +1024,9 @@ fn cache_dir() -> PathBuf {
 /// verdicts even when it lives outside the repo or is ignored by git: the first word of each
 /// command, a word right after an interpreter (`bash run.sh`, `python3 check.py`), or a word with
 /// a script extension. Output files are never included: no word after a redirect operator, and
-/// no argument of `tee`.
+/// no argument of `tee`. Wrappers are looked through: the command after `env [VAR=val...]`,
+/// `timeout <n>` or `nice [-n N]` counts as a first word, and the command string of
+/// `sh -c` / `bash -c` is read the same way.
 fn cmd_script_words(cmd: &str) -> Vec<String> {
     const INTERPRETERS: &[&str] = &[
         "sh",
@@ -1048,7 +1050,21 @@ fn cmd_script_words(cmd: &str) -> Vec<String> {
     let mut after_interpreter = false;
     let mut after_redirect = false;
     let mut in_tee = false;
+    // Inside the options of a wrapper that runs the command after them.
+    let mut wrapper: Option<&str> = None;
+    // The next word is the value of a wrapper option (`env -u NAME`, `timeout -s KILL`).
+    let mut option_value_next = false;
+    // After `sh` / `bash` at the start of a command, before its first non-option word.
+    let mut in_shell_options = false;
+    // The next word is the command string of `sh -c`.
+    let mut shell_command_next = false;
     for word in runner::split_simple_shell_tokens(cmd) {
+        if std::mem::take(&mut shell_command_next) {
+            out.extend(cmd_script_words(&word));
+            at_cmd_start = false;
+            after_interpreter = false;
+            continue;
+        }
         let mut rest = word.as_str();
         while !rest.is_empty() {
             let op_len: usize = rest
@@ -1064,6 +1080,9 @@ fn cmd_script_words(cmd: &str) -> Vec<String> {
                     at_cmd_start = true;
                     in_tee = false;
                     after_redirect = false;
+                    wrapper = None;
+                    option_value_next = false;
+                    in_shell_options = false;
                 }
                 after_interpreter = false;
                 rest = &rest[op_len..];
@@ -1075,6 +1094,43 @@ fn cmd_script_words(cmd: &str) -> Vec<String> {
             if std::mem::take(&mut after_redirect) || in_tee {
                 at_cmd_start = false;
                 continue;
+            }
+            if std::mem::take(&mut option_value_next) {
+                continue;
+            }
+            if let Some(w) = wrapper {
+                let is_option = tok.starts_with('-') && tok.len() > 1;
+                match w {
+                    "env" if is_option || tok.contains('=') => {
+                        option_value_next = matches!(tok, "-u" | "--unset" | "-C" | "--chdir");
+                        continue;
+                    }
+                    "timeout" if is_option => {
+                        option_value_next =
+                            matches!(tok, "-s" | "--signal" | "-k" | "--kill-after");
+                        continue;
+                    }
+                    // The duration; the command comes next.
+                    "timeout" => {
+                        wrapper = None;
+                        at_cmd_start = true;
+                        continue;
+                    }
+                    "nice" if is_option => {
+                        option_value_next = matches!(tok, "-n" | "--adjustment");
+                        continue;
+                    }
+                    _ => {}
+                }
+                wrapper = None;
+                at_cmd_start = true;
+            }
+            if in_shell_options {
+                if tok.starts_with('-') && !tok.starts_with("--") {
+                    shell_command_next = tok[1..].contains('c');
+                    continue;
+                }
+                in_shell_options = false;
             }
             let base = Path::new(tok)
                 .file_name()
@@ -1091,6 +1147,10 @@ fn cmd_script_words(cmd: &str) -> Vec<String> {
             after_interpreter = INTERPRETERS.contains(&base);
             if at_cmd_start && base == "tee" {
                 in_tee = true;
+            }
+            if at_cmd_start {
+                wrapper = ["env", "timeout", "nice"].into_iter().find(|w| *w == base);
+                in_shell_options = matches!(base, "sh" | "bash");
             }
             at_cmd_start = false;
         }
@@ -2199,6 +2259,26 @@ mod tests {
         assert_eq!(w("sh run.sh | tee -a out.sh x.py"), ["sh", "run.sh", "tee"]);
         assert_eq!(w("pytest --junitxml out.xml tests"), ["pytest"]);
         assert_eq!(w("go test ./... ; ./post.bat"), ["go", "./post.bat"]);
+    }
+
+    #[test]
+    fn cmd_script_words_look_through_wrappers() {
+        let w = |c: &str| cmd_script_words(c);
+        assert_eq!(w("env FOO=1 ./run"), ["env", "./run"]);
+        assert_eq!(w("env -u HOME A=1 B=2 ci/test x"), ["env", "ci/test"]);
+        assert_eq!(w("timeout 60 ./run"), ["timeout", "./run"]);
+        assert_eq!(w("timeout -s KILL -k 5 60s ./run"), ["timeout", "./run"]);
+        assert_eq!(w("nice ./run"), ["nice", "./run"]);
+        assert_eq!(w("nice -n 10 ./run"), ["nice", "./run"]);
+        assert_eq!(w("bash -c \"./run --fast\""), ["bash", "./run"]);
+        assert_eq!(w("sh -ec 'cd sub && ./run'"), ["sh", "cd", "./run"]);
+        assert_eq!(
+            w("env A=1 timeout 60 nice -n 5 bash -c ./run"),
+            ["env", "timeout", "nice", "bash", "./run"]
+        );
+        // Still only the command after the wrapper, and no output files.
+        assert_eq!(w("timeout 60 ./run > out.sh"), ["timeout", "./run"]);
+        assert_eq!(w("bash run.sh"), ["bash", "run.sh"]);
     }
 
     #[test]
