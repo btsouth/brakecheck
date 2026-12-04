@@ -211,9 +211,10 @@ pub struct MutantOutcome {
     /// when rerun alone: the failure that did not reproduce.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreproduced_failure: Option<String>,
-    /// `false` on a mutant that was not run because a custom `--cmd` still passed with its file
-    /// made unparseable (the command tests another tree). Absent on every other entry. Such a
-    /// mutant is still counted under `tested` and `survived_count`, as in v0.6.0.
+    /// `false` on a mutant that was not run: a custom `--cmd` still passed with its file made
+    /// unparseable (the command tests another tree), or in isolated mode its file is reached
+    /// through a linked folder and instrumenting it would write into the real file. Absent on
+    /// every other entry. Such a mutant is still counted under `tested` and `survived_count`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ran: Option<bool>,
     /// The file of the test that failed, when the runner prints it apart from the test's name

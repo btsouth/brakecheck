@@ -2050,15 +2050,27 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
 
     let mut all_warnings = scope_warnings;
     let mut selected = selected;
+    // Mutants that are never instrumented or run. Like the ones the wrong-tree check rules out,
+    // they stay in the report as survivors marked not run, so they count under `tested` and a
+    // run whose every mutant is here cannot pass its gate with nothing tested.
+    let mut not_run_outcomes = Vec::new();
     if use_isolated {
         let outside = files_outside_shadow(&work_dir, selected.iter().map(|m| m.file.as_str()));
         if !outside.is_empty() {
-            let before = selected.len();
-            selected.retain(|m| !outside.contains(&m.file));
+            let (skipped, kept): (Vec<Mutant>, Vec<Mutant>) = selected
+                .into_iter()
+                .partition(|m| outside.contains(&m.file));
+            selected = kept;
+            for m in &skipped {
+                let mut o = MutantOutcome::new(m, MutantStatus::Survived, 0);
+                o.covered = Some(false);
+                o.ran = Some(false);
+                not_run_outcomes.push(o);
+            }
             let names: Vec<&str> = outside.iter().map(String::as_str).collect();
             let msg = format!(
                 "{} mutant(s) in {} were not run: in the isolated copy these files are reached through a linked folder (node_modules, .venv or venv) or a symlink, so instrumenting them would write into the real files. Run with --in-place to test them.",
-                before - selected.len(),
+                skipped.len(),
                 names.join(", ")
             );
             eprintln!("brakecheck: warning: {msg}");
@@ -2067,7 +2079,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
     }
 
     let groups = runner::partition_mutant_groups(&work_dir, &selected, &opts.cmds);
-    let mut all_outcomes = Vec::with_capacity(selected.len());
+    let mut all_outcomes = not_run_outcomes;
     let mut runner_labels = Vec::new();
     let mut total_baseline_ms = 0u64;
 

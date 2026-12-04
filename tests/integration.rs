@@ -4355,6 +4355,86 @@ func Clamp(x int) int {
     );
 }
 
+/// When every changed file is reached through a linked folder, no mutant runs. Those mutants are
+/// survivors marked not run, so `tested` counts them and `--fail-under` fails as in v0.6.0,
+/// where they ran and survived. Before, they vanished: `tested: 0` scored 100% and the gate
+/// passed with nothing tested.
+#[cfg(unix)]
+#[test]
+fn mutants_skipped_under_a_linked_folder_do_not_pass_the_gate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let marks = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("venv/pkg")).unwrap();
+    let calc = "def double(x):\n    if x < 0:\n        return 0\n    return x * 2\n";
+    std::fs::write(root.join("venv/pkg/calc.py"), calc).unwrap();
+    std::fs::write(
+        root.join("check.py"),
+        "\
+import os, sys
+sys.path.insert(0, os.path.join(os.getcwd(), 'venv', 'pkg'))
+import calc
+if '__BC' in open(os.environ['BC_REAL_CALC']).read():
+    open(os.environ['BC_MARK'], 'a').write('instrumented\\n')
+assert calc.double(3) == 6
+",
+    )
+    .unwrap();
+    let real_calc = root.join("venv/pkg/calc.py");
+    let mark = marks.path().join("mark");
+    let out = brakecheck_cmd()
+        .unwrap()
+        .arg("-C")
+        .arg(root)
+        .args(["--files", "venv/pkg/calc.py", "--no-cache", "--no-hollow"])
+        .args(["--cmd", &format!("{} check.py", py_bin())])
+        .args(["--fail-under", "90", "--format", "json"])
+        .env("XDG_CACHE_HOME", cache.path())
+        .env("LOCALAPPDATA", cache.path())
+        .env("BC_REAL_CALC", &real_calc)
+        .env("BC_MARK", &mark)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let report: serde_json::Value =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: stderr: {stderr}"));
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "report: {report} stderr: {stderr}"
+    );
+    assert_eq!(report["gate_passed"], false, "report: {report}");
+    let survivors = report["survivors"].as_array().unwrap();
+    assert!(!survivors.is_empty(), "report: {report}");
+    assert_eq!(report["tested"], survivors.len(), "report: {report}");
+    assert_eq!(
+        report["survived_count"],
+        survivors.len(),
+        "report: {report}"
+    );
+    assert_eq!(
+        report["killed_mutants"],
+        serde_json::json!([]),
+        "report: {report}"
+    );
+    assert!(
+        survivors
+            .iter()
+            .all(|m| m["ran"] == false && m["covered"] == false && m["file"] == "venv/pkg/calc.py"),
+        "report: {report}"
+    );
+    assert!(
+        warnings_text(&report).contains("were not run"),
+        "report: {report}"
+    );
+    assert!(
+        !mark.exists(),
+        "the real file under venv was instrumented: {stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&real_calc).unwrap(), calc);
+}
+
 /// Writes a Go module with packages `a` and `b`. In each, every mutant in `bad.go` breaks the
 /// package's tests while compiled in (a test refuses an instrumented `bad.go`), and the mutants
 /// in `good.go` run normally. `sleep_ms` slows each package's suite down.
@@ -5222,9 +5302,29 @@ assert calc.double(-1) == 0 and calc.double(3) == 6
         .iter()
         .flat_map(|k| report[*k].as_array().into_iter().flatten())
         .collect();
-    assert!(!all.is_empty(), "app.py still runs: {report}");
     assert!(
-        all.iter().all(|m| m["file"] == "app.py"),
+        all.iter()
+            .any(|m| m["file"] == "app.py" && m["ran"].is_null()),
+        "app.py still runs: {report}"
+    );
+    // The skipped mutants stay in the report as survivors that were not run.
+    let skipped: Vec<&&serde_json::Value> = all
+        .iter()
+        .filter(|m| m["file"] == "venv/pkg/calc.py")
+        .collect();
+    assert!(!skipped.is_empty(), "report: {report}");
+    assert!(
+        skipped
+            .iter()
+            .all(|m| m["ran"] == false && m["covered"] == false),
+        "report: {report}"
+    );
+    assert!(
+        report["killed_mutants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["file"] == "app.py"),
         "report: {report}"
     );
 
