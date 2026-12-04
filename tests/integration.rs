@@ -5646,3 +5646,56 @@ fn benchmark_files_are_skipped_and_counted() {
         "{text}"
     );
 }
+
+/// Outside a git repo the file walk must not read installed packages in `.tox` or
+/// `site-packages`, for `audit` or for `--files <dir>`.
+#[test]
+fn file_walk_outside_git_skips_tox_and_site_packages() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let hollow = "def test_nothing():\n    pass\n";
+    let src = "def clamp(x):\n    if x < 0:\n        return 0\n    return x\n";
+    for dir in [
+        "",
+        ".tox/py312/lib/python3.12/site-packages/dep/",
+        "env/lib/python3.12/site-packages/dep/",
+    ] {
+        std::fs::create_dir_all(root.join(dir).join("tests")).unwrap();
+        std::fs::write(root.join(dir).join("tests/test_hollow.py"), hollow).unwrap();
+        std::fs::write(root.join(dir).join("clamp.py"), src).unwrap();
+    }
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .args(["audit", "--format", "json", "--dir"])
+        .arg(root)
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("no JSON ({e}): {}", String::from_utf8_lossy(&out.stderr)));
+    let files: Vec<&str> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["file"].as_str().unwrap())
+        .collect();
+    assert_eq!(files, ["tests/test_hollow.py"], "{report}");
+
+    let cache = tempfile::tempdir().unwrap();
+    let out = Command::cargo_bin("brakecheck")
+        .unwrap()
+        .arg("-C")
+        .arg(root)
+        .args(["--files", ".", "--dry-run", "--format", "json"])
+        .env("XDG_CACHE_HOME", cache.path())
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("no JSON ({e}): {}", String::from_utf8_lossy(&out.stderr)));
+    let files: std::collections::BTreeSet<&str> = report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["file"].as_str().unwrap())
+        .collect();
+    assert_eq!(files, ["clamp.py"].into(), "{report}");
+}

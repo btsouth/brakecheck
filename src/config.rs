@@ -429,6 +429,8 @@ fn collect_source_files_under_dir(
                         | ".next"
                         | ".nuxt"
                         | "__pycache__"
+                        | ".tox"
+                        | "site-packages"
                 ) {
                     continue;
                 }

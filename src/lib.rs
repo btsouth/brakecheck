@@ -286,6 +286,8 @@ fn collect_repo_files_for_audit(repo_root: &Path) -> Vec<String> {
                         | "__pycache__"
                         | "coverage"
                         | "vendor"
+                        | ".tox"
+                        | "site-packages"
                 ) {
                     continue;
                 }
