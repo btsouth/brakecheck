@@ -169,13 +169,15 @@ fn is_ignored(rel_path: &str, ignore_globs: &[String]) -> bool {
 /// Default ignores for the `--files <dir>` walk. A folder the user named that is itself a
 /// benchmark folder is taken at their word: the benchmark patterns do not apply inside it.
 pub fn is_default_ignored_in_dir(rel_path: &str, named_dir_is_benchmarks: bool) -> bool {
-    is_on_default_ignore_list(rel_path)
-        || (!named_dir_is_benchmarks && is_benchmark_file(rel_path))
+    is_on_default_ignore_list(rel_path) || (!named_dir_is_benchmarks && is_benchmark_file(rel_path))
 }
 
 /// True when a repo-relative folder is, or sits inside, a `benches` folder.
 pub fn is_benchmark_dir(rel_dir: &str) -> bool {
-    rel_dir.replace('\\', "/").split('/').any(|seg| seg == "benches")
+    rel_dir
+        .replace('\\', "/")
+        .split('/')
+        .any(|seg| seg == "benches")
 }
 
 fn is_on_default_ignore_list(rel_path: &str) -> bool {

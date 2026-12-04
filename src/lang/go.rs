@@ -361,7 +361,6 @@ fn imports_third_party_atomic(paths: &[&str]) -> bool {
         .any(|p| *p != "sync/atomic" && p.rsplit('/').next() == Some("atomic") && p.contains('/'))
 }
 
-
 /// A Prometheus metric update used as a statement: `x.Inc()`, `x.Observe(v)`, or any call
 /// chained on `.WithLabelValues(...)`. Only meaningful in a file that imports Prometheus: a bare
 /// `.Inc()` elsewhere can be real logic (an atomic counter).
