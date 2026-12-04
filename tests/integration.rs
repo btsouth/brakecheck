@@ -4798,6 +4798,82 @@ fn cache_key_covers_a_script_run_through_a_wrapper() {
     }
 }
 
+/// A changed file under `venv` is reached through the link the isolated copy makes to the real
+/// folder. Instrumenting it there would write into the user's file (and a killed run would leave
+/// it there), so its mutants are not run and the report names it. Files inside the copy still
+/// run, and `--in-place` is unchanged.
+#[cfg(unix)]
+#[test]
+fn isolated_mode_never_instruments_a_file_under_a_linked_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let marks = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("venv/pkg")).unwrap();
+    std::fs::write(root.join("app.py"), CLAMP_PY).unwrap();
+    let calc = "def double(x):\n    if x < 0:\n        return 0\n    return x * 2\n";
+    std::fs::write(root.join("venv/pkg/calc.py"), calc).unwrap();
+    std::fs::write(
+        root.join("check.py"),
+        "\
+import os, sys
+sys.path.insert(0, os.path.join(os.getcwd(), 'venv', 'pkg'))
+import app, calc
+if '__BC' in open(os.environ['BC_REAL_CALC']).read():
+    open(os.environ['BC_MARK'], 'a').write('instrumented\\n')
+assert app.clamp(-5) == 0 and app.clamp(5) == 5 and app.clamp(50) == 10
+assert calc.double(-1) == 0 and calc.double(3) == 6
+",
+    )
+    .unwrap();
+    let real_calc = root.join("venv/pkg/calc.py");
+    let mark = marks.path().join("mark");
+    let cmd = format!("{} check.py", py_bin());
+    let env = [
+        ("BC_REAL_CALC", real_calc.as_path()),
+        ("BC_MARK", mark.as_path()),
+    ];
+    let base = [
+        "--files",
+        "venv/pkg/calc.py",
+        "--no-cache",
+        "--no-hollow",
+        "--cmd",
+        &cmd,
+    ];
+
+    let (ok, report, stderr) = run_json_env(root, cache.path(), &base, &env);
+    assert!(ok, "stderr: {stderr}");
+    assert!(
+        !mark.exists(),
+        "the real file under venv was instrumented: {stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&real_calc).unwrap(), calc);
+    let warnings = warnings_text(&report);
+    assert!(
+        warnings.contains("venv/pkg/calc.py") && warnings.contains("were not run"),
+        "report: {report}"
+    );
+    let all: Vec<&serde_json::Value> = ["killed_mutants", "survivors"]
+        .iter()
+        .flat_map(|k| report[*k].as_array().into_iter().flatten())
+        .collect();
+    assert!(!all.is_empty(), "app.py still runs: {report}");
+    assert!(
+        all.iter().all(|m| m["file"] == "app.py"),
+        "report: {report}"
+    );
+
+    // In place there is no copy: the file is the user's and is tested as before.
+    let mut in_place = base.to_vec();
+    in_place.push("--in-place");
+    let (ok, report, stderr) = run_json_env(root, cache.path(), &in_place, &env);
+    assert!(ok, "stderr: {stderr}");
+    assert!(mark.exists(), "--in-place still instruments the file");
+    assert!(!warnings_text(&report).contains("were not run"), "{report}");
+    assert_eq!(std::fs::read_to_string(&real_calc).unwrap(), calc);
+}
+
 /// A `--cmd` that writes a log must still hit the cache on its second run: the log is output,
 /// not code, and its content changes every run.
 #[test]

@@ -1377,6 +1377,26 @@ fn save_cached_run(fp: &str, entry: &CachedRun) {
     }
 }
 
+/// The files whose real path is outside the isolated copy at `shadow_root`: the copy links
+/// dependency folders (`node_modules`, `.venv`, `venv`) and symlinks that point out of the repo
+/// back to the real ones, so writing to such a path would change the user's own file.
+fn files_outside_shadow<'a>(
+    shadow_root: &Path,
+    files: impl Iterator<Item = &'a str>,
+) -> BTreeSet<String> {
+    let real_root = std::fs::canonicalize(shadow_root).ok();
+    files
+        .filter(|rel| {
+            let real = std::fs::canonicalize(shadow_root.join(rel)).ok();
+            match (&real_root, real) {
+                (Some(root), Some(real)) => !real.starts_with(root),
+                _ => false,
+            }
+        })
+        .map(String::from)
+        .collect()
+}
+
 /// Build one plan per parallel worker, each on its own copy of the instrumented tree. A copy that
 /// cannot be made is never used; the run continues with the workers it has and says so.
 fn isolated_worker_plans(
@@ -1847,9 +1867,27 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             opts.baseline_timeout_secs
         );
     }
+
+    let mut all_warnings = scope_warnings;
+    let mut selected = selected;
+    if use_isolated {
+        let outside = files_outside_shadow(&work_dir, selected.iter().map(|m| m.file.as_str()));
+        if !outside.is_empty() {
+            let before = selected.len();
+            selected.retain(|m| !outside.contains(&m.file));
+            let names: Vec<&str> = outside.iter().map(String::as_str).collect();
+            let msg = format!(
+                "{} mutant(s) in {} were not run: in the isolated copy these files are reached through a linked folder (node_modules, .venv or venv) or a symlink, so instrumenting them would write into the real files. Run with --in-place to test them.",
+                before - selected.len(),
+                names.join(", ")
+            );
+            eprintln!("brakecheck: warning: {msg}");
+            all_warnings.push(msg);
+        }
+    }
+
     let groups = runner::partition_mutant_groups(&work_dir, &selected, &opts.cmds);
     let mut all_outcomes = Vec::with_capacity(selected.len());
-    let mut all_warnings = scope_warnings;
     let mut runner_labels = Vec::new();
     let mut total_baseline_ms = 0u64;
 
