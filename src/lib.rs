@@ -996,6 +996,9 @@ struct CachedRun {
     baseline_ms: u64,
     outcomes: Vec<MutantOutcome>,
     warnings: Vec<String>,
+    /// How many workers the run really used. Absent in entries written before 0.7.1.
+    #[serde(default)]
+    workers: Option<usize>,
 }
 
 fn cache_dir() -> PathBuf {
@@ -2052,7 +2055,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             warnings: cached.warnings,
             baseline_ms: cached.baseline_ms,
             total_ms: t0.elapsed().as_millis() as u64,
-            workers: opts.workers,
+            workers: cached.workers.unwrap_or(opts.workers),
             fail_under: opts.fail_under,
             fail_on_hollow: opts.fail_on_hollow,
             dry_run: false,
@@ -2522,6 +2525,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                 baseline_ms: total_baseline_ms,
                 outcomes: all_outcomes.clone(),
                 warnings: all_warnings.clone(),
+                workers: Some(effective_workers),
             },
         );
     }

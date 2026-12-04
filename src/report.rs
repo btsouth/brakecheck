@@ -336,9 +336,9 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
 
     if report.dry_run {
         out.push_str(&format!(
-            "  {}    {} candidates -> {} selected (dry-run: no files modified, no tests executed)\n",
+            "  {}    {} -> {} selected (dry-run: no files modified, no tests executed)\n",
             c_dim("ast", color),
-            report.total_candidates,
+            candidates_label(report.total_candidates),
             report.survivors.len()
         ));
         push_sample_line(&mut out, report, color);
@@ -388,9 +388,9 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
             String::new()
         };
         out.push_str(&format!(
-            "  {}    {} candidates -> {} tested{not_run_note} ({})\n",
+            "  {}    {} -> {} tested{not_run_note} ({})\n",
             c_dim("ast", color),
-            report.total_candidates,
+            candidates_label(report.total_candidates),
             report.tested - not_run,
             report.runner
         ));
@@ -499,7 +499,7 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
             &mut out,
             &skipped,
             &format!("NOT RUN ({})", skipped.len()),
-            "The test command passed with these files made unparseable, so their mutants were not run:",
+            "These mutants were not run. The warnings above say why:",
             "mutants not run",
             show_all,
             color,
@@ -562,8 +562,18 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
     out
 }
 
-/// Mutants a wrong-tree `--cmd` check ruled out: listed as survivors in JSON, as in v0.6.0, but
-/// never run.
+/// "1 candidate", "2 candidates".
+fn candidates_label(n: usize) -> String {
+    if n == 1 {
+        "1 candidate".to_string()
+    } else {
+        format!("{n} candidates")
+    }
+}
+
+/// Mutants that were never run (a wrong-tree `--cmd` check ruled them out, or their file is
+/// reached through a linked folder): listed as survivors in JSON, as in v0.6.0. The rows do not
+/// say which, so the headings point at the warnings and name no cause.
 fn split_not_run(survivors: &[MutantOutcome]) -> (Vec<&MutantOutcome>, Vec<&MutantOutcome>) {
     survivors.iter().partition(|s| s.ran != Some(false))
 }
@@ -807,7 +817,7 @@ pub fn render_markdown(report: &RunReport) -> String {
     push_markdown_rows(
         &mut md,
         &skipped,
-        "### Not run (the test command passed with these files made unparseable)",
+        "### Not run (the warnings above say why)",
         "mutations not run",
     );
 
@@ -1255,6 +1265,24 @@ mod tests {
     }
 
     #[test]
+    fn one_candidate_is_singular() {
+        let mut r = build(vec![outcome(1, MutantStatus::Survived)], true, None, None);
+        r.total_candidates = 1;
+        let text = render_terminal(&r, false, false);
+        assert!(
+            text.contains("  ast    1 candidate -> 1 selected"),
+            "{text}"
+        );
+        let mut r = build(vec![outcome(1, MutantStatus::Killed)], false, None, None);
+        r.total_candidates = 1;
+        let text = render_terminal(&r, false, false);
+        assert!(
+            text.contains("  ast    1 candidate -> 1 tested ("),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn dry_run_keeps_survivors_and_score_adds_candidates() {
         let planned = vec![
             outcome(1, MutantStatus::Survived),
@@ -1547,7 +1575,17 @@ mod tests {
             "{md}"
         );
         assert!(md.contains("**0** survived · **3** not run"), "{md}");
-        assert!(md.contains("### Not run ("), "{md}");
+        assert!(
+            md.contains("### Not run (the warnings above say why)"),
+            "{md}"
+        );
+        // A file under a linked folder gives the same rows as a wrong-tree command, so the
+        // headings must not name either cause.
+        assert!(
+            text.contains("These mutants were not run. The warnings above say why:"),
+            "{text}"
+        );
+        assert!(!text.contains("unparseable") && !md.contains("unparseable"));
         assert!(md.contains("| not run |"), "{md}");
         assert!(!md.contains("Surviving mutations"), "{md}");
         assert!(!md.contains("stayed green"), "{md}");

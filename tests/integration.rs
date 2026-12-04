@@ -4500,9 +4500,18 @@ assert calc.double(-1) == 0
     );
     let again = run(&["--in-place"]);
     assert_eq!(again["cache_hit"], true, "{again}");
-    for field in ["killed_mutants", "survivors", "tested", "survived_count"] {
+    // `workers` too: the cached report says how many workers produced the result (one, in
+    // place), not how many this invocation would have started.
+    for field in [
+        "killed_mutants",
+        "survivors",
+        "tested",
+        "survived_count",
+        "workers",
+    ] {
         assert_eq!(again[field], in_place[field], "{field}: {again}");
     }
+    assert_eq!(in_place["workers"], 1, "{in_place}");
     assert_eq!(
         std::fs::read_to_string(root.join("venv/pkg/calc.py")).unwrap(),
         calc
