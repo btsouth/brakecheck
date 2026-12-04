@@ -5,7 +5,7 @@ use crate::lang::{
 };
 use crate::mutant::{Impact, LanguageId, Mutant, MutantKind, WrapMode, clean_snippet};
 use anyhow::{Context, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::{Node, Parser};
 
 const LOG_CALLS: &[&str] = &["print", "logging", "logger", "log", "warnings"];
@@ -902,32 +902,49 @@ struct PyTestCtx<'a> {
     body_id: usize,
     /// `X.cancel()` statements at the top level of the test body: (`X`, end byte).
     cancels: Vec<(String, usize)>,
+    /// The same for nested `async def` bodies, keyed by body id, filled on demand.
+    nested_cancels: std::cell::RefCell<BTreeMap<usize, Vec<(String, usize)>>>,
 }
 
 impl<'a> PyTestCtx<'a> {
     fn new(body: Node<'_>, source: &str, assigned: &'a BTreeSet<String>) -> Self {
-        #[cfg(test)]
-        CANCEL_SCANS.with(|c| c.set(c.get() + 1));
-        let cancels = py_block_stmts(body)
-            .into_iter()
-            .filter(|st| st.kind() == "expression_statement")
-            .filter_map(|st| {
-                let call = st.named_child(0).filter(|e| e.kind() == "call")?;
-                let f = call
-                    .child_by_field_name("function")
-                    .filter(|f| f.kind() == "attribute")?;
-                f.child_by_field_name("attribute")
-                    .filter(|a| node_text(*a, source) == "cancel")?;
-                let obj = f.child_by_field_name("object")?;
-                Some((node_text(obj, source).trim().to_string(), st.end_byte()))
-            })
-            .collect();
         PyTestCtx {
             assigned,
             body_id: body.id(),
-            cancels,
+            cancels: py_cancel_stmts(body, source),
+            nested_cancels: std::cell::RefCell::new(BTreeMap::new()),
         }
     }
+
+    /// `X.cancel()` statements at the top level of a nested function's body, scanned once per
+    /// function.
+    fn cancels_in(&self, body: Node<'_>, source: &str) -> Vec<(String, usize)> {
+        self.nested_cancels
+            .borrow_mut()
+            .entry(body.id())
+            .or_insert_with(|| py_cancel_stmts(body, source))
+            .clone()
+    }
+}
+
+/// `X.cancel()` statements at the top level of a function body: (`X`, end byte).
+fn py_cancel_stmts(body: Node<'_>, source: &str) -> Vec<(String, usize)> {
+    #[cfg(test)]
+    CANCEL_SCANS.with(|c| c.set(c.get() + 1));
+    py_block_stmts(body)
+        .into_iter()
+        .filter(|st| st.kind() == "expression_statement")
+        .filter_map(|st| {
+            let call = st.named_child(0).filter(|e| e.kind() == "call")?;
+            let f = call
+                .child_by_field_name("function")
+                .filter(|f| f.kind() == "attribute")?;
+            f.child_by_field_name("attribute")
+                .filter(|a| node_text(*a, source) == "cancel")?;
+            let obj = f.child_by_field_name("object")?;
+            Some((node_text(obj, source).trim().to_string(), st.end_byte()))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1015,8 +1032,10 @@ fn py_awaited_targets(node: Node<'_>, source: &str, out: &mut Vec<String>) {
 /// - the `else:` block has a fail statement (the error was required);
 /// - the last statement of the `try` is a fail statement and the clause names specific types that
 ///   cannot catch that failure (not bare, not `Exception`/`BaseException`/`AssertionError`);
-/// - the clause catches only `CancelledError` and the test calls `.cancel()` on what the `try`
-///   awaits before the `try`.
+/// - every handler of the `try` names such specific types and a statement after the `try` in the
+///   same block is a strong assertion (`py_strong_assertion_follows`);
+/// - the clause catches only `CancelledError` and the function the `try` is in (the test, or an
+///   `async def` nested in it) calls `.cancel()` on what the `try` awaits before the `try`.
 fn is_python_swallowed_except(except_node: Node<'_>, source: &str, ctx: &PyTestCtx<'_>) -> bool {
     let mut cursor = except_node.walk();
     let block = except_node
@@ -1075,8 +1094,14 @@ fn is_python_swallowed_except(except_node: Node<'_>, source: &str, ctx: &PyTestC
     if try_ends_in_fail && py_except_cannot_catch_failure(except_node, source, ctx.assigned) {
         return false;
     }
-    if !ctx.cancels.is_empty() && types.iter().all(|t| t == "CancelledError") {
-        // The `try` belongs to the test function itself, not a nested function.
+    if py_try_handlers_all_specific(try_stmt, source, ctx.assigned)
+        && py_strong_assertion_follows(try_stmt, source)
+    {
+        return false;
+    }
+    if types.iter().all(|t| t == "CancelledError") {
+        // The `X.cancel()` must be a top-level statement of the function the `try` is in: the
+        // test itself, or an `async def` nested in it (`asyncio.run(main())`).
         let mut func = try_stmt.parent();
         while let Some(f) = func {
             if f.kind() == "function_definition" {
@@ -1084,16 +1109,21 @@ fn is_python_swallowed_except(except_node: Node<'_>, source: &str, ctx: &PyTestC
             }
             func = f.parent();
         }
-        let in_test = func
-            .and_then(|f| f.child_by_field_name("body"))
-            .is_some_and(|b| b.id() == ctx.body_id);
+        let func_body = func.and_then(|f| f.child_by_field_name("body"));
+        let cancels = match (func, func_body) {
+            (_, Some(b)) if b.id() == ctx.body_id => ctx.cancels.clone(),
+            (Some(f), Some(b)) if py_is_async_def(f) => ctx.cancels_in(b, source),
+            _ => Vec::new(),
+        };
         let mut awaited = Vec::new();
-        if in_test && let Some(b) = try_stmt.child_by_field_name("body") {
+        if !cancels.is_empty()
+            && let Some(b) = try_stmt.child_by_field_name("body")
+        {
             py_awaited_targets(b, source, &mut awaited);
         }
         let before = try_stmt.start_byte();
         if awaited.iter().any(|t| {
-            ctx.cancels
+            cancels
                 .iter()
                 .any(|(target, end)| target == t && *end <= before)
         }) {
@@ -1101,6 +1131,87 @@ fn is_python_swallowed_except(except_node: Node<'_>, source: &str, ctx: &PyTestC
         }
     }
     true
+}
+
+fn py_is_async_def(func: Node<'_>) -> bool {
+    func.kind() == "function_definition" && func.child(0).is_some_and(|c| c.kind() == "async")
+}
+
+/// True when every handler of a `try` names only specific exception types that cannot catch a
+/// test failure (see `py_except_cannot_catch_failure`).
+fn py_try_handlers_all_specific(
+    try_stmt: Node<'_>,
+    source: &str,
+    assigned: &BTreeSet<String>,
+) -> bool {
+    let mut c = try_stmt.walk();
+    let handlers: Vec<Node<'_>> = try_stmt
+        .named_children(&mut c)
+        .filter(|ch| ch.kind().contains("except"))
+        .collect();
+    !handlers.is_empty()
+        && handlers.iter().all(|h| {
+            h.kind() == "except_clause" && py_except_cannot_catch_failure(*h, source, assigned)
+        })
+}
+
+/// True when a statement after `try_stmt` in the same block is an assertion the other rules do
+/// not call weak (an `assert` that is not a tautology and not `is not None`, or a strong
+/// `self.assert*` / `assert_*` call), and it is reached: no `return`, `break` or `continue` in
+/// the `try` and no `return`, `raise`, `break` or `continue` between the `try` and it.
+fn py_strong_assertion_follows(try_stmt: Node<'_>, source: &str) -> bool {
+    fn exits_early(node: Node<'_>) -> bool {
+        if matches!(
+            node.kind(),
+            "function_definition" | "class_definition" | "lambda"
+        ) {
+            return false;
+        }
+        if matches!(
+            node.kind(),
+            "return_statement" | "break_statement" | "continue_statement"
+        ) {
+            return true;
+        }
+        let mut c = node.walk();
+        node.named_children(&mut c).any(exits_early)
+    }
+    fn is_strong_assertion(stmt: Node<'_>, source: &str) -> bool {
+        match stmt.kind() {
+            "assert_statement" => {
+                !is_python_tautological_assert(stmt, source)
+                    && !node_text(stmt, source).ends_with("is not None")
+            }
+            "expression_statement" => stmt
+                .named_child(0)
+                .filter(|e| e.kind() == "call")
+                .and_then(|call| call.child_by_field_name("function"))
+                .is_some_and(|f| is_python_assert_call(node_text(f, source)) == (true, true)),
+            _ => false,
+        }
+    }
+    if exits_early(try_stmt) {
+        return false;
+    }
+    let Some(block) = try_stmt.parent().filter(|p| p.kind() == "block") else {
+        return false;
+    };
+    for stmt in py_block_stmts(block)
+        .into_iter()
+        .skip_while(|st| st.id() != try_stmt.id())
+        .skip(1)
+    {
+        if is_strong_assertion(stmt, source) {
+            return true;
+        }
+        if matches!(
+            stmt.kind(),
+            "return_statement" | "raise_statement" | "continue_statement" | "break_statement"
+        ) {
+            return false;
+        }
+    }
+    false
 }
 
 fn py_node_contains_assertion(node: Node<'_>, source: &str) -> bool {
@@ -2779,7 +2890,6 @@ def test_bare_false_is_not_a_fail():
         False
     except ValueError:
         pass
-    assert done()
 
 async def test_cancelled_other_task():
     other = start()
@@ -2788,7 +2898,6 @@ async def test_cancelled_other_task():
         await work()
     except asyncio.CancelledError:
         pass
-    assert done()
 
 async def test_cancel_after_the_await():
     task = start()
@@ -2797,14 +2906,12 @@ async def test_cancel_after_the_await():
     except asyncio.CancelledError:
         pass
     task.cancel()
-    assert done()
 
 async def test_cancelled_without_cancel():
     try:
         await work()
     except asyncio.CancelledError:
         pass
-    assert done()
 "#;
         let lines: BTreeSet<usize> = (1..=src.lines().count() + 1).collect();
         let findings = audit_hollow_tests("test_errors.py", src, &lines).unwrap();
@@ -2829,16 +2936,26 @@ async def test_cancelled_without_cancel():
                 "test_cancelled_other_task",
                 "test_cancelled_without_cancel",
                 "test_fail_not_last_in_try",
-                "test_specific_swallow_without_fail",
             ],
             "findings: {findings:?}"
         );
-        // The expected-exception tests assert through their fail statement.
-        assert!(
-            !findings
-                .iter()
-                .any(|f| f.kind == FindingKind::ZeroAssertions),
-            "unexpected zero-assertions: {findings:?}"
+        // The expected-exception tests assert through their fail statement; only the four
+        // cancel and bare-`False` shapes have no assertion at all.
+        let mut zero: Vec<&str> = findings
+            .iter()
+            .filter(|f| f.kind == FindingKind::ZeroAssertions)
+            .map(|f| f.test_name.as_str())
+            .collect();
+        zero.sort();
+        assert_eq!(
+            zero,
+            vec![
+                "test_bare_false_is_not_a_fail",
+                "test_cancel_after_the_await",
+                "test_cancelled_other_task",
+                "test_cancelled_without_cancel",
+            ],
+            "findings: {findings:?}"
         );
     }
 
@@ -3130,7 +3247,6 @@ async def test_cancel_in_dead_branch():
         await task
     except asyncio.CancelledError:
         pass
-    assert done()
 
 async def test_cancel_in_a_nested_function():
     task = asyncio.create_task(run())
@@ -3140,7 +3256,6 @@ async def test_cancel_in_a_nested_function():
         await task
     except asyncio.CancelledError:
         pass
-    assert done()
 
 async def test_try_in_a_nested_function():
     task = asyncio.create_task(run())
@@ -3186,7 +3301,7 @@ async def test_cancel_then_await():
                     "    t{i} = start()\n    t{i}.cancel()\n    try:\n        await t{i}\n    except asyncio.CancelledError:\n        pass\n"
                 ));
             }
-            src.push_str("    try:\n        await other()\n    except asyncio.CancelledError:\n        pass\n    assert done()\n");
+            src.push_str("    try:\n        await other()\n    except asyncio.CancelledError:\n        pass\n");
             src
         }
         let small = py_findings_by_name(&file_with(2));
@@ -3196,12 +3311,293 @@ async def test_cancel_then_await():
         assert_eq!(big, small);
         assert_eq!(
             small,
-            vec![(
-                "test_many".to_string(),
-                FindingKind::SwallowedError,
-                FindingSeverity::High
-            )]
+            vec![
+                (
+                    "test_many".to_string(),
+                    FindingKind::SwallowedError,
+                    FindingSeverity::High
+                ),
+                (
+                    "test_many".to_string(),
+                    FindingKind::ZeroAssertions,
+                    FindingSeverity::High
+                ),
+            ]
         );
+    }
+
+    #[test]
+    fn python_specific_except_pass_followed_by_a_real_assert_is_not_swallowed() {
+        let src = r#"
+import asyncio
+import os
+
+Broad = Exception
+
+def test_setup_error_tolerated():
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    assert load(path) == []
+
+def test_tuple_of_specific_types():
+    try:
+        os.remove(path)
+    except (FileNotFoundError, PermissionError):
+        pass
+    except KeyError:
+        pass
+    total = count()
+    self.assertEqual(total, 0)
+
+def test_return_in_a_callback():
+    try:
+        def on_done(x):
+            return x
+        lambda: 1
+        run(on_done)
+    except ValueError:
+        pass
+    assert load(path) == []
+
+def test_nothing_after():
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+def test_only_assert_true_after():
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    assert True
+
+def test_except_assertion_error():
+    try:
+        check(path)
+    except AssertionError:
+        pass
+    assert load(path) == []
+
+def test_bare_except():
+    try:
+        check(path)
+    except:
+        pass
+    assert load(path) == []
+
+def test_except_exception():
+    try:
+        check(path)
+    except Exception:
+        pass
+    assert load(path) == []
+
+def test_one_broad_handler():
+    try:
+        check(path)
+    except ValueError:
+        pass
+    except BaseException:
+        pass
+    assert load(path) == []
+
+def test_rebound_name():
+    try:
+        check(path)
+    except Broad:
+        pass
+    assert load(path) == []
+
+def test_is_not_none_after():
+    try:
+        check(path)
+    except ValueError:
+        pass
+    assert load(path) is not None
+
+def test_weak_call_after():
+    try:
+        check(path)
+    except ValueError:
+        pass
+    sender.assert_called()
+
+def test_assert_nested_after():
+    try:
+        check(path)
+    except ValueError:
+        pass
+    if ready():
+        assert load(path) == []
+
+def test_assert_before_only():
+    assert load(path) == []
+    try:
+        check(path)
+    except ValueError:
+        pass
+
+def test_return_in_try():
+    try:
+        return check(path)
+    except ValueError:
+        pass
+    assert load(path) == []
+
+def test_return_between():
+    try:
+        check(path)
+    except ValueError:
+        pass
+    return
+    assert load(path) == []
+
+def test_break_in_try():
+    for item in items:
+        try:
+            use(item)
+            break
+        except KeyError:
+            pass
+        assert item == 1
+
+def test_assert_in_other_function():
+    try:
+        check(path)
+    except ValueError:
+        pass
+    def later():
+        assert load(path) == []
+    later
+"#;
+        let swallowed: Vec<String> = py_findings_by_name(src)
+            .into_iter()
+            .filter(|(_, k, _)| *k == FindingKind::SwallowedError)
+            .map(|(n, _, _)| n)
+            .collect();
+        assert_eq!(
+            swallowed,
+            vec![
+                "test_assert_before_only",
+                "test_assert_in_other_function",
+                "test_assert_nested_after",
+                "test_bare_except",
+                "test_break_in_try",
+                "test_except_assertion_error",
+                "test_except_exception",
+                "test_is_not_none_after",
+                "test_nothing_after",
+                "test_one_broad_handler",
+                "test_only_assert_true_after",
+                "test_rebound_name",
+                "test_return_between",
+                "test_return_in_try",
+                "test_weak_call_after",
+            ]
+        );
+    }
+
+    #[test]
+    fn python_cancel_then_await_in_a_nested_async_def() {
+        let src = r#"
+import asyncio
+
+def test_nested_main():
+    async def main():
+        task = asyncio.create_task(run())
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        return task
+    task = asyncio.run(main())
+    assert task.cancelled() == True
+
+def test_nested_main_no_assert():
+    async def main():
+        task = asyncio.create_task(run())
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    asyncio.run(main())
+
+def test_cancel_in_another_nested_function():
+    async def stop(task):
+        task.cancel()
+    async def main():
+        task = asyncio.create_task(run())
+        await stop(task)
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    asyncio.run(main())
+
+def test_cancel_after_the_try():
+    async def main():
+        task = asyncio.create_task(run())
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        task.cancel()
+    asyncio.run(main())
+
+def test_cancel_other_task():
+    async def main():
+        task = asyncio.create_task(run())
+        other = asyncio.create_task(run())
+        other.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    asyncio.run(main())
+
+def test_cancel_in_sync_nested_def():
+    def main(loop):
+        task = loop.create_task(run())
+        task.cancel()
+        try:
+            loop.run_until_complete(task)
+        except asyncio.CancelledError:
+            pass
+    main(asyncio.new_event_loop())
+
+async def test_plain_cancel_then_await():
+    task = asyncio.create_task(run())
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+"#;
+        let found = py_findings_by_name(src);
+        let names = |kind: FindingKind| -> Vec<&str> {
+            found
+                .iter()
+                .filter(|(_, k, _)| *k == kind)
+                .map(|(n, _, _)| n.as_str())
+                .collect()
+        };
+        assert_eq!(
+            names(FindingKind::SwallowedError),
+            vec![
+                "test_cancel_after_the_try",
+                "test_cancel_in_another_nested_function",
+                "test_cancel_in_sync_nested_def",
+                "test_cancel_other_task",
+            ]
+        );
+        assert!(names(FindingKind::ZeroAssertions).contains(&"test_nested_main_no_assert"));
+        assert!(names(FindingKind::ZeroAssertions).contains(&"test_plain_cancel_then_await"));
+        assert!(!names(FindingKind::ZeroAssertions).contains(&"test_nested_main"));
     }
 
     #[test]
