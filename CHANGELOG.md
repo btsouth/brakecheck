@@ -2,7 +2,7 @@
 
 All notable changes to `brakecheck` are documented here.
 
-## [0.8.0] - Unreleased
+## [0.8.0] - 2026-12-04
 
 ### Breaking: the JSON report only says what happened
 Mutant keys, verdicts, `killed_mutants`, `hollow_findings` and exit codes are unchanged apart from the three gate changes below. What a script reading `--format json` (or the `verify_diff_tests` MCP tool) should change:
@@ -24,17 +24,18 @@ Smaller things a script may notice:
 The GitHub Action's inline review comments read `survivors`, so they no longer comment on dry run candidates or on mutants that were not run. SARIF and `--github-annotations` output had the same rows and drop them too.
 
 ### Smaller fixes
-- **`-o` after a failed run.** When the run fails after its options were accepted (for example a failing baseline, exit 2), brakecheck now removes the report an earlier run left at the `-o` path and says so on stderr, so a script that ignores the exit code cannot read stale results. A directory or symlink at that path is left alone. So is the file when the run never got as far as running tests: a usage or config error, a bad range, an `--only` key that matches nothing, or a lock held by another run. Whatever regular file is at the `-o` path is removed, as a passing run would have overwritten it.
+- **`-o` after a failed run.** When a run fails once its tests have started (for example a failing baseline, exit 2), brakecheck now removes the report an earlier run left at the `-o` path and says so on stderr, so a script that ignores the exit code cannot read stale results. A directory or symlink at that path is left alone. So is the file when the run never got as far as running tests: a usage or config error, a bad range, an `--only` key that matches nothing, or a lock held by another run. Whatever regular file is at the `-o` path is removed, as a passing run would have overwritten it.
 - **Text reports for runs with no score.** The terminal, Markdown and gate lines say that nothing was tested instead of showing `0.0%` or `100%`. A dry run in Markdown says it was a dry run and lists the planned mutants, with no killed or survived line.
 - **A pytest collection error shows the error.** The first failure line of a failing baseline gave the temp copy's `File "/tmp/..."` line for a syntax error. It now gives the error itself with a repo path, such as `SyntaxError: '(' was never closed (tests/test_core.py:4)`.
 - **`--files benches`** on a top level `benches/` folder said it had 0 supported source files. It now says the folder's source files are skipped by the default ignore list and points to `--no-default-ignore`.
-- **Plain plurals** in the terminal and Markdown reports ("1 issue", "2 test files") and in runner labels (`vitest related (1 file)`). A runner shared by several groups, as with `--in-place`, is named once instead of `vitest related (1 file) + vitest related (1 file)`. Scripts that match on the `runner` text need a look.
+- **Plain plurals** in the summary lines of the terminal and Markdown reports ("1 issue", "2 test files") and in runner labels (`vitest related (1 file)`). Warning texts and audit finding details still say `mutant(s)` and `assertion(s)`. A runner shared by several groups, as with `--in-place`, is named once instead of `vitest related (1 file) + vitest related (1 file)`. Scripts that match on the `runner` text need a look.
 - **A run where every mutant was unviable** no longer prints `baseline 0ms`.
 - **A failing baseline that printed nothing** (a Go `TestMain` that exits) says so instead of ending the message on an empty line.
 
 ### Windows and the Rust audit
 - **Rust `audit`: a test helper named through `super::` or `crate::` is followed.** A test in `mod tests` that calls `super::helpers::check(..)`, or `crate::helpers::check(..)` in a crate root (`src/lib.rs`, `src/main.rs` or a file directly in `tests/`), is no longer reported as assertion free when `helpers` is a `#[cfg(test)] mod helpers;` file whose `check` contains an assertion. A helper with no assertion, one of the same name in another module, and `super::` from a deeper `mod` are still reported. A module file marked only from the inside with `#![cfg(test)]` is not treated as test code.
 - **Windows: isolated copies work for repos with `node_modules`, `.venv` or `venv`.** These repos now run in isolated copies, with more than one worker where the repo is small enough for that, instead of always falling back to in place with one. A junction inside the repo that points somewhere else is now recreated in the copy; before it was left out. If a link cannot be made or followed the run still falls back to in place and the note says why.
+- **README: how long a run takes.** The intro no longer says a mutation run takes seconds. A new section gives the rule of thumb (about one test run for each surviving mutant) and two measured runs.
 - Isolated copies in the temp folder are now named `brakecheck-...`, so one left behind by a killed run can be recognised. A file whose real location cannot be worked out is treated as outside the copy and its mutants are not run.
 
 ## [0.7.1] - 2026-12-04
