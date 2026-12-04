@@ -1522,6 +1522,48 @@ fn bisect_viable_mutants(
     Ok(())
 }
 
+/// After the search blamed every mutant of a group: do the tests still pass with none compiled
+/// in? Only a clean run that started and failed counts, and it has to fail twice in a row (like
+/// `suite_still_passes_clean`); then the whole run is a baseline failure. A run that does not
+/// start (no plan, a build or spawn error) keeps v0.6.0's result. One failure followed by a pass
+/// is a warning.
+fn clean_suite_after_search(
+    plan: Option<&runner::ExecPlan>,
+    baseline_timeout_secs: u64,
+) -> Result<Option<String>> {
+    let Some(plan) = plan else {
+        return Ok(None);
+    };
+    let timeout = Duration::from_secs(baseline_timeout_secs.max(5));
+    let mut failed_once = false;
+    for _ in 0..2 {
+        let (st, _, out) = runner::execute_plan(plan, None, timeout);
+        match st {
+            MutantStatus::Survived => {
+                return Ok(failed_once.then(|| {
+                    "after every mutant was found to break the build or the suite, the tests failed once without any mutant and passed when run again: a test is flaky here, so treat this run's results with care.".to_string()
+                }));
+            }
+            MutantStatus::CompileError => {
+                return Ok(failed_once.then(|| {
+                    "after every mutant was found to break the build or the suite, the tests failed once without any mutant and could not be run again: a test may be flaky here, so treat this run's results with care.".to_string()
+                }));
+            }
+            _ if failed_once => {
+                return Err(runner::baseline_failure(
+                    plan,
+                    st,
+                    &out,
+                    baseline_timeout_secs,
+                    "They passed once without mutants earlier in this run and now fail twice in a row, so the failures in the search for mutants that break the build may not have been caused by the mutants: a test may be flaky or depend on what ran before it.",
+                ));
+            }
+            _ => failed_once = true,
+        }
+    }
+    Ok(None)
+}
+
 /// Trees free for one step of the parallel search, each with its project root.
 struct SearchTrees {
     free: std::sync::Mutex<Vec<(PathBuf, PathBuf)>>,
@@ -2322,23 +2364,27 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                 // Every mutant was blamed. That is only true if the tests still pass with none
                 // compiled in: a suite that passed the clean run above by luck (a flaky or
                 // stateful baseline) fails every step of the search whatever the mutants are.
-                if viable.is_empty()
-                    && let Ok(ref p) = clean_plan
-                {
-                    let (st, _, out) = runner::execute_plan(
-                        p,
-                        None,
-                        Duration::from_secs(opts.baseline_timeout_secs.max(5)),
+                // The search rebuilt or removed what `clean_plan` runs (Go's compiled test
+                // binary, Rust's test binaries in `target/`), so build the plan again on the
+                // restored tree.
+                if viable.is_empty() {
+                    let fresh = runner::prepare_plan_for_group(
+                        &opts.repo_dir,
+                        &work_dir,
+                        &family,
+                        &proj_root,
+                        &group_mutants,
+                        &opts.cmds,
+                        opts.all_tests,
+                        opts.python.as_deref(),
+                        false,
                     );
-                    if st != MutantStatus::Survived {
-                        return Err(runner::baseline_failure(
-                            p,
-                            st,
-                            &out,
-                            opts.baseline_timeout_secs,
-                            "They passed once without mutants earlier in this run and fail again now, so the failures in the search for mutants that break the build were not the mutants' doing: a test is flaky or depends on what ran before it.",
-                        ));
-                    }
+                    let checked =
+                        clean_suite_after_search(fresh.ok().as_ref(), opts.baseline_timeout_secs);
+                    // Go's plan compiled its test binary under the state folder; the restores
+                    // that normally remove it are over.
+                    let _ = std::fs::remove_dir_all(work_dir.join(".brakecheck/go-bins"));
+                    all_warnings.extend(checked?);
                 }
                 all_warnings.push(if unviable.is_empty() {
                     format!(

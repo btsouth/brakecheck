@@ -4875,6 +4875,138 @@ fn every_mutant_unviable_on_a_passing_baseline_keeps_the_report() {
     );
 }
 
+/// Go builds its test binary once per plan, under the state folder that every step of the search
+/// removes when it restores the tree. The check that the tests still pass without mutants, after
+/// every mutant was blamed, has to build it again: a rerun that cannot start is not a failing
+/// baseline. The test embeds `good.go`, so every mutant there breaks the suite while compiled in.
+#[test]
+fn go_every_mutant_unviable_on_a_passing_baseline_keeps_the_report() {
+    let has_go = StdCmd::new("go")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_go {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("go.mod"), "module example.com/demo\n\ngo 1.21\n").unwrap();
+    std::fs::create_dir_all(root.join("a")).unwrap();
+    std::fs::write(
+        root.join("a/good.go"),
+        "package a\n\nfunc Clamp(x int) int {\n\tif x < 0 {\n\t\treturn 0\n\t}\n\tif x > 100 {\n\t\treturn 100\n\t}\n\treturn x\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("a/good_test.go"),
+        "package a\n\nimport (\n\t_ \"embed\"\n\t\"strings\"\n\t\"testing\"\n)\n\n//go:embed good.go\nvar src string\n\nfunc TestNotInstrumented(t *testing.T) {\n\tif strings.Contains(src, \"__bcMut_\") {\n\t\tt.Fatal(\"good.go is instrumented\")\n\t}\n\tif Clamp(-5) != 0 {\n\t\tt.Fatal(\"want 0\")\n\t}\n}\n",
+    )
+    .unwrap();
+    let run = |extra: &[&str]| {
+        brakecheck_cmd()
+            .unwrap()
+            .args(["-C", root.to_str().unwrap(), "--files", "a/good.go"])
+            .args(["--no-cache", "--no-hollow", "--format", "json"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let dry: serde_json::Value = serde_json::from_slice(&run(&["--dry-run"]).stdout).unwrap();
+    let candidates = dry["candidates"].as_array().unwrap().len() as u64;
+    assert!(candidates > 0, "{dry}");
+    for workers in ["1", "4"] {
+        let out = run(&["-j", workers]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "-j {workers}: {stderr}");
+        assert!(
+            !stderr.contains("baseline tests failed"),
+            "-j {workers}: {stderr}"
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["unviable"], candidates, "-j {workers}: {report}");
+        assert!(
+            !warnings_text(&report).contains("flaky"),
+            "-j {workers}: {report}"
+        );
+        assert!(!root.join(".brakecheck/go-bins").exists());
+    }
+}
+
+/// The same for Rust: the search rebuilt the test binary in `target/` with mutants compiled in,
+/// so the check after it must build the binary again from the restored tree.
+#[test]
+fn rust_every_mutant_unviable_on_a_passing_baseline_keeps_the_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"all_unviable\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "pub fn clamp(x: i32) -> i32 {\n    if x < 0 {\n        return 0;\n    }\n    x\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn not_instrumented() {\n        assert!(!include_str!(\"lib.rs\").contains(concat!(\"__bc\", \"_\")));\n        assert_eq!(super::clamp(-5), 0);\n    }\n}\n",
+    )
+    .unwrap();
+    let run = |extra: &[&str]| {
+        brakecheck_cmd()
+            .unwrap()
+            .args(["-C", root.to_str().unwrap(), "--files", "src/lib.rs"])
+            .args(["--no-cache", "--no-hollow", "--format", "json"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let dry: serde_json::Value = serde_json::from_slice(&run(&["--dry-run"]).stdout).unwrap();
+    let candidates = dry["candidates"].as_array().unwrap().len() as u64;
+    assert!(candidates > 0, "{dry}");
+    let out = run(&["-j", "1"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["unviable"], candidates, "{report}");
+}
+
+/// The check after the search fails once without mutants and then passes: a flaky test, not a
+/// failing baseline. The report stays and says so.
+#[test]
+fn a_clean_check_after_blaming_every_mutant_that_fails_once_is_flaky() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join("app.py"),
+        "def f(x):\n    if x < 0:\n        return 0\n    return x\n",
+    )
+    .unwrap();
+    // Fails with any mutant compiled in. Without mutants, only the second clean run fails: the
+    // first is the clean run before the search, the second and third the check after it.
+    let counter = state.path().join("clean-runs");
+    let cmd = format!(
+        "{} -c \"import os, sys; p = sys.argv[1]; m = '__BC_M' in open('app.py').read(); n = 0 if m else (int(open(p).read()) + 1 if os.path.exists(p) else 1); m or open(p, 'w').write(str(n)); sys.exit(1 if m or n == 2 else 0)\" {}",
+        py_bin(),
+        counter.display()
+    );
+    let out = brakecheck_cmd()
+        .unwrap()
+        .args(["-C", root.to_str().unwrap(), "--files", "app.py"])
+        .args(["--no-cache", "--no-hollow", "-j", "1", "--format", "json"])
+        .args(["--cmd", &cmd])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(report["unviable"].as_u64().unwrap() > 0, "{report}");
+    assert!(
+        warnings_text(&report).contains("failed once without any mutant and passed when run again"),
+        "{report}"
+    );
+    assert_eq!(std::fs::read_to_string(&counter).unwrap(), "3");
+}
+
 #[test]
 fn a_failed_test_that_leaves_something_behind_stops_the_run() {
     // The check takes a lock directory next to itself and only removes it when every assert
