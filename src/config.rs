@@ -1035,3 +1035,90 @@ impl RunOptions {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hollow::{FindingKind, FindingSeverity, HollowFinding};
+
+    fn keyed(kind: FindingKind, key: Option<&str>) -> HollowFinding {
+        HollowFinding {
+            file: "tests\\test_a.py".to_string(),
+            line: 3,
+            test_name: "test_runs".to_string(),
+            severity: FindingSeverity::High,
+            kind,
+            detail: "d".to_string(),
+            hint: "h".to_string(),
+            key: key.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn both_writers_keep_both_tables_and_the_header() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        AcceptedSurvivorsFile::add_entry(root, "aaaa0001", None, "equivalent").unwrap();
+        let only_mutants =
+            std::fs::read_to_string(root.join(AcceptedSurvivorsFile::FILENAME)).unwrap();
+        assert!(!only_mutants.contains("accept_finding"), "{only_mutants}");
+        AcceptedSurvivorsFile::add_finding_entry(
+            root,
+            &keyed(FindingKind::ZeroAssertions, Some("bbbb0002")),
+            "helper process",
+        )
+        .unwrap();
+        AcceptedSurvivorsFile::add_entry(root, "aaaa0003", None, "equivalent too").unwrap();
+        // Same key again updates the reason instead of adding an entry.
+        AcceptedSurvivorsFile::add_finding_entry(
+            root,
+            &keyed(FindingKind::ZeroAssertions, Some("bbbb0002")),
+            "helper process, relaunched",
+        )
+        .unwrap();
+        let raw = std::fs::read_to_string(root.join(AcceptedSurvivorsFile::FILENAME)).unwrap();
+        assert!(raw.starts_with("# Accepted equivalent or intentional surviving mutants.\n"));
+        assert!(raw.contains("brakecheck accept --finding"), "{raw}");
+        let f = AcceptedSurvivorsFile::load(root).unwrap();
+        let mutant_keys: Vec<&str> = f.accept.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(mutant_keys, ["aaaa0001", "aaaa0003"]);
+        assert_eq!(
+            f.accept_finding,
+            vec![AcceptedFindingEntry {
+                key: "bbbb0002".to_string(),
+                kind: Some("zero-assertions".to_string()),
+                file: Some("tests/test_a.py".to_string()),
+                test: Some("test_runs".to_string()),
+                reason: "helper process, relaunched".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn finding_writer_refuses_unacceptable_kinds_and_empty_reasons() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let path = root.join(AcceptedSurvivorsFile::FILENAME);
+        let skipped = keyed(FindingKind::SuppressionAdded, Some("cccc0003"));
+        assert!(AcceptedSurvivorsFile::add_finding_entry(root, &skipped, "x").is_err());
+        let ok = keyed(FindingKind::ZeroAssertions, Some("cccc0004"));
+        assert!(AcceptedSurvivorsFile::add_finding_entry(root, &ok, " ").is_err());
+        let unkeyed = keyed(FindingKind::ZeroAssertions, None);
+        assert!(AcceptedSurvivorsFile::add_finding_entry(root, &unkeyed, "x").is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_file_with_only_mutant_entries_loads_as_before() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join(AcceptedSurvivorsFile::FILENAME),
+            "[[accept]]\nkey = \"aaaa0001\"\nreason = \"eq\"\n",
+        )
+        .unwrap();
+        let f = AcceptedSurvivorsFile::load(tmp.path()).unwrap();
+        assert_eq!(f.accept.len(), 1);
+        assert!(f.accept_finding.is_empty());
+        assert!(f.is_accepted("aaaa0001", "x.py"));
+    }
+}

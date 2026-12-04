@@ -240,3 +240,181 @@ pub struct AuditReport {
     #[serde(default)]
     pub unused_accepts: Vec<AcceptedFindingEntry>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn finding(kind: FindingKind, file: &str, test: &str, line: usize) -> HollowFinding {
+        HollowFinding {
+            file: file.to_string(),
+            line,
+            test_name: test.to_string(),
+            severity: FindingSeverity::High,
+            kind,
+            detail: "d".to_string(),
+            hint: "h".to_string(),
+            key: None,
+        }
+    }
+
+    fn entry(key: &str, reason: &str) -> AcceptedFindingEntry {
+        AcceptedFindingEntry {
+            key: key.to_string(),
+            kind: None,
+            file: None,
+            test: None,
+            reason: reason.to_string(),
+        }
+    }
+
+    const ALL_KINDS: [FindingKind; 13] = [
+        FindingKind::ZeroAssertions,
+        FindingKind::WeakAssertionsOnly,
+        FindingKind::TautologicalAssertion,
+        FindingKind::MockCallOnly,
+        FindingKind::SelfMock,
+        FindingKind::SwallowedError,
+        FindingKind::TestSkipped,
+        FindingKind::TestDeleted,
+        FindingKind::AssertionRemoved,
+        FindingKind::SuppressionAdded,
+        FindingKind::SuppressionPresent,
+        FindingKind::ConfigWeakened,
+        FindingKind::HarnessTampering,
+    ];
+
+    #[test]
+    fn only_the_six_static_kinds_are_acceptable_and_keyed() {
+        let acceptable: Vec<&str> = ALL_KINDS
+            .iter()
+            .filter(|k| k.is_acceptable())
+            .map(|k| k.as_str())
+            .collect();
+        assert_eq!(
+            acceptable,
+            [
+                "zero-assertions",
+                "weak-assertions-only",
+                "tautological-assertion",
+                "mock-call-only",
+                "self-mock",
+                "swallowed-error"
+            ]
+        );
+        let mut fs: Vec<HollowFinding> = ALL_KINDS
+            .iter()
+            .map(|&k| finding(k, "t.py", "test_a", 1))
+            .collect();
+        assign_finding_keys(&mut fs);
+        for f in &fs {
+            assert_eq!(f.key.is_some(), f.kind.is_acceptable(), "{:?}", f.kind);
+        }
+    }
+
+    #[test]
+    fn an_unacceptable_kind_is_never_accepted_even_with_a_matching_key() {
+        for kind in ALL_KINDS.into_iter().filter(|k| !k.is_acceptable()) {
+            let mut f = finding(kind, "t.py", "test_a", 1);
+            f.key = Some("1a2b3c4d".to_string());
+            let e = entry("1a2b3c4d", "fine");
+            assert!(!entry_accepts(&e, &f), "{kind:?}");
+            let r = apply_finding_accepts(vec![f], &[e]);
+            assert_eq!(r.kept.len(), 1);
+            assert!(r.accepted.is_empty());
+            assert_eq!(r.unused.len(), 1);
+        }
+    }
+
+    #[test]
+    fn keys_follow_kind_file_test_and_occurrence_but_not_line() {
+        let mut fs = vec![
+            finding(FindingKind::ZeroAssertions, "pkg\\t.py", "test_a", 30),
+            finding(FindingKind::ZeroAssertions, "pkg/t.py", "test_a", 10),
+        ];
+        assign_finding_keys(&mut fs);
+        // The earlier line is occurrence 0, the backslash path keys like the slash one.
+        assert_eq!(
+            fs[1].key.as_deref(),
+            Some(finding_key("zero-assertions", "pkg/t.py", "test_a", 0).as_str())
+        );
+        assert_eq!(
+            fs[0].key.as_deref(),
+            Some(finding_key("zero-assertions", "pkg/t.py", "test_a", 1).as_str())
+        );
+        let mut moved = vec![finding(
+            FindingKind::ZeroAssertions,
+            "pkg/t.py",
+            "test_a",
+            99,
+        )];
+        assign_finding_keys(&mut moved);
+        assert_eq!(moved[0].key, fs[1].key);
+        assert_eq!(moved[0].key.as_ref().unwrap().len(), 8);
+        let other = [
+            finding_key("self-mock", "pkg/t.py", "test_a", 0),
+            finding_key("zero-assertions", "pkg/u.py", "test_a", 0),
+            finding_key("zero-assertions", "pkg/t.py", "test_b", 0),
+        ];
+        for k in other {
+            assert_ne!(Some(k.as_str()), fs[1].key.as_deref());
+        }
+        // Field boundaries are separated, so moving a character between fields changes the key.
+        assert_ne!(
+            finding_key("zero-assertions", "a", "bc", 0),
+            finding_key("zero-assertions", "ab", "c", 0)
+        );
+    }
+
+    #[test]
+    fn two_same_named_findings_with_one_entry_leave_exactly_one() {
+        let mut fs = vec![
+            finding(FindingKind::ZeroAssertions, "t.py", "test_a", 5),
+            finding(FindingKind::ZeroAssertions, "t.py", "test_a", 9),
+        ];
+        assign_finding_keys(&mut fs);
+        let k0 = fs[0].key.clone().unwrap();
+        let r = apply_finding_accepts(fs, &[entry(&k0, "fine")]);
+        assert_eq!(r.kept.len(), 1);
+        assert_eq!(r.kept[0].line, 9);
+        assert_eq!(r.accepted.len(), 1);
+        assert_eq!(r.accepted[0].reason, "fine");
+        assert!(r.unused.is_empty());
+    }
+
+    #[test]
+    fn an_entry_applies_only_with_a_reason_and_agreeing_fields() {
+        let mut fs = vec![finding(FindingKind::MockCallOnly, "a/t.ts", "calls", 3)];
+        assign_finding_keys(&mut fs);
+        let f = &fs[0];
+        let k = f.key.clone().unwrap();
+        let full = |kind: &str, file: &str, test: &str| AcceptedFindingEntry {
+            key: k.to_uppercase(),
+            kind: Some(kind.to_string()),
+            file: Some(file.to_string()),
+            test: Some(test.to_string()),
+            reason: "fine".to_string(),
+        };
+        assert!(entry_accepts(&full("mock-call-only", "a/t.ts", "calls"), f));
+        assert!(entry_accepts(
+            &full("mock-call-only", "a\\t.ts", "calls"),
+            f
+        ));
+        assert!(entry_accepts(&entry(&k, "fine"), f));
+        assert!(!entry_accepts(&entry(&k, ""), f));
+        assert!(!entry_accepts(&entry(&k, "  "), f));
+        assert!(!entry_accepts(&full("self-mock", "a/t.ts", "calls"), f));
+        assert!(!entry_accepts(
+            &full("mock-call-only", "b/t.ts", "calls"),
+            f
+        ));
+        assert!(!entry_accepts(
+            &full("mock-call-only", "a/t.ts", "other"),
+            f
+        ));
+        assert!(!entry_accepts(&entry("00000000", "fine"), f));
+        let mut keyless = f.clone();
+        keyless.key = None;
+        assert!(!entry_accepts(&entry(&k, "fine"), &keyless));
+    }
+}
