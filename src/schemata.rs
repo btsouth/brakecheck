@@ -1491,6 +1491,10 @@ mod tests {
         let err = recover_explicit(tmp.path(), false).unwrap_err().to_string();
         assert!(err.contains("appears to still be running"), "{err}");
         // Once the holder is gone (exit, crash or SIGKILL all close its handle), it is free.
+        // Unlock before closing: another test thread may be spawning a child process right now,
+        // and until that child execs it shares this open file, so closing our handle alone can
+        // leave the lock held for a moment.
+        holder.unlock().unwrap();
         drop(holder);
         let rep = recover_explicit(tmp.path(), false).unwrap();
         assert!(rep.cleared_lock, "{rep:?}");
