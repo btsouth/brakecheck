@@ -5155,8 +5155,8 @@ fn cache_key_covers_a_script_run_through_a_wrapper() {
             "assert app.clamp(-5) == 0\nassert app.clamp(5) == 5\nassert app.clamp(50) == 10\n",
         );
         let (_, edited, stderr) = run_app_json(root, cache.path(), &["--cmd", &cmd]);
-        assert!(
-            edited.get("cache_hit").is_none(),
+        assert_eq!(
+            edited["cache_hit"], false,
             "{cmd}: edited script must not hit the cache: {edited} stderr: {stderr}"
         );
     }
