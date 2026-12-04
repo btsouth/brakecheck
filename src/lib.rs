@@ -878,6 +878,18 @@ fn link_shared_dep_dir(from: &Path, to: &Path) -> Result<()> {
                 from.display()
             )
         })?;
+        // A junction can be made and still not be followable (a target on a network drive).
+        // Without the folder every test in the copy would fail, so that counts as a failure.
+        if let Err(err) = std::fs::read_dir(to) {
+            let _ = std::fs::remove_dir(to);
+            return Err(err).with_context(|| {
+                format!(
+                    "directory junction {} -> {} cannot be followed",
+                    to.display(),
+                    from.display()
+                )
+            });
+        }
         Ok(())
     }
     #[cfg(not(any(unix, windows)))]
@@ -890,7 +902,12 @@ fn prepare_isolated_copy(
     repo_dir: &Path,
     needed_top_dirs: &BTreeSet<String>,
 ) -> Result<(ShadowWorkspace, PathBuf, usize)> {
-    let tmp = tempfile::tempdir().context("create isolated temp workspace")?;
+    // A name that says whose it is: a copy left behind by a hard kill links to the real
+    // dependency folders, so it should be recognisable in the temp folder.
+    let tmp = tempfile::Builder::new()
+        .prefix("brakecheck-")
+        .tempdir()
+        .context("create isolated temp workspace")?;
     let ws = ShadowWorkspace::new(tmp);
     let dst_root = ws.path().to_path_buf();
     let mut file_count = 0usize;
@@ -966,7 +983,9 @@ fn copy_dir_safe(
                 let _ = std::os::unix::fs::symlink(&resolved_target, &to);
                 #[cfg(windows)]
                 {
-                    if junction::exists(&from).unwrap_or(false) {
+                    let is_junction = junction::exists(&from)
+                        .with_context(|| format!("read the link {}", from.display()))?;
+                    if is_junction {
                         // A worker's copy is made from the first copy, whose dependency folders
                         // are junctions. Make them junctions again: `symlink_dir` needs Developer
                         // Mode or admin, and without the folder every test in the copy fails.
@@ -1397,6 +1416,9 @@ fn save_cached_run(fp: &str, entry: &CachedRun) {
 /// The files whose real path is outside the isolated copy at `shadow_root`: the copy links
 /// dependency folders (`node_modules`, `.venv`, `venv`) and symlinks that point out of the repo
 /// back to the real ones, so writing to such a path would change the user's own file.
+///
+/// A path that cannot be resolved counts as outside: its mutants are then not run, which is
+/// safe, while guessing "inside" could instrument the user's real file.
 fn files_outside_shadow<'a>(
     shadow_root: &Path,
     files: impl Iterator<Item = &'a str>,
@@ -1407,7 +1429,7 @@ fn files_outside_shadow<'a>(
             let real = std::fs::canonicalize(shadow_root.join(rel)).ok();
             match (&real_root, real) {
                 (Some(root), Some(real)) => !real.starts_with(root),
-                _ => false,
+                _ => true,
             }
         })
         .map(String::from)
@@ -2907,6 +2929,33 @@ mod tests {
             assert!(!js_monorepo_runs_in_place(true, &py, repo));
             assert!(!js_monorepo_runs_in_place(true, &[], repo));
         }
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_resolved_counts_as_outside_the_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shadow = tmp.path().join("copy");
+        std::fs::create_dir_all(&shadow).unwrap();
+        std::fs::write(shadow.join("app.js"), "x\n").unwrap();
+        let outside = files_outside_shadow(&shadow, ["app.js", "gone.js"].into_iter());
+        assert_eq!(outside.into_iter().collect::<Vec<_>>(), ["gone.js"]);
+
+        // With no root to compare against nothing can be shown to be inside.
+        let missing_root = tmp.path().join("no-such-copy");
+        let outside = files_outside_shadow(&missing_root, ["app.js"].into_iter());
+        assert_eq!(outside.into_iter().collect::<Vec<_>>(), ["app.js"]);
+    }
+
+    #[test]
+    fn isolated_copies_have_a_name_that_says_whose_they_are() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("app.js"), "x\n").unwrap();
+        let (ws, root, _) = prepare_isolated_copy(&repo, &BTreeSet::new()).unwrap();
+        let name = root.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.starts_with("brakecheck-"), "{name}");
+        drop(ws);
     }
 
     #[test]
