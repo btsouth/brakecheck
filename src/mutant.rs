@@ -216,6 +216,14 @@ pub struct MutantOutcome {
     /// mutant is still counted under `tested` and `survived_count`, as in v0.6.0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ran: Option<bool>,
+    /// The file of the test that failed, when the runner prints it apart from the test's name
+    /// (Vitest, Jest). `failed_test` keeps what the runner printed first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_test_file: Option<String>,
+    /// The failing test's names in `failed_test_file`, outermost `describe` first, for running
+    /// that one test again. Not part of the report.
+    #[serde(skip)]
+    pub failed_test_names: Vec<String>,
 }
 
 impl MutantOutcome {
@@ -240,6 +248,8 @@ impl MutantOutcome {
             confirmed: None,
             unreproduced_failure: None,
             ran: None,
+            failed_test_file: None,
+            failed_test_names: Vec::new(),
         }
     }
 }

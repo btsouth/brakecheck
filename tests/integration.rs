@@ -3977,6 +3977,95 @@ fn kills_seen_only_while_mutants_run_in_parallel_are_retracted() {
     parallel_run_matches_serial_run(&[], true);
 }
 
+/// The built-in unittest plan reruns a parallel kill's failing test alone (`-k`), not the whole
+/// suite, and the verdicts equal the serial run's. The configured interpreter runs Python with
+/// `-S`, so pytest is not importable and the built-in plan is unittest wherever this runs.
+#[cfg(unix)]
+#[test]
+fn unittest_parallel_kills_are_rechecked_one_test_at_a_time() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let shared = tmp.path().join("shared");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    let log = tmp.path().join("python-args");
+    let wrapper = tmp.path().join("python-no-site");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexec python3 -S \"$@\"\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_python_suite_with_a_shared_lock(&root);
+    // Ignored by git, so the diff and the audit see the same change as without it.
+    std::fs::write(
+        root.join(".brakecheck.toml"),
+        format!("python = {:?}\n", wrapper.to_string_lossy()),
+    )
+    .unwrap();
+    std::fs::write(root.join(".git/info/exclude"), ".brakecheck.toml\n").unwrap();
+
+    let (serial, _) = run_json(&root, &shared, &["--workers", "1"]);
+    assert!(
+        serial["runner"].as_str().unwrap().contains("-m unittest"),
+        "serial: {serial}"
+    );
+    std::fs::remove_file(&log).unwrap();
+    let (parallel, _) = run_json(&root, &shared, &["--workers", "4"]);
+    assert_eq!(
+        keys_of(&parallel["killed_mutants"]),
+        keys_of(&serial["killed_mutants"]),
+        "parallel: {parallel}"
+    );
+    assert_eq!(
+        keys_of(&parallel["survivors"]),
+        keys_of(&serial["survivors"]),
+        "parallel: {parallel}"
+    );
+    for k in parallel["killed_mutants"].as_array().unwrap() {
+        assert_eq!(k["confirmed"], true, "parallel: {parallel}");
+        assert_eq!(
+            k["failed_test"], "test_calc.T.test_b_negative_is_clamped",
+            "parallel: {parallel}"
+        );
+    }
+    // The kills that failed on the lock test were checked by running that test alone first.
+    let runs = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        runs.lines()
+            .any(|l| l.contains("-s tests -t tests -p test_calc.py")
+                && l.ends_with("-k *test_calc.T.test_a_takes_the_shared_lock")),
+        "{runs}"
+    );
+
+    // Without the lock test every parallel kill names the real test, and that test alone,
+    // failing again with the mutant, is what confirms it.
+    std::fs::write(
+        root.join("tests/test_calc.py"),
+        "import unittest\nfrom pkg.calc import f\n\nclass T(unittest.TestCase):\n    def test_b_negative_is_clamped(self):\n        f(500)\n        self.assertEqual(f(-5), -1)\n",
+    )
+    .unwrap();
+    std::fs::remove_file(&log).unwrap();
+    let (parallel, _) = run_json(&root, &shared, &["--workers", "4"]);
+    let killed = parallel["killed_mutants"].as_array().unwrap();
+    assert!(!killed.is_empty(), "parallel: {parallel}");
+    for k in killed {
+        assert_eq!(k["confirmed"], true, "parallel: {parallel}");
+    }
+    let runs = std::fs::read_to_string(&log).unwrap();
+    let single = "-k *test_calc.T.test_b_negative_is_clamped";
+    // Once without a mutant, then once per kill.
+    assert_eq!(
+        runs.lines().filter(|l| l.ends_with(single)).count(),
+        1 + killed.len(),
+        "{runs}"
+    );
+}
+
 #[test]
 fn kills_seen_only_while_mutants_run_in_parallel_are_retracted_for_a_custom_command() {
     let py = if cfg!(windows) { "python" } else { "python3" };

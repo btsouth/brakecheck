@@ -148,6 +148,9 @@ impl ExecPlan {
         if test.is_empty() {
             return None;
         }
+        if let Some(one) = self.unittest_single_test_plan(test) {
+            return Some(one);
+        }
         match self {
             Self::Shell {
                 label,
@@ -218,6 +221,195 @@ impl ExecPlan {
             }
             _ => None,
         }
+    }
+
+    /// A plan that runs only the test that failed for `o`. Built-in Vitest and Jest plans need
+    /// the file and the names the runner printed (`failed_test_file`, `failed_test_names`); every
+    /// other plan goes by `failed_test` (`single_test_plan`). Custom commands never have one.
+    pub fn single_test_plan_for(&self, o: &MutantOutcome) -> Option<Self> {
+        if let Some(js) = self.js_runner() {
+            let file = o.failed_test_file.as_deref()?;
+            return self.js_single_test_plan(js, file, &o.failed_test_names);
+        }
+        self.single_test_plan(o.failed_test.as_deref()?)
+    }
+
+    /// `Some("vitest")` or `Some("jest")` for the built-in plans of those runners.
+    fn js_runner(&self) -> Option<&'static str> {
+        match self {
+            Self::Shell {
+                label,
+                is_custom_cmd: false,
+                ..
+            } => {
+                if label == "vitest" || label.starts_with("vitest related ") {
+                    Some("vitest")
+                } else if label == "jest" || label == "jest --findRelatedTests" {
+                    Some("jest")
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Built-in Vitest plans are `[--no-install vitest] (related <files> --run | run) <flags>
+    /// [--passWithNoTests]`; the single test is `run <file> <flags> -t <name>`. Built-in Jest
+    /// plans are `[--no-install jest] --bail --silent --maxWorkers=2 <flags>
+    /// [--findRelatedTests --passWithNoTests <files>]`; the single test is `<flags> <file> -t
+    /// <name>`. `-t` takes a regex matched against the full name (the `describe` names and the
+    /// test's own name joined with spaces), so every name is escaped and the whole is anchored.
+    fn js_single_test_plan(&self, runner: &str, file: &str, names: &[String]) -> Option<Self> {
+        let Self::Shell {
+            label,
+            program,
+            args,
+            cwd,
+            extra_env,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if file.trim().is_empty() || names.is_empty() || names.iter().any(|n| n.is_empty()) {
+            return None;
+        }
+        // The runner prints `a > b` (Vitest) or `a › b` (Jest) between names, and a name can
+        // hold that separator itself; either way the full name has a space there.
+        let sep = if runner == "vitest" {
+            " (?:> )?"
+        } else {
+            " (?:› )?"
+        };
+        let name_re = format!(
+            "^{}$",
+            names
+                .iter()
+                .map(|n| escape_js_regex(n))
+                .collect::<Vec<_>>()
+                .join(sep)
+        );
+        let mut rest = args.as_slice();
+        let mut one: Vec<String> = Vec::new();
+        if rest.first().map(String::as_str) == Some("--no-install") {
+            if rest.get(1).map(String::as_str) != Some(runner) {
+                return None;
+            }
+            one.extend(rest[..2].iter().cloned());
+            rest = &rest[2..];
+        }
+        if runner == "vitest" {
+            match rest.first().map(String::as_str) {
+                Some("related") => {
+                    rest = &rest[1..];
+                    while rest.first().is_some_and(|a| !a.starts_with('-')) {
+                        rest = &rest[1..];
+                    }
+                }
+                Some("run") => rest = &rest[1..],
+                _ => return None,
+            }
+            one.extend(["run".to_string(), file.to_string()]);
+            one.extend(
+                rest.iter()
+                    .filter(|a| !matches!(a.as_str(), "--run" | "--passWithNoTests"))
+                    .cloned(),
+            );
+        } else {
+            let end = rest
+                .iter()
+                .position(|a| a == "--findRelatedTests")
+                .unwrap_or(rest.len());
+            one.extend(rest[..end].iter().cloned());
+            // A path pattern, matched as a regex against the test file's path.
+            one.push(format!("{}$", escape_js_regex(file)));
+        }
+        one.extend(["-t".to_string(), name_re]);
+        Some(Self::Shell {
+            label: format!("{label} [{file} > {}]", names.join(" > ")),
+            program: program.clone(),
+            args: one,
+            cwd: cwd.clone(),
+            extra_env: extra_env.clone(),
+            is_custom_cmd: false,
+            allow_zero_test_fast_path: false,
+        })
+    }
+
+    /// The built-in unittest plan is `python -m unittest discover -f [-s <dir>]`, and it names a
+    /// failing test `pkg.module.Class.test` relative to `<dir>` (the current directory without
+    /// `-s`). The single test is `discover -f -s <dir of module> -t <dir> -p <module>.py -k
+    /// *<name>`: `-t` keeps the names and imports as they were, and a pattern with `*` is
+    /// matched against the whole name, so it selects that one test in that one file.
+    fn unittest_single_test_plan(&self, test: &str) -> Option<Self> {
+        let Self::Shell {
+            label,
+            program,
+            args,
+            cwd,
+            extra_env,
+            is_custom_cmd: false,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let at = args.iter().position(|a| a == "unittest")?;
+        if args.get(at + 1).map(String::as_str) != Some("discover") {
+            return None;
+        }
+        let mut start = ".".to_string();
+        let mut kept: Vec<String> = Vec::new();
+        let mut it = args[at + 2..].iter();
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "-s" => start = it.next()?.clone(),
+                "-p" | "-t" | "-k" => return None,
+                _ => kept.push(a.clone()),
+            }
+        }
+        let parts: Vec<&str> = test.split('.').collect();
+        if parts.len() < 3
+            || parts
+                .iter()
+                .any(|p| p.is_empty() || !p.chars().all(|c| c.is_alphanumeric() || c == '_'))
+        {
+            return None;
+        }
+        // `module.Class.test`: the module is everything before the last two parts.
+        let module = &parts[..parts.len() - 2];
+        let (file_stem, dirs) = module.split_last()?;
+        let mut dir = start.trim_end_matches('/').to_string();
+        for d in dirs {
+            dir.push('/');
+            dir.push_str(d);
+        }
+        let file_name = format!("{file_stem}.py");
+        if !cwd.join(&dir).join(&file_name).is_file() {
+            return None;
+        }
+        let mut one = args[..at + 2].to_vec();
+        one.extend(kept);
+        one.extend([
+            "-s".to_string(),
+            dir,
+            "-t".to_string(),
+            start,
+            "-p".to_string(),
+            file_name,
+            "-k".to_string(),
+            format!("*{test}"),
+        ]);
+        Some(Self::Shell {
+            label: format!("{label} [{test}]"),
+            program: program.clone(),
+            args: one,
+            cwd: cwd.clone(),
+            extra_env: extra_env.clone(),
+            is_custom_cmd: false,
+            allow_zero_test_fast_path: false,
+        })
     }
 
     /// True when the command was given the shadow copy's vitest wrapper config.
@@ -2497,6 +2689,78 @@ impl Drop for RegisteredTempFile {
 /// The result is recorded with each kill so it can be checked by hand, and the test name picks
 /// a single test to rerun. A wrong guess is harmless: a rerun target is only trusted after it
 /// passes on its own without the mutant.
+/// Escapes `s` for a JavaScript regex.
+fn escape_js_regex(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if "\\^$.|?*+()[]{}".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The file and the names (outermost `describe` first) of the first failing test, for the
+/// runners that print the file apart from the test: Vitest's ` FAIL  file > describe > test`,
+/// and Jest's ` FAIL  file` followed by `● describe › test`. `None` when the output does not
+/// give both, for example when a whole test file failed to load.
+pub fn parse_failed_test_location(output: &str) -> Option<(String, Vec<String>)> {
+    let plain = strip_ansi(output);
+    let mut jest_file: Option<String> = None;
+    for raw in plain.lines() {
+        let t = raw.trim();
+        if let Some(rest) = t.strip_prefix("FAIL ") {
+            let mut rest = rest.trim();
+            // A Vitest workspace project prints `|name| ` before the file.
+            if let Some(after) = rest.strip_prefix('|')
+                && let Some((_, file)) = after.split_once("| ")
+            {
+                rest = file.trim();
+            }
+            if let Some((file, names)) = rest.split_once(" > ") {
+                let names: Vec<String> = names.split(" > ").map(|n| n.trim().to_string()).collect();
+                let file = file.trim();
+                if file.is_empty() || names.iter().any(String::is_empty) {
+                    return None;
+                }
+                return Some((file.to_string(), names));
+            }
+            if jest_file.is_none() && !rest.is_empty() {
+                jest_file = Some(without_jest_duration(rest).to_string());
+            }
+            continue;
+        }
+        if let Some(file) = &jest_file
+            && let Some(name) = t.strip_prefix("● ")
+        {
+            let name = name.trim();
+            if name.is_empty() || name == "Test suite failed to run" || name.starts_with("Console")
+            {
+                return None;
+            }
+            let names: Vec<String> = name.split(" › ").map(|n| n.trim().to_string()).collect();
+            if names.iter().any(String::is_empty) {
+                return None;
+            }
+            return Some((file.clone(), names));
+        }
+    }
+    None
+}
+
+/// Jest prints a slow file as `path (5.123 s)`.
+fn without_jest_duration(s: &str) -> &str {
+    if let Some(open) = s.rfind(" (")
+        && let Some(inner) = s[open + 2..].strip_suffix(')')
+        && inner.starts_with(|c: char| c.is_ascii_digit())
+        && (inner.ends_with(" s") || inner.ends_with("ms") || inner.ends_with('s'))
+    {
+        return &s[..open];
+    }
+    s
+}
+
 pub fn parse_failure_details(output: &str) -> (Option<String>, Option<String>) {
     // Runners colour their output when `CI` is set, even into a pipe.
     let plain = strip_ansi(output);
@@ -2718,6 +2982,12 @@ fn record_failure(o: &mut MutantOutcome, output: &str) {
         MutantStatus::Timeout => (None, Some(format!("timed out after {} ms", o.duration_ms))),
         MutantStatus::Survived | MutantStatus::CompileError => (None, None),
     };
+    (o.failed_test_file, o.failed_test_names) = match o.status {
+        MutantStatus::Killed => parse_failed_test_location(output)
+            .map(|(file, names)| (Some(file), names))
+            .unwrap_or_default(),
+        _ => (None, Vec::new()),
+    };
 }
 
 fn describe_failure(o: &MutantOutcome) -> String {
@@ -2766,10 +3036,11 @@ impl KillRecheck<'_> {
     /// Returns `false` when the mutant passed alone and the kill was retracted.
     fn recheck(&mut self, o: &mut MutantOutcome) -> Result<bool> {
         if o.status == MutantStatus::Killed
-            && let Some(test) = o.failed_test.clone()
-            && !self.silent_alone.contains(&test)
-            && let Some(single) = self.plan.single_test_plan(&test)
+            && let Some(single) = self.plan.single_test_plan_for(o)
+            && !self.silent_alone.contains(single.label())
         {
+            // The single-test plan's label names the test it selects.
+            let test = single.label().to_string();
             let clean_timeout = self.clean_timeout;
             let clean = *self.passes_alone.entry(test.clone()).or_insert_with(|| {
                 execute_plan_with_probe(&single, None, None, clean_timeout).0
@@ -2779,7 +3050,7 @@ impl KillRecheck<'_> {
                 let (status, _code, _ms, out) =
                     execute_plan_with_probe(&single, Some(o.id), None, self.timeout);
                 if status == MutantStatus::Killed {
-                    (o.failed_test, o.failure_line) = parse_failure_details(&out);
+                    record_failure(o, &out);
                 }
                 if is_kill(status) {
                     o.confirmed = Some(true);
@@ -2814,6 +3085,8 @@ impl KillRecheck<'_> {
                 o.duration_ms = duration_ms;
                 o.failed_test = None;
                 o.failure_line = None;
+                o.failed_test_file = None;
+                o.failed_test_names.clear();
                 o.confirmed = None;
                 false
             }
@@ -3120,9 +3393,7 @@ fn recheck_kills_after_a_failure(
         .filter(|(_, o)| {
             ids.contains(&o.id)
                 && o.status == MutantStatus::Killed
-                && o.failed_test
-                    .as_deref()
-                    .is_some_and(|t| plan.single_test_plan(t).is_some())
+                && plan.single_test_plan_for(o).is_some()
         })
         .map(|(idx, _)| idx)
         .collect();
@@ -3959,6 +4230,327 @@ mod tests {
         }
     }
 
+    fn labelled_plan(label: &str, program: &str, args: &[&str], cwd: &Path) -> ExecPlan {
+        ExecPlan::Shell {
+            label: label.into(),
+            program: program.into(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            cwd: cwd.to_path_buf(),
+            extra_env: Vec::new(),
+            is_custom_cmd: false,
+            allow_zero_test_fast_path: true,
+        }
+    }
+
+    fn killed_in(test: Option<&str>, output: &str) -> MutantOutcome {
+        let mut o: MutantOutcome = serde_json::from_value(serde_json::json!({
+            "id": 1, "file": "src/calc.js", "line": 1, "column": 1,
+            "kind": "guard-delete", "impact": "critical",
+            "original": "", "replacement": "", "hint": "",
+            "status": "killed", "duration_ms": 1,
+        }))
+        .unwrap();
+        record_failure(&mut o, output);
+        if let Some(t) = test {
+            o.failed_test = Some(t.into());
+        }
+        o
+    }
+
+    #[test]
+    fn vitest_and_jest_failures_give_the_file_and_the_nested_names() {
+        let vitest = " \u{1b}[41m\u{1b}[1m FAIL \u{1b}[22m\u{1b}[49m tests/calc.test.js\u{1b}[2m > \u{1b}[22mclamp (edges)\u{1b}[2m > \u{1b}[22mlow side\u{1b}[2m > \u{1b}[22mnegative goes to 0 [x]\nAssertionError: expected +0 to be 1\n";
+        assert_eq!(
+            parse_failed_test_location(vitest),
+            Some((
+                "tests/calc.test.js".into(),
+                vec![
+                    "clamp (edges)".into(),
+                    "low side".into(),
+                    "negative goes to 0 [x]".into()
+                ]
+            ))
+        );
+        // `failed_test` stays what 0.6.0 recorded.
+        assert_eq!(
+            parse_failure_details(vitest).0.as_deref(),
+            Some("tests/calc.test.js > clamp (edges) > low side > negative goes to 0 [x]")
+        );
+        // A `×` line before the file is known does not stop the search.
+        let vitest_default = "  × negative goes to 0 [x] 3ms\n FAIL  |unit| tests/calc.test.js > clamp > negative goes to 0 [x]\n";
+        assert_eq!(
+            parse_failed_test_location(vitest_default),
+            Some((
+                "tests/calc.test.js".into(),
+                vec!["clamp".into(), "negative goes to 0 [x]".into()]
+            ))
+        );
+
+        let jest = "FAIL tests/calc.test.js (5.123 s)\n  \u{25cf} clamp (edges) \u{203a} low side \u{203a} negative goes to 0 [x]\n\n    expect(received).toBe(expected)\n";
+        assert_eq!(
+            parse_failed_test_location(jest),
+            Some((
+                "tests/calc.test.js".into(),
+                vec![
+                    "clamp (edges)".into(),
+                    "low side".into(),
+                    "negative goes to 0 [x]".into()
+                ]
+            ))
+        );
+        // 0.6.0 recorded the file as the failing test for Jest; that stays.
+        assert_eq!(
+            parse_failure_details(jest).0.as_deref(),
+            Some("tests/calc.test.js (5.123 s)")
+        );
+        // Nothing to select: a file that failed to load, or another runner's output.
+        assert_eq!(
+            parse_failed_test_location(
+                "FAIL tests/calc.test.js\n  \u{25cf} Test suite failed to run\n"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_failed_test_location(" FAIL  tests/calc.test.js [ tests/calc.test.js ]\n"),
+            None
+        );
+        assert_eq!(
+            parse_failed_test_location("FAILED tests/test_x.py::test_a - boom\n"),
+            None
+        );
+        assert_eq!(
+            parse_failed_test_location("--- FAIL: TestA (0.00s)\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn vitest_and_jest_single_test_plans_select_one_test_by_file_and_full_name() {
+        let cwd = Path::new(".");
+        let vitest_out = " FAIL  tests/calc.test.js > clamp (edges) > neg.x+1 [a] > goes to 0\n";
+        let o = killed_in(None, vitest_out);
+        let name_re = r"^clamp \(edges\) (?:> )?neg\.x\+1 \[a\] (?:> )?goes to 0$";
+
+        let related = labelled_plan(
+            "vitest related (2 file(s))",
+            "node_modules/.bin/vitest",
+            &[
+                "related",
+                "src/a.js",
+                "src/b.js",
+                "--run",
+                "--reporter=dot",
+                "--bail=1",
+                "--maxWorkers=2",
+                "--passWithNoTests",
+                "--config",
+                ".brakecheck.vitest.config.mjs",
+            ],
+            cwd,
+        );
+        let one = related.single_test_plan_for(&o).unwrap();
+        assert_eq!(
+            plan_args(&one),
+            [
+                "run",
+                "tests/calc.test.js",
+                "--reporter=dot",
+                "--bail=1",
+                "--maxWorkers=2",
+                "--config",
+                ".brakecheck.vitest.config.mjs",
+                "-t",
+                name_re
+            ]
+        );
+        let npx_run = labelled_plan(
+            "vitest",
+            "npx",
+            &[
+                "--no-install",
+                "vitest",
+                "run",
+                "--reporter=dot",
+                "--bail=1",
+            ],
+            cwd,
+        );
+        assert_eq!(
+            plan_args(&npx_run.single_test_plan_for(&o).unwrap()),
+            [
+                "--no-install",
+                "vitest",
+                "run",
+                "tests/calc.test.js",
+                "--reporter=dot",
+                "--bail=1",
+                "-t",
+                name_re
+            ]
+        );
+
+        let jest_out = "FAIL tests/calc.test.js\n  \u{25cf} clamp \u{203a} goes to 0\n";
+        let o = killed_in(None, jest_out);
+        let jest = labelled_plan(
+            "jest --findRelatedTests",
+            "npx",
+            &[
+                "--no-install",
+                "jest",
+                "--bail",
+                "--silent",
+                "--maxWorkers=2",
+                "--findRelatedTests",
+                "--passWithNoTests",
+                "src/calc.js",
+            ],
+            cwd,
+        );
+        assert_eq!(
+            plan_args(&jest.single_test_plan_for(&o).unwrap()),
+            [
+                "--no-install",
+                "jest",
+                "--bail",
+                "--silent",
+                "--maxWorkers=2",
+                r"tests/calc\.test\.js$",
+                "-t",
+                "^clamp (?:\u{203a} )?goes to 0$"
+            ]
+        );
+
+        // No names, an `npx` prefix for another runner: no single test.
+        let mut no_names = killed_in(None, vitest_out);
+        no_names.failed_test_names.clear();
+        assert!(related.single_test_plan_for(&no_names).is_none());
+        let other_npx = labelled_plan("vitest", "npx", &["--no-install", "jest", "run"], cwd);
+        assert!(
+            other_npx
+                .single_test_plan_for(&killed_in(None, vitest_out))
+                .is_none()
+        );
+        // Without the file and names there is no single test, whatever `failed_test` says.
+        let bare = killed_in(Some("clamps negative"), "\u{2716} clamps negative\n");
+        assert!(related.single_test_plan_for(&bare).is_none());
+        assert!(jest.single_test_plan_for(&bare).is_none());
+        // Never for a custom command, nor for runners without a single-test form.
+        let o = killed_in(None, vitest_out);
+        let ExecPlan::Shell {
+            program, args, cwd, ..
+        } = related.clone()
+        else {
+            unreachable!()
+        };
+        let custom = ExecPlan::Shell {
+            label: "vitest related (2 file(s))".into(),
+            program,
+            args,
+            cwd,
+            extra_env: Vec::new(),
+            is_custom_cmd: true,
+            allow_zero_test_fast_path: false,
+        };
+        assert!(custom.single_test_plan_for(&o).is_none());
+        for label in ["vp test related (1 file(s))", "node --test", "bun test"] {
+            let p = labelled_plan(label, "x", &["related", "--run"], Path::new("."));
+            assert!(p.single_test_plan_for(&o).is_none(), "{label}");
+        }
+    }
+
+    #[test]
+    fn unittest_single_test_plan_runs_one_test_in_one_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("tests/sub")).unwrap();
+        std::fs::write(root.join("tests/sub/test_calc.py"), "").unwrap();
+        std::fs::write(root.join("test_top.py"), "").unwrap();
+        let with_s = labelled_plan(
+            "python3 -m unittest",
+            "python3",
+            &["-m", "unittest", "discover", "-f", "-s", "tests"],
+            root,
+        );
+        let one = with_s.single_test_plan("sub.test_calc.T.test_neg").unwrap();
+        assert_eq!(
+            plan_args(&one),
+            [
+                "-m",
+                "unittest",
+                "discover",
+                "-f",
+                "-s",
+                "tests/sub",
+                "-t",
+                "tests",
+                "-p",
+                "test_calc.py",
+                "-k",
+                "*sub.test_calc.T.test_neg"
+            ]
+        );
+        let without_s = labelled_plan(
+            "python3 -m unittest",
+            "python3",
+            &["-m", "unittest", "discover", "-f"],
+            root,
+        );
+        assert_eq!(
+            plan_args(&without_s.single_test_plan("test_top.T.test_a").unwrap()),
+            [
+                "-m",
+                "unittest",
+                "discover",
+                "-f",
+                "-s",
+                ".",
+                "-t",
+                ".",
+                "-p",
+                "test_top.py",
+                "-k",
+                "*test_top.T.test_a"
+            ]
+        );
+        // The module must be a file there; anything else goes to the whole command.
+        assert!(
+            with_s
+                .single_test_plan("sub.test_gone.T.test_neg")
+                .is_none()
+        );
+        assert!(
+            with_s
+                .single_test_plan("unittest.loader._FailedTest.test_calc")
+                .is_none()
+        );
+        assert!(with_s.single_test_plan("T.test_neg").is_none());
+        assert!(
+            with_s
+                .single_test_plan("sub.test_calc.T.test_neg (x=1)")
+                .is_none()
+        );
+        let not_discover = labelled_plan(
+            "python3 -m unittest",
+            "python3",
+            &["-m", "unittest", "tests.sub.test_calc"],
+            root,
+        );
+        assert!(
+            not_discover
+                .single_test_plan("sub.test_calc.T.test_neg")
+                .is_none()
+        );
+        let mut custom = with_s.clone();
+        if let ExecPlan::Shell { is_custom_cmd, .. } = &mut custom {
+            *is_custom_cmd = true;
+        }
+        assert!(
+            custom
+                .single_test_plan("sub.test_calc.T.test_neg")
+                .is_none()
+        );
+    }
+
     #[test]
     fn single_test_plans_exist_only_where_one_test_can_be_selected() {
         // pytest: the matched test files are replaced by the one node id.
@@ -4325,6 +4917,64 @@ mod tests {
             assert_eq!(outcomes[1].status, MutantStatus::Killed);
             assert_eq!(outcomes[1].confirmed, None);
             assert_eq!(runs(&tmp.path().join("runs")), ["|", "1|", "2|", "3|", "|"]);
+        }
+
+        /// A stand-in for a local `vitest` binary: logs `mutant|args` and fails `negative`
+        /// for mutant 1 only. Mutant 2's kill came from a collision in the parallel run.
+        fn fake_vitest(dir: &Path) -> ExecPlan {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = dir.join("vitest");
+            std::fs::write(
+                &bin,
+                format!(
+                    "#!/bin/sh\necho \"$__BC_M|$*\" >> '{}'\nif [ \"$__BC_M\" = 1 ]; then echo ' FAIL  tests/calc.test.js > clamp > negative'; echo 'AssertionError: expected 5 to be 0'; exit 1; fi\n",
+                    dir.join("runs").display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ExecPlan::Shell {
+                label: "vitest related (1 file(s))".into(),
+                program: bin.to_string_lossy().into(),
+                args: ["related", "src/calc.js", "--run", "--passWithNoTests"]
+                    .map(String::from)
+                    .to_vec(),
+                cwd: dir.to_path_buf(),
+                extra_env: Vec::new(),
+                is_custom_cmd: false,
+                allow_zero_test_fast_path: false,
+            }
+        }
+
+        #[test]
+        fn vitest_kills_are_rechecked_by_running_the_failing_test_alone() {
+            let tmp = tempfile::tempdir().unwrap();
+            let plan = fake_vitest(tmp.path());
+            let out = " FAIL  tests/calc.test.js > clamp > negative\n";
+            let mut outcomes = vec![parallel_kill(1, "boom"), parallel_kill(2, "boom")];
+            for o in &mut outcomes {
+                record_failure(o, out);
+            }
+            assert_eq!(confirm(&plan, &mut outcomes), [1]);
+            assert_eq!(outcomes[0].confirmed, Some(true));
+            assert_eq!(
+                outcomes[0].failed_test_file.as_deref(),
+                Some("tests/calc.test.js")
+            );
+            assert_eq!(outcomes[1].status, MutantStatus::Survived);
+            assert_eq!(outcomes[1].failed_test_file, None);
+            let one = "run tests/calc.test.js -t ^clamp (?:> )?negative$";
+            // Mutant 2 passed alone, so the whole command decided it.
+            assert_eq!(
+                runs(&tmp.path().join("runs")),
+                [
+                    format!("|{one}"),
+                    format!("1|{one}"),
+                    format!("2|{one}"),
+                    "|related src/calc.js --run --passWithNoTests".to_string(),
+                    "2|related src/calc.js --run --passWithNoTests".to_string(),
+                ]
+            );
         }
 
         fn killed_by_test_x(id: usize) -> MutantOutcome {
