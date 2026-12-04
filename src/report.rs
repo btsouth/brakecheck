@@ -644,6 +644,17 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
                 "{} Score {score:.1}% meets gate {min:.1}%.",
                 c_green_bold("PASS", color)
             ),
+            // The score clears the bar but rests on too few mutants (see `RunReport::build`).
+            (false, Some(score))
+                if score >= min && report.unviable + report.not_run.len() > report.tested =>
+            {
+                format!(
+                    "{} Gate failed (score {score:.1}% rests on {} of {} mutants; the rest got no verdict).",
+                    c_red_bold("FAIL", color),
+                    report.tested,
+                    report.tested + report.unviable + report.not_run.len()
+                )
+            }
             (false, Some(score)) => format!(
                 "{} Gate failed (score {score:.1}%, threshold {min:.1}%).",
                 c_red_bold("FAIL", color)
@@ -2064,6 +2075,13 @@ mod tests {
             [
                 "2 of 6 candidate mutants were quarantined as unviable and 3 were not run; score only reflects 1 tested mutant."
             ]
+        );
+        let text = render_terminal(&r, false, false);
+        assert!(
+            text.contains(
+                "FAIL Gate failed (score 100.0% rests on 1 of 6 mutants; the rest got no verdict)."
+            ),
+            "{text}"
         );
         assert!(build(rows, false, None, None).gate_passed, "no gate set");
 
