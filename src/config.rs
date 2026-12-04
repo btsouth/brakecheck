@@ -407,6 +407,7 @@ fn collect_source_files_under_dir(
         repo_canon: &Path,
         ignore_globs: &[String],
         no_default_ignore: bool,
+        named_dir_is_benchmarks: bool,
         out: &mut BTreeSet<String>,
     ) {
         let Ok(rd) = std::fs::read_dir(cur) else {
@@ -434,7 +435,14 @@ fn collect_source_files_under_dir(
                 ) {
                     continue;
                 }
-                walk(&p, repo_canon, ignore_globs, no_default_ignore, out);
+                walk(
+                    &p,
+                    repo_canon,
+                    ignore_globs,
+                    no_default_ignore,
+                    named_dir_is_benchmarks,
+                    out,
+                );
             } else if p.is_file()
                 && let Ok(canon) = std::fs::canonicalize(&p)
                 && let Ok(rel_p) = canon.strip_prefix(repo_canon)
@@ -448,14 +456,31 @@ fn collect_source_files_under_dir(
                 if ignore_globs.iter().any(|g| crate::glob_matches(g, &rel)) {
                     continue;
                 }
-                if !no_default_ignore && crate::is_default_ignored_path(&rel) {
+                if !no_default_ignore
+                    && crate::is_default_ignored_in_dir(&rel, named_dir_is_benchmarks)
+                {
                     continue;
                 }
                 out.insert(rel);
             }
         }
     }
-    walk(dir, repo_canon, ignore_globs, no_default_ignore, out);
+    let named_dir_is_benchmarks = std::fs::canonicalize(dir)
+        .ok()
+        .and_then(|c| {
+            c.strip_prefix(repo_canon)
+                .ok()
+                .map(|r| crate::is_benchmark_dir(&r.to_string_lossy()))
+        })
+        .unwrap_or(false);
+    walk(
+        dir,
+        repo_canon,
+        ignore_globs,
+        no_default_ignore,
+        named_dir_is_benchmarks,
+        out,
+    );
     Ok(())
 }
 

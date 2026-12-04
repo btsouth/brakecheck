@@ -62,7 +62,10 @@ const DEFAULT_IGNORE_GLOBS: &[&str] = &[
 /// default ignores above (and kept with them by `--files` and `--no-default-ignore`), but counted
 /// apart so the summary can say how many there were.
 const BENCHMARK_GLOBS: &[&str] = &[
-    "**/benches/**",
+    // `benches/` is Cargo's folder name. At the top level it has always been ignored whatever it
+    // holds; deeper down only Rust files count, since `src/benches/` can be product code elsewhere.
+    "benches/**",
+    "**/benches/**/*.rs",
     "**/*.bench.{ts,tsx,js,jsx,mjs}",
     "**/bench_*.py",
     "**/*_bench.py",
@@ -163,15 +166,26 @@ fn is_ignored(rel_path: &str, ignore_globs: &[String]) -> bool {
     ignore_globs.iter().any(|pat| glob_matches(pat, rel_path))
 }
 
-pub fn is_default_ignored_path(rel_path: &str) -> bool {
-    is_default_ignored(rel_path)
+/// Default ignores for the `--files <dir>` walk. A folder the user named that is itself a
+/// benchmark folder is taken at their word: the benchmark patterns do not apply inside it.
+pub fn is_default_ignored_in_dir(rel_path: &str, named_dir_is_benchmarks: bool) -> bool {
+    is_on_default_ignore_list(rel_path)
+        || (!named_dir_is_benchmarks && is_benchmark_file(rel_path))
 }
 
-fn is_default_ignored(rel_path: &str) -> bool {
+/// True when a repo-relative folder is, or sits inside, a `benches` folder.
+pub fn is_benchmark_dir(rel_dir: &str) -> bool {
+    rel_dir.replace('\\', "/").split('/').any(|seg| seg == "benches")
+}
+
+fn is_on_default_ignore_list(rel_path: &str) -> bool {
     DEFAULT_IGNORE_GLOBS
         .iter()
         .any(|pat| glob_matches(pat, rel_path))
-        || is_benchmark_file(rel_path)
+}
+
+fn is_default_ignored(rel_path: &str) -> bool {
+    is_on_default_ignore_list(rel_path) || is_benchmark_file(rel_path)
 }
 
 fn is_benchmark_file(rel_path: &str) -> bool {
@@ -1486,8 +1500,21 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             // Skip default-excluded non-production files (config files, conftest.py, build.rs, benches,
             // examples, migrations, scripts, generated files) unless explicitly passed via `--files` or `--no-default-ignore`.
             if !explicit_files_mode && !opts.no_default_ignore && is_default_ignored(rel_path) {
-                if in_scope && is_benchmark_file(rel_path) {
-                    benchmark_files_skipped += 1;
+                if is_benchmark_file(rel_path) {
+                    if in_scope {
+                        benchmark_files_skipped += 1;
+                    }
+                    // A file that only the benchmark patterns skip is not mutated, but its inline
+                    // Rust tests are still audited, as they were before those patterns existed.
+                    if lang_id == LanguageId::Rust
+                        && !opts.no_hollow
+                        && !is_on_default_ignore_list(rel_path)
+                        && let Ok(mut inline_res) =
+                            lang::audit_hollow_tests_detailed(rel_path, lang_id, &src, lines, false)
+                    {
+                        tests_audited += inline_res.tests_scanned;
+                        hollow_findings.append(&mut inline_res.findings);
+                    }
                 }
                 continue;
             }
@@ -2100,9 +2127,29 @@ mod tests {
             "pkg/workbench_ui.py",
             "src/benches.rs",
             "crates/core/src/bench.rs",
+            // Below the top level a `benches` folder is only Cargo's when it holds Rust.
+            "src/benches/seating.ts",
+            "app/benches/park.py",
+            "internal/benches/load.go",
         ] {
             assert!(!is_benchmark_file(source), "{source}");
+            assert!(!is_default_ignored(source), "{source}");
         }
+        // `--files <dir>`: a named benchmark folder is taken at the user's word, anything else
+        // keeps skipping benchmark files inside it.
+        assert!(super::is_benchmark_dir("crates/core/benches"));
+        assert!(super::is_benchmark_dir("crates/core/benches/inner"));
+        assert!(!super::is_benchmark_dir("crates/core/src"));
+        assert!(!super::is_default_ignored_in_dir(
+            "crates/core/benches/speed.rs",
+            true
+        ));
+        assert!(super::is_default_ignored_in_dir(
+            "crates/core/benches/speed.rs",
+            false
+        ));
+        // The older default ignores still apply inside a named benchmark folder.
+        assert!(super::is_default_ignored_in_dir("benches/speed.rs", true));
     }
 
     #[test]

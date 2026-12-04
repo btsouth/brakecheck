@@ -5627,7 +5627,8 @@ fn missing_python_module_points_to_the_python_setting() {
         "{stderr}"
     );
     assert!(stderr.contains(hint), "{stderr}");
-    if stderr.contains("(pytest") {
+    // The runner label reads `(python3 -m pytest ...)` when pytest is installed, as it is in CI.
+    if stderr.contains("-m pytest") {
         assert!(
             stderr.contains(
                 "first failure: tests/test_app.py: ModuleNotFoundError: No module named 'not_installed_pkg_bc'"
@@ -5748,6 +5749,8 @@ fn file_walk_outside_git_skips_tox_and_site_packages() {
     for dir in [
         "",
         ".tox/py312/lib/python3.12/site-packages/dep/",
+        // Not under site-packages, so only the `.tox` skip keeps it out.
+        ".tox/py312/tmp/proj/",
         "env/lib/python3.12/site-packages/dep/",
     ] {
         std::fs::create_dir_all(root.join(dir).join("tests")).unwrap();

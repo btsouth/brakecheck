@@ -2575,9 +2575,6 @@ pub fn parse_failure_details(output: &str) -> (Option<String>, Option<String>) {
     (test, line)
 }
 
-/// Split the rest of a pytest summary line (`path::test[param] - message`) into id and message.
-/// The id ends at the first ` - ` outside its `[...]`: a parametrized id can hold ` - ` itself,
-/// and so can the message.
 /// pytest stops before any test runs when a test file cannot be imported. The file is named in a
 /// `____ ERROR collecting tests/test_app.py ____` header and the error follows as `E   ...`.
 /// Used only for a failing baseline, where `parse_failure_details` found no test.
@@ -2599,6 +2596,9 @@ fn pytest_collection_error(output: &str) -> (Option<String>, Option<String>) {
     (None, None)
 }
 
+/// Split the rest of a pytest summary line (`path::test[param] - message`) into id and message.
+/// The id ends at the first ` - ` outside its `[...]`: a parametrized id can hold ` - ` itself,
+/// and so can the message.
 fn split_pytest_summary(rest: &str) -> (&str, &str) {
     let mut depth = 0usize;
     for (at, c) in rest.char_indices() {
@@ -3288,7 +3288,7 @@ pub fn run_mutants(
             )?;
             if !ignored_files.is_empty() {
                 eprintln!(
-                    "brakecheck: warning: --cmd still passed with the changed files made unparseable; their mutants are reported as not covered and are not run"
+                    "brakecheck: warning: --cmd still passed with the changed files made unparseable; their mutants are not run and are reported as not run"
                 );
             }
         }

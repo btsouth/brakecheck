@@ -193,7 +193,8 @@ pub struct MutantOutcome {
     #[serde(default)]
     pub covered: Option<bool>,
     /// Test file in the same package whose name matches this source file by convention, if one
-    /// exists. Filled for survivors only; `null` on every other entry.
+    /// exists. Filled for survivors; on a kill it is the file of `failed_test` when that id names
+    /// one. `null` otherwise.
     #[serde(default)]
     pub nearest_test: Option<String>,
     /// The test that failed with this mutant active, as the runner printed it.
