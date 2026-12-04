@@ -2,6 +2,13 @@
 
 All notable changes to `brakecheck` are documented here.
 
+## [0.7.1] - 2026-12-04
+
+### Output fixes
+- **The "not run" heading gave the wrong reason.** In 0.7.0 the terminal and Markdown reports said the test command had passed with the files made unparseable for every mutant that was not run. For a changed file under `node_modules`, `.venv` or `venv` that was not the reason. The heading now points at the warnings, which say why.
+- **A cached run shows the workers that produced it.** It used to print the worker count of the new invocation, so an in place run that used 1 worker read as several once it came from the cache. Results cached by 0.7.0 keep the old count until they are run again.
+- **"1 candidate"** where the summary said "1 candidates".
+
 ## [0.7.0] - 2026-12-04
 
 ### More kills that were not real
