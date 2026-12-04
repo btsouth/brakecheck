@@ -14,10 +14,17 @@ Mutant keys, verdicts, `killed_mutants`, `hollow_findings` and exit codes are un
 - **`--fail-under` fails when nothing was tested.** Before, a run where every mutant was not run scored 0.0% and `--fail-under 0` passed it.
 - **`--fail-under` fails when unviable and not run mutants together outnumber the tested ones**, whatever the score. This was already the rule for unviable mutants alone. For example 1 killed, 2 unviable and 3 not run used to pass `--fail-under 20` and now fails, with a warning that names both counts.
 
+Smaller things a script may notice:
+
+- `not_run` and `not_run_count` are always present (empty and 0 when every mutant ran).
+- The `runner` text uses plain plurals (`vitest related (1 file)`), and `diff_range` for `--files` reads `N explicit files`.
+- The warning for a run with more unviable and not run mutants than tested ones has new wording.
+- Markdown: a dry run has the badge `DRY-RUN`, and the summary line says `N hollow/tampering issues` without `(s)`.
+
 The GitHub Action's inline review comments read `survivors`, so they no longer comment on dry run candidates or on mutants that were not run. SARIF and `--github-annotations` output had the same rows and drop them too.
 
 ### Smaller fixes
-- **`-o` after a failed run.** When the run fails after its options were accepted (for example a failing baseline, exit 2), brakecheck now removes the report an earlier run left at the `-o` path and says so on stderr, so a script that ignores the exit code cannot read stale results. A directory or symlink at that path is left alone, and a usage or config error does not touch it.
+- **`-o` after a failed run.** When the run fails after its options were accepted (for example a failing baseline, exit 2), brakecheck now removes the report an earlier run left at the `-o` path and says so on stderr, so a script that ignores the exit code cannot read stale results. A directory or symlink at that path is left alone. So is the file when the run never got as far as running tests: a usage or config error, a bad range, an `--only` key that matches nothing, or a lock held by another run. Whatever regular file is at the `-o` path is removed, as a passing run would have overwritten it.
 - **Text reports for runs with no score.** The terminal, Markdown and gate lines say that nothing was tested instead of showing `0.0%` or `100%`. A dry run in Markdown says it was a dry run and lists the planned mutants, with no killed or survived line.
 - **A pytest collection error shows the error.** The first failure line of a failing baseline gave the temp copy's `File "/tmp/..."` line for a syntax error. It now gives the error itself with a repo path, such as `SyntaxError: '(' was never closed (tests/test_core.py:4)`.
 - **`--files benches`** on a top level `benches/` folder said it had 0 supported source files. It now says the folder's source files are skipped by the default ignore list and points to `--no-default-ignore`.

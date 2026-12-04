@@ -1780,6 +1780,15 @@ fn worker_plans_on_copies(
     Ok(plans)
 }
 
+static TESTS_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `run_pipeline` got as far as running tests in this process. When it then returns an
+/// error, the run itself failed (a failing baseline, a suite that broke itself); an error before
+/// that is a bad range, a bad `--only` key, a held lock or the like.
+pub fn tests_were_started() -> bool {
+    TESTS_STARTED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
     let t0 = Instant::now();
     schemata::recover_before_run(&opts.repo_dir)?;
@@ -2171,6 +2180,8 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         }
     }
 
+    // From here on tests run. An error before this point is about the options or the repo.
+    TESTS_STARTED.store(true, std::sync::atomic::Ordering::SeqCst);
     let groups = runner::partition_mutant_groups(&work_dir, &selected, &opts.cmds);
     let mut all_outcomes = not_run_outcomes;
     let mut runner_labels = Vec::new();

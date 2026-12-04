@@ -150,6 +150,8 @@ impl RunReport {
                 .map(|mut o| {
                     o.hint = NOT_RUN_HINT.to_string();
                     o.covered = None;
+                    // Not a test gap, so no test to point at.
+                    o.nearest_test = None;
                     o
                 })
                 .collect::<Vec<_>>();
@@ -195,8 +197,10 @@ impl RunReport {
         } else {
             match (fail_under, score_pct) {
                 (Some(min), Some(score)) => score >= min,
-                // No candidates at all: nothing to hold to the bar.
-                _ => true,
+                // No candidates at all: nothing to hold to the bar. 0.7.1 scored this 100.0
+                // and compared it, so a bar above 100 (or NaN) still fails.
+                (Some(min), None) => 100.0 >= min,
+                (None, _) => true,
             }
         };
         let hollow_ok = if fail_on_hollow {
@@ -1844,9 +1848,12 @@ mod tests {
             o.covered = Some(false);
             o.ran = Some(false);
             o.hint = "Add a test exercising the guard at calc.py:2 so removing it fails.".into();
+            o.nearest_test = Some("tests/test_calc.py".into());
             o
         };
         let r = build(vec![not_run(1), not_run(2), not_run(3)], false, None, None);
+        assert!(r.not_run.iter().all(|o| o.nearest_test.is_none()));
+        assert!(!render_terminal(&r, false, false).contains("tests/test_calc.py"));
         assert_eq!(
             (r.tested, r.survived_count, r.killed, r.uncovered_count),
             (0, 0, 0, 0)
@@ -2001,9 +2008,14 @@ mod tests {
             None,
         );
         assert!(render_terminal(&r, false, false).contains("WARN All 2 candidate mutants failed"));
-        assert!(render_markdown(&r).contains("All **2 candidate mutants** failed"));
+        let md = render_markdown(&r);
+        assert!(md.contains("All **2 candidate mutants** failed"), "{md}");
         assert!(!md.contains("0.0%") && !md.contains("█"), "{md}");
 
+        // No candidates: 0.7.1 scored this 100.0, so every bar up to 100 passes and no other.
+        assert!(build(Vec::new(), false, Some(100.0), None).gate_passed);
+        assert!(!build(Vec::new(), false, Some(100.1), None).gate_passed);
+        assert!(!build(Vec::new(), false, Some(f64::NAN), None).gate_passed);
         let r = build(Vec::new(), false, Some(80.0), None);
         assert_eq!(r.score_pct, None, "nothing to test");
         assert!(r.gate_passed, "no candidates passes the gate");
@@ -2120,6 +2132,21 @@ mod tests {
             r.warnings,
             ["3 of 5 candidate mutants were not run; score only reflects 2 tested mutants."]
         );
+
+        // Not-run mutants are not survivors: 1 killed, 1 survived, 1 not run is 50%, where
+        // 0.7.1 counted 1 of 3 and failed a 40% gate.
+        let r = build(
+            vec![
+                outcome(1, MutantStatus::Killed),
+                outcome(2, MutantStatus::Survived),
+                not_run_outcome(3),
+            ],
+            false,
+            Some(40.0),
+            None,
+        );
+        assert_eq!(r.score_pct, Some(50.0));
+        assert!(r.gate_passed);
 
         // As many unjudged as tested: the score decides.
         let both = |fail_under| {

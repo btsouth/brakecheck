@@ -7128,6 +7128,32 @@ fn a_failed_run_removes_the_stale_report_at_the_output_path() {
     assert_eq!(out.status.code(), Some(2));
     assert!(report.exists(), "{}", String::from_utf8_lossy(&out.stderr));
 
+    // So do a bad range and an `--only` key that matches nothing, which are found later.
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    for args in [
+        vec!["nosuchref..HEAD"],
+        vec!["--files", "app.py", "--only", "zzzzzzzz"],
+    ] {
+        let out = brakecheck_cmd()
+            .unwrap()
+            .arg("-C")
+            .arg(root)
+            .args(&args)
+            .args(["--no-cache", "--cmd", &cmd, "--format", "json", "-o"])
+            .arg(&report)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(report.exists(), "{args:?}: {stderr}");
+        assert!(
+            !stderr.contains("brakecheck: removed"),
+            "{args:?}: {stderr}"
+        );
+    }
+
     let out = run("app.py", &report);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "{stderr}");

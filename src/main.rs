@@ -190,8 +190,12 @@ fn run() -> Result<ExitCode> {
     let report = match brakecheck::run_pipeline(&opts) {
         Ok(report) => report,
         Err(err) => {
-            // A report left at `-o` by an earlier run would read as this run's result.
-            if let Some(ref out_path) = opts.output_path {
+            // A report left at `-o` by an earlier run would read as this run's result. Only
+            // when this run got as far as running tests: a bad range or `--only` key, or a
+            // lock held by another run, leaves the file alone.
+            if brakecheck::tests_were_started()
+                && let Some(ref out_path) = opts.output_path
+            {
                 remove_stale_report(out_path);
             }
             return Err(err);
