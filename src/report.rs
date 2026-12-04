@@ -113,6 +113,15 @@ impl RunReport {
         let killed_mutants: Vec<MutantOutcome> = rest
             .into_iter()
             .filter(|o| matches!(o.status, MutantStatus::Killed | MutantStatus::Timeout))
+            .map(|mut o| {
+                // The hint is written for a survivor ("... kept tests green"); a kill gets a plain
+                // description of the mutation instead.
+                o.hint = describe_mutation(&o);
+                if o.nearest_test.is_none() {
+                    o.nearest_test = o.failed_test.as_deref().and_then(test_file_of);
+                }
+                o
+            })
             .collect();
         let survived_count = survivors.len();
         let uncovered_count = survivors
@@ -197,6 +206,34 @@ impl RunReport {
             hollow_findings,
         }
     }
+}
+
+/// What a mutant changed, without a verdict: `call-delete at a.go:4: `save(x)` -> `/* call deleted */`.`
+fn describe_mutation(o: &MutantOutcome) -> String {
+    format!(
+        "{} at {}:{}: `{}` -> `{}`.",
+        o.kind.as_str(),
+        o.file,
+        o.line,
+        o.original,
+        o.replacement
+    )
+}
+
+/// The test file named in a runner's failed-test id, when the id carries one: pytest
+/// `tests/test_a.py::test_x`, Vitest `src/a.test.ts > suite > name`, or a Jest `FAIL` line that
+/// names only the file. Go test names, Rust test paths and unittest ids carry no file.
+fn test_file_of(failed_test: &str) -> Option<String> {
+    let t = failed_test.trim();
+    let candidate = match t.split_once("::") {
+        Some((file, _)) => file,
+        None => t.split_once(" > ").map_or(t, |(file, _)| file),
+    }
+    .trim();
+    let looks_like_file = !candidate.is_empty()
+        && !candidate.contains(char::is_whitespace)
+        && crate::mutant::LanguageId::from_path(candidate).is_some();
+    looks_like_file.then(|| candidate.to_string())
 }
 
 /// Severity labels are three or four letters (`MED`, `HIGH`); pad them so rows line up.
@@ -1270,6 +1307,67 @@ mod tests {
                 assert!(!m.hint.contains('\u{2014}'), "{path}: {}", m.hint);
             }
         }
+    }
+
+    #[test]
+    fn kill_rows_describe_the_mutation_and_name_the_failing_test_file() {
+        let survivor_hint = "Add a test exercising the guard at calc.py:2 so removing it fails.";
+        let with = |failed: Option<&str>| {
+            let mut o = outcome(2, MutantStatus::Killed);
+            o.hint = survivor_hint.into();
+            o.failed_test = failed.map(str::to_string);
+            o
+        };
+        let mut timed_out = with(Some("tests/test_calc.py::test_neg"));
+        timed_out.status = MutantStatus::Timeout;
+        let mut survivor = outcome(9, MutantStatus::Survived);
+        survivor.hint = survivor_hint.into();
+        let r = build(
+            vec![
+                with(Some("tests/test_calc.py::TestCalc::test_neg")),
+                with(Some("src/calc.test.ts > clamp > keeps zero")),
+                with(Some("src/calc.test.js")),
+                with(Some("TestClamp/negative")),
+                with(Some("tests::clamps_negative")),
+                with(Some("tests.test_calc.TestCalc.test_neg")),
+                with(Some("clamp > keeps zero")),
+                with(None),
+                timed_out,
+                survivor,
+            ],
+            false,
+            None,
+            None,
+        );
+        let nearest: Vec<Option<&str>> = r
+            .killed_mutants
+            .iter()
+            .map(|k| k.nearest_test.as_deref())
+            .collect();
+        assert_eq!(
+            nearest,
+            [
+                Some("tests/test_calc.py"),
+                Some("src/calc.test.ts"),
+                Some("src/calc.test.js"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("tests/test_calc.py"),
+            ]
+        );
+        for k in &r.killed_mutants {
+            assert_eq!(
+                k.hint,
+                "guard-delete at calc.py:2: `if x < 0: return -1` -> `# guard deleted`."
+            );
+        }
+        // Survivors keep the hint that tells what test to add.
+        assert_eq!(r.survivors[0].hint, survivor_hint);
+        let v = serde_json::to_value(&r).unwrap();
+        assert!(v["killed_mutants"][0]["hint"].is_string(), "{v}");
     }
 
     #[test]
