@@ -166,8 +166,9 @@ impl RunReport {
         let tested = effective_killed + survived_count;
         // Unviable and not-run mutants got no verdict. When they outnumber the tested ones (or
         // nothing was tested at all) the score says too little, so `--fail-under` fails.
+        // A dry run has neither (no tests ran, so nothing was quarantined or ruled out).
         let unjudged = unviable + not_run_count;
-        let too_few_tested = !dry_run && unjudged > 0 && unjudged > tested;
+        let too_few_tested = unjudged > tested;
 
         if too_few_tested && tested > 0 {
             let total = tested + unjudged;
@@ -1997,6 +1998,10 @@ mod tests {
         assert!(r.gate_passed, "no candidates passes the gate");
         let text = render_terminal(&r, false, false);
         assert!(text.contains("No executable logic changes found"), "{text}");
+        assert!(
+            text.contains("score  N/A (no executable logic mutations tested)"),
+            "{text}"
+        );
         let mut r = r;
         r.hollow_findings.push(HollowFinding {
             file: "tests/test_calc.py".into(),

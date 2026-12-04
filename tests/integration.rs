@@ -7181,6 +7181,14 @@ fn a_named_folder_skipped_by_the_default_ignore_list_says_so() {
     )
     .unwrap();
     std::fs::write(root.join("docs/notes.md"), "notes\n").unwrap();
+    std::fs::create_dir_all(root.join("examples")).unwrap();
+    for name in ["a.py", "b.py"] {
+        std::fs::write(
+            root.join("examples").join(name),
+            "def f(x):\n    if x < 0:\n        return 0\n    return x\n",
+        )
+        .unwrap();
+    }
     let run = |files: &str| {
         let out = brakecheck_cmd()
             .unwrap()
@@ -7199,6 +7207,14 @@ fn a_named_folder_skipped_by_the_default_ignore_list_says_so() {
     assert!(
         stderr.contains(
             "directory 'benches' has 1 source file, but the default ignore list skips it; pass --no-default-ignore to include it"
+        ),
+        "{stderr}"
+    );
+    let (code, stderr) = run("examples");
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains(
+            "directory 'examples' has 2 source files, but the default ignore list skips them; pass --no-default-ignore to include them"
         ),
         "{stderr}"
     );

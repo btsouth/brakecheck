@@ -5779,6 +5779,14 @@ E   ModuleNotFoundError: No module named 'other'
     }
 
     #[test]
+    fn runner_labels_count_files_in_plain_words() {
+        assert_eq!(files_label(1), "1 file");
+        assert_eq!(files_label(2), "2 files");
+        assert_eq!(matched_files_label(1), "1 matched file");
+        assert_eq!(matched_files_label(3), "3 matched files");
+    }
+
+    #[test]
     fn a_baseline_that_failed_silently_says_so() {
         let plan = labelled_plan("go test", "go", &["test"], Path::new("."));
         let msg = baseline_failure(&plan, MutantStatus::Killed, "", 120, "").to_string();
@@ -5829,6 +5837,12 @@ E   SyntaxError: '(' was never closed
         assert_eq!(
             pytest_collection_error(other).1.as_deref(),
             Some("SyntaxError: '(' was never closed")
+        );
+        // With `rootdir:` another file under the copy gets its repo path too.
+        let rooted = format!("rootdir: /tmp/.tmpAb12/work\n{other}");
+        assert_eq!(
+            pytest_collection_error(&rooted).1.as_deref(),
+            Some("SyntaxError: '(' was never closed (src/core.py:9)")
         );
         let own = other.replace("src/core.py", "tests/test_core.py");
         assert_eq!(
