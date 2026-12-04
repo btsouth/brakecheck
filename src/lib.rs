@@ -1573,6 +1573,13 @@ fn clean_suite_after_search(
     Ok(None)
 }
 
+/// Drops repeats of the same warning, keeping the first of each in order. The clean checks before
+/// rechecks can give the same "failed once without a mutant" line once per kill.
+fn dedup_warnings(warnings: &mut Vec<String>) {
+    let mut seen = BTreeSet::new();
+    warnings.retain(|w| seen.insert(w.clone()));
+}
+
 /// Trees free for one step of the parallel search, each with its project root.
 struct SearchTrees {
     free: std::sync::Mutex<Vec<(PathBuf, PathBuf)>>,
@@ -2486,6 +2493,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
     }
 
     all_outcomes.sort_by_key(|o| (o.impact, o.id));
+    dedup_warnings(&mut all_warnings);
     let runner_label = if runner_labels.is_empty() {
         "none".to_string()
     } else {
@@ -2782,6 +2790,19 @@ mod tests {
         assert_eq!(plans.len(), 3);
         assert_eq!(tmps.len(), 2);
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn identical_warnings_appear_once_in_order() {
+        let mut w = vec![
+            "flaky once".to_string(),
+            "other".to_string(),
+            "flaky once".to_string(),
+            "other".to_string(),
+            "last".to_string(),
+        ];
+        super::dedup_warnings(&mut w);
+        assert_eq!(w, ["flaky once", "other", "last"]);
     }
 
     #[test]
