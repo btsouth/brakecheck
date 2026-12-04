@@ -84,6 +84,17 @@ brakecheck audit --format sarif -o brakecheck-audit.sarif
 brakecheck --all-tests
 ```
 
+## JSON report
+
+`--format json` (and the `verify_diff_tests` MCP tool) gives one object. The fields scripts read most:
+
+- `survivors`: mutants whose tests ran and stayed green, each with `key`, `file`, `line`, `kind`, `impact`, `covered`, `nearest_test` and `hint`. `survived_count` and `uncovered_count` count them.
+- `killed_mutants`: every killed or timed out mutant, with `failed_test` and `failure_line`.
+- `not_run`: mutants ruled out before any test ran (`status: "not_run"`, `ran: false`, `covered: null`); `warnings` say why. `not_run_count` counts them. They are not in `tested`.
+- `tested`, `killed`, `unviable`: counts. `score_pct` is `killed / tested` in percent, or `null` when nothing was tested (a dry run, no candidates, or every mutant unviable or not run).
+- `candidates`: on `--dry-run` only, the planned mutants with their keys. No tests run, so `survivors` and `not_run` are empty and the counts are 0.
+- `gate_passed`: matches the exit code (0 when true, 1 when false).
+
 ## Connect to coding agents (Claude Code Stop Hook + MCP + Skill)
 
 The fastest way to make coding agents prove their tests before saying "done":

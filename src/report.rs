@@ -26,8 +26,12 @@ pub struct RunReport {
     pub survived_count: usize,
     #[serde(default)]
     pub uncovered_count: usize,
-    /// `100.0` on `--dry-run`, where no tests ran (as in v0.5.0); check `dry_run` first.
-    pub score_pct: f64,
+    /// Mutants that were never run, listed under `not_run`. Not counted in `tested`.
+    #[serde(default)]
+    pub not_run_count: usize,
+    /// `killed / tested` in percent. `null` when nothing was tested: a dry run, no candidates,
+    /// or every mutant unviable or not run.
+    pub score_pct: Option<f64>,
     pub baseline_ms: u64,
     pub total_ms: u64,
     pub workers: usize,
@@ -40,11 +44,16 @@ pub struct RunReport {
     /// How the mutants were sampled; `null` only when `--only` picked them.
     #[serde(default)]
     pub selection: Option<SelectionSummary>,
-    /// Planned mutants on `--dry-run` (no verdicts). Absent on real runs. `survivors` still lists
-    /// the same mutants on dry-run for scripts written against v0.5.0.
+    /// Planned mutants on `--dry-run` (no verdicts). Absent on real runs. On a dry run
+    /// `survivors` and `not_run` are empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidates: Option<Vec<PlannedMutant>>,
+    /// Mutants whose tests ran and stayed green.
     pub survivors: Vec<MutantOutcome>,
+    /// Mutants that were ruled out before any test ran (`ran: false`); the run's warnings say
+    /// why. Serialized with `status: "not_run"`.
+    #[serde(default, with = "not_run_rows")]
+    pub not_run: Vec<MutantOutcome>,
     /// Every killed or timed-out mutant, with the test that failed and its first failure line,
     /// so a kill can be checked by hand and two runs can be compared.
     #[serde(default)]
@@ -112,7 +121,7 @@ impl RunReport {
             .iter()
             .filter(|o| o.status == MutantStatus::Timeout)
             .count();
-        let (survivors, rest): (Vec<MutantOutcome>, Vec<MutantOutcome>) = outcomes
+        let (survived, rest): (Vec<MutantOutcome>, Vec<MutantOutcome>) = outcomes
             .into_iter()
             .partition(|o| o.status == MutantStatus::Survived);
         let killed_mutants: Vec<MutantOutcome> = rest
@@ -128,7 +137,26 @@ impl RunReport {
                 o
             })
             .collect();
+
+        // A dry run ran no tests: its mutants are candidates only, never survivors.
+        let (candidates, survivors, not_run) = if dry_run {
+            let planned = survived.iter().map(PlannedMutant::from).collect::<Vec<_>>();
+            (Some(planned), Vec::new(), Vec::new())
+        } else {
+            let (not_run, survivors): (Vec<MutantOutcome>, Vec<MutantOutcome>) =
+                survived.into_iter().partition(|o| o.ran == Some(false));
+            let not_run = not_run
+                .into_iter()
+                .map(|mut o| {
+                    o.hint = NOT_RUN_HINT.to_string();
+                    o.covered = None;
+                    o
+                })
+                .collect::<Vec<_>>();
+            (None, survivors, not_run)
+        };
         let survived_count = survivors.len();
+        let not_run_count = not_run.len();
         let uncovered_count = survivors
             .iter()
             .filter(|s| s.covered == Some(false))
@@ -136,41 +164,39 @@ impl RunReport {
 
         let effective_killed = killed + timed_out;
         let tested = effective_killed + survived_count;
+        // Unviable and not-run mutants got no verdict. When they outnumber the tested ones (or
+        // nothing was tested at all) the score says too little, so `--fail-under` fails.
+        let unjudged = unviable + not_run_count;
+        let too_few_tested = !dry_run && unjudged > 0 && unjudged > tested;
 
-        let all_unviable = tested == 0 && unviable > 0 && !dry_run;
-        let majority_unviable = !dry_run && unviable > 0 && unviable > tested;
-
-        if majority_unviable && !all_unviable {
+        if too_few_tested && tested > 0 {
+            let total = tested + unjudged;
+            let detail = match (unviable, not_run_count) {
+                (u, 0) => format!("{u} of {total} candidate mutants were quarantined as unviable"),
+                (0, n) => format!("{n} of {total} candidate mutants were not run"),
+                (u, n) => format!(
+                    "{u} of {total} candidate mutants were quarantined as unviable and {n} were not run"
+                ),
+            };
             warnings.push(format!(
-                "{unviable} of {} candidate mutant(s) were quarantined as unviable; score only reflects {tested} viable mutant(s).",
-                unviable + tested
+                "{detail}; score only reflects {}.",
+                plural(tested, "tested mutant", "tested mutants")
             ));
         }
 
-        // Unviable (compile-error quarantined) mutants are excluded from the denominator,
-        // EXCEPT if EVERY mutant was quarantined (0 tested, >0 unviable), which reports 0.0%.
-        // If a majority of mutants are unviable, `--fail-under` also fails so quarantined runs
-        // cannot silently pass a gate.
-        let score_pct = if all_unviable {
-            0.0
-        } else if tested == 0 || dry_run {
-            100.0
-        } else {
-            ((effective_killed as f64 / tested as f64) * 1000.0).round() / 10.0
-        };
-        let candidates = dry_run.then(|| {
-            survivors
-                .iter()
-                .map(PlannedMutant::from)
-                .collect::<Vec<_>>()
-        });
+        let score_pct = (!dry_run && tested > 0)
+            .then(|| ((effective_killed as f64 / tested as f64) * 1000.0).round() / 10.0);
 
         let score_ok = if dry_run {
             true
-        } else if all_unviable || majority_unviable {
+        } else if too_few_tested {
             fail_under.is_none()
         } else {
-            fail_under.map(|min| score_pct >= min).unwrap_or(true)
+            match (fail_under, score_pct) {
+                (Some(min), Some(score)) => score >= min,
+                // No candidates at all: nothing to hold to the bar.
+                _ => true,
+            }
         };
         let hollow_ok = if fail_on_hollow {
             !hollow_findings
@@ -197,6 +223,7 @@ impl RunReport {
             unviable,
             survived_count,
             uncovered_count,
+            not_run_count,
             score_pct,
             baseline_ms,
             total_ms,
@@ -208,9 +235,45 @@ impl RunReport {
             selection,
             candidates,
             survivors,
+            not_run,
             killed_mutants,
             hollow_findings,
         }
+    }
+}
+
+/// The hint on a mutant that was not run: no test was judged, so there is no test to add.
+const NOT_RUN_HINT: &str =
+    "Not run, so no test was judged against this mutant. The warnings of this run say why.";
+
+/// `not_run` rows keep `MutantStatus::Survived` and `ran: Some(false)` in memory, as the runner
+/// and the cache produce them, and read `status: "not_run"` in JSON.
+mod not_run_rows {
+    use crate::mutant::MutantOutcome;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(rows: &[MutantOutcome], ser: S) -> Result<S::Ok, S::Error> {
+        let values = rows
+            .iter()
+            .map(|o| {
+                let mut v = serde_json::to_value(o).map_err(serde::ser::Error::custom)?;
+                v["status"] = serde_json::Value::from("not_run");
+                Ok(v)
+            })
+            .collect::<Result<Vec<_>, S::Error>>()?;
+        values.serialize(ser)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<MutantOutcome>, D::Error> {
+        Vec::<serde_json::Value>::deserialize(de)?
+            .into_iter()
+            .map(|mut v| {
+                if v["status"] == "not_run" {
+                    v["status"] = serde_json::Value::from("survived");
+                }
+                serde_json::from_value(v).map_err(serde::de::Error::custom)
+            })
+            .collect()
     }
 }
 
@@ -321,41 +384,43 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
     ));
     let bench_note = if report.benchmark_files_skipped > 0 {
         format!(
-            ", {} benchmark file(s) skipped",
-            report.benchmark_files_skipped
+            ", {} skipped",
+            plural(
+                report.benchmark_files_skipped,
+                "benchmark file",
+                "benchmark files"
+            )
         )
     } else {
         String::new()
     };
     out.push_str(&format!(
-        "  {}   {} source file(s), {} test file(s){bench_note}\n",
+        "  {}   {}, {}{bench_note}\n",
         c_dim("diff", color),
-        report.source_files,
-        report.test_files
+        plural(report.source_files, "source file", "source files"),
+        plural(report.test_files, "test file", "test files")
     ));
 
     if report.dry_run {
+        let planned: &[PlannedMutant] = report.candidates.as_deref().unwrap_or_default();
         out.push_str(&format!(
             "  {}    {} -> {} selected (dry-run: no files modified, no tests executed)\n",
             c_dim("ast", color),
             candidates_label(report.total_candidates),
-            report.survivors.len()
+            planned.len()
         ));
         push_sample_line(&mut out, report, color);
-        if !report.survivors.is_empty() {
+        if !planned.is_empty() {
             out.push_str(&format!(
                 "\n{}\n",
-                c_yellow_bold(
-                    &format!("PLANNED MUTANTS ({})", report.survivors.len()),
-                    color
-                )
+                c_yellow_bold(&format!("PLANNED MUTANTS ({})", planned.len()), color)
             ));
             let limit = if show_all {
-                report.survivors.len()
+                planned.len()
             } else {
-                20.min(report.survivors.len())
+                20.min(planned.len())
             };
-            for s in &report.survivors[..limit] {
+            for s in &planned[..limit] {
                 let sev = match s.impact {
                     Impact::Critical => c_red_bold(&pad_label(s.impact.label()), color),
                     Impact::High => c_yellow_bold(&pad_label(s.impact.label()), color),
@@ -381,7 +446,7 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
             }
         }
     } else {
-        let not_run = not_run_count(report);
+        let not_run = report.not_run.len();
         let not_run_note = if not_run > 0 {
             format!(", {not_run} not run")
         } else {
@@ -391,7 +456,7 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
             "  {}    {} -> {} tested{not_run_note} ({})\n",
             c_dim("ast", color),
             candidates_label(report.total_candidates),
-            report.tested - not_run,
+            report.tested,
             report.runner
         ));
         push_sample_line(&mut out, report, color);
@@ -401,83 +466,110 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
         } else {
             "workers"
         };
+        // When every mutant was quarantined no baseline was timed for the run, so there is no
+        // baseline time to show.
+        let baseline_note = if report.baseline_ms == 0 && report.tested == 0 && report.unviable > 0
+        {
+            String::new()
+        } else {
+            format!("baseline {}ms, ", report.baseline_ms)
+        };
         out.push_str(&format!(
-            "  {}   {:.2}s total (baseline {}ms, {} {worker_word}{cache_note})\n",
+            "  {}   {:.2}s total ({baseline_note}{} {worker_word}{cache_note})\n",
             c_dim("time", color),
             report.total_ms as f64 / 1000.0,
-            report.baseline_ms,
             report.workers
         ));
 
-        if report.tested == 0 && report.unviable > 0 {
-            out.push_str(&format!(
-                "  {}  {}\n",
-                c_dim("score", color),
-                c_red_bold(
-                    &format!(
-                        "0.0% (0 tested, {} unviable - all mutants quarantined)",
+        match report.score_pct {
+            None if report.unviable > 0 => {
+                let what = if not_run > 0 {
+                    format!("{} unviable{not_run_note}", report.unviable)
+                } else {
+                    format!("{} unviable - all mutants quarantined", report.unviable)
+                };
+                out.push_str(&format!(
+                    "  {}  {}\n",
+                    c_dim("score", color),
+                    c_red_bold(&format!("N/A (0 tested, {what})"), color)
+                ));
+                let quarantined = if not_run > 0 {
+                    format!(
+                        "{} quarantined as unviable and {not_run} not run",
+                        plural(report.unviable, "candidate mutant", "candidate mutants")
+                    )
+                } else if report.unviable == 1 {
+                    "The only candidate mutant failed instrumentation/baseline and was quarantined"
+                        .to_string()
+                } else {
+                    format!(
+                        "All {} candidate mutants failed instrumentation/baseline and were quarantined",
                         report.unviable
-                    ),
-                    color
-                )
-            ));
-            out.push_str(&format!(
-                "\n  {} All {} candidate mutant(s) failed instrumentation/baseline and were quarantined; no mutations were verified.\n",
-                c_yellow_bold("WARN", color),
-                report.unviable
-            ));
-        } else if report.tested == 0 {
-            out.push_str(&format!(
-                "  {}  {}\n",
-                c_dim("score", color),
-                c_dim("N/A (no executable logic mutations tested)", color)
-            ));
-        } else if report.tested == not_run && report.unviable == 0 {
-            out.push_str(&format!(
-                "  {}  {}\n",
-                c_dim("score", color),
-                c_red_bold(&format!("N/A (0 tested, {not_run} not run)"), color)
-            ));
-        } else {
-            let score_str = format!("{:.1}%", report.score_pct);
-            let score_colored = if report.score_pct >= 80.0 {
-                c_green_bold(&score_str, color)
-            } else if report.score_pct >= 50.0 {
-                c_yellow_bold(&score_str, color)
-            } else {
-                c_red_bold(&score_str, color)
-            };
-            let uncovered = report.uncovered_count - not_run;
-            let uncov_note = if uncovered > 0 {
-                format!(" ({uncovered} uncovered)")
-            } else {
-                String::new()
-            };
-            let unviable_note = if report.unviable > 0 {
-                format!(", {} unviable skipped", report.unviable)
-            } else {
-                String::new()
-            };
-            let accepted_note = if report.accepted_count > 0 {
-                format!(", {} accepted", report.accepted_count)
-            } else {
-                String::new()
-            };
-            out.push_str(&format!(
-                "  {}  {} ({}/{} killed, {} survived{uncov_note}{not_run_note}{unviable_note}{accepted_note})\n",
-                c_dim("score", color),
-                score_colored,
-                report.killed,
-                report.tested,
-                report.survived_count - not_run
-            ));
+                    )
+                };
+                out.push_str(&format!(
+                    "\n  {} {quarantined}; no mutations were verified.\n",
+                    c_yellow_bold("WARN", color),
+                ));
+            }
+            None if not_run > 0 => {
+                out.push_str(&format!(
+                    "  {}  {}\n",
+                    c_dim("score", color),
+                    c_red_bold(&format!("N/A (0 tested, {not_run} not run)"), color)
+                ));
+            }
+            None => {
+                out.push_str(&format!(
+                    "  {}  {}\n",
+                    c_dim("score", color),
+                    c_dim("N/A (no executable logic mutations tested)", color)
+                ));
+            }
+            Some(score) => {
+                let score_str = format!("{score:.1}%");
+                let score_colored = if score >= 80.0 {
+                    c_green_bold(&score_str, color)
+                } else if score >= 50.0 {
+                    c_yellow_bold(&score_str, color)
+                } else {
+                    c_red_bold(&score_str, color)
+                };
+                let uncov_note = if report.uncovered_count > 0 {
+                    format!(" ({} uncovered)", report.uncovered_count)
+                } else {
+                    String::new()
+                };
+                let unviable_note = if report.unviable > 0 {
+                    format!(", {} unviable skipped", report.unviable)
+                } else {
+                    String::new()
+                };
+                let accepted_note = if report.accepted_count > 0 {
+                    format!(", {} accepted", report.accepted_count)
+                } else {
+                    String::new()
+                };
+                out.push_str(&format!(
+                    "  {}  {} ({}/{} killed, {} survived{uncov_note}{not_run_note}{unviable_note}{accepted_note})\n",
+                    c_dim("score", color),
+                    score_colored,
+                    report.killed,
+                    report.tested,
+                    report.survived_count
+                ));
+            }
         }
 
         for w in &report.warnings {
             out.push_str(&format!("\n  {} {w}\n", c_yellow_bold("WARN", color)));
         }
 
-        if report.tested == 0 && report.unviable == 0 && report.hollow_findings.is_empty() {
+        if report.tested == 0
+            && report.unviable == 0
+            && not_run == 0
+            && report.hollow_findings.is_empty()
+        {
             out.push_str(&format!(
                 "\n  {} No executable logic changes found in diff.\n",
                 c_green_bold("OK", color)
@@ -485,11 +577,12 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
             return out;
         }
 
-        let (ran, skipped) = split_not_run(&report.survivors);
+        let survivors: Vec<&MutantOutcome> = report.survivors.iter().collect();
+        let skipped: Vec<&MutantOutcome> = report.not_run.iter().collect();
         push_survivor_rows(
             &mut out,
-            &ran,
-            &format!("SURVIVED ({})", ran.len()),
+            &survivors,
+            &format!("SURVIVED ({})", survivors.len()),
             "Tests stayed green even after breaking these lines:",
             "survivors",
             show_all,
@@ -519,7 +612,10 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
         out.push_str(&format!(
             "\n{}\n",
             c_red_bold(
-                &format!("TEST INTEGRITY ({} issue(s))", report.hollow_findings.len()),
+                &format!(
+                    "TEST INTEGRITY ({})",
+                    plural(report.hollow_findings.len(), "issue", "issues")
+                ),
                 color
             )
         ));
@@ -542,48 +638,52 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
     }
 
     if let Some(min) = report.fail_under {
-        if report.gate_passed {
-            out.push_str(&format!(
-                "\n{} Score {:.1}% meets gate {:.1}%.\n",
-                c_green_bold("PASS", color),
-                report.score_pct,
-                min
-            ));
-        } else {
-            out.push_str(&format!(
-                "\n{} Gate failed (score {:.1}%, threshold {:.1}%).\n",
-                c_red_bold("FAIL", color),
-                report.score_pct,
-                min
-            ));
-        }
+        let line = match (report.gate_passed, report.score_pct) {
+            (true, Some(score)) => format!(
+                "{} Score {score:.1}% meets gate {min:.1}%.",
+                c_green_bold("PASS", color)
+            ),
+            (false, Some(score)) => format!(
+                "{} Gate failed (score {score:.1}%, threshold {min:.1}%).",
+                c_red_bold("FAIL", color)
+            ),
+            (true, None) if report.dry_run => format!(
+                "{} Dry run: no tests ran, so the {min:.1}% gate was not checked.",
+                c_green_bold("PASS", color)
+            ),
+            (true, None) => format!(
+                "{} No mutants to test, so the {min:.1}% gate was not checked.",
+                c_green_bold("PASS", color)
+            ),
+            (false, None) if report.dry_run || report.unviable + report.not_run.len() == 0 => {
+                format!(
+                    "{} Gate failed (nothing was tested; a high severity test integrity finding failed it).",
+                    c_red_bold("FAIL", color)
+                )
+            }
+            (false, None) => format!(
+                "{} Gate failed (nothing was tested, threshold {min:.1}%).",
+                c_red_bold("FAIL", color)
+            ),
+        };
+        out.push_str(&format!("\n{line}\n"));
     }
 
     out
 }
 
-/// "1 candidate", "2 candidates".
-fn candidates_label(n: usize) -> String {
+/// "1 issue", "2 issues".
+fn plural(n: usize, one: &str, many: &str) -> String {
     if n == 1 {
-        "1 candidate".to_string()
+        format!("1 {one}")
     } else {
-        format!("{n} candidates")
+        format!("{n} {many}")
     }
 }
 
-/// Mutants that were never run (a wrong-tree `--cmd` check ruled them out, or their file is
-/// reached through a linked folder): listed as survivors in JSON, as in v0.6.0. The rows do not
-/// say which, so the headings point at the warnings and name no cause.
-fn split_not_run(survivors: &[MutantOutcome]) -> (Vec<&MutantOutcome>, Vec<&MutantOutcome>) {
-    survivors.iter().partition(|s| s.ran != Some(false))
-}
-
-fn not_run_count(report: &RunReport) -> usize {
-    report
-        .survivors
-        .iter()
-        .filter(|s| s.ran == Some(false))
-        .count()
+/// "1 candidate", "2 candidates".
+fn candidates_label(n: usize) -> String {
+    plural(n, "candidate", "candidates")
 }
 
 /// One block of survivor rows under a heading, at most 12 unless `--all`.
@@ -675,8 +775,51 @@ fn push_sample_line(out: &mut String, report: &RunReport, color: bool) {
     }
 }
 
-/// One Markdown table of survivor rows (15, the rest folded), under `heading`.
-fn push_markdown_rows(md: &mut String, rows: &[&MutantOutcome], heading: &str, more: &str) {
+/// One row of a Markdown mutant table.
+struct MdRow<'a> {
+    impact: Impact,
+    kind: &'a str,
+    coverage: &'a str,
+    file: &'a str,
+    line: usize,
+    original: &'a str,
+    replacement: &'a str,
+}
+
+impl<'a> MdRow<'a> {
+    fn outcome(s: &'a MutantOutcome) -> Self {
+        let coverage = match s.covered {
+            _ if s.ran == Some(false) => "not run",
+            Some(false) => "not covered",
+            Some(true) => "covered",
+            None => "-",
+        };
+        Self {
+            impact: s.impact,
+            kind: s.kind.as_str(),
+            coverage,
+            file: &s.file,
+            line: s.line,
+            original: &s.original,
+            replacement: &s.replacement,
+        }
+    }
+
+    fn planned(s: &'a PlannedMutant) -> Self {
+        Self {
+            impact: s.impact,
+            kind: s.kind.as_str(),
+            coverage: "-",
+            file: &s.file,
+            line: s.line,
+            original: &s.original,
+            replacement: &s.replacement,
+        }
+    }
+}
+
+/// One Markdown table of mutant rows (15, the rest folded), under `heading`.
+fn push_markdown_rows(md: &mut String, rows: &[MdRow], heading: &str, more: &str) {
     if !rows.is_empty() {
         md.push_str(&format!("{heading}\n\n"));
         md.push_str(
@@ -684,17 +827,11 @@ fn push_markdown_rows(md: &mut String, rows: &[&MutantOutcome], heading: &str, m
         );
         for s in rows.iter().take(15) {
             let orig = s.original.replace('|', "\\|").replace('`', "'");
-            let cov = match s.covered {
-                _ if s.ran == Some(false) => "not run",
-                Some(false) => "not covered",
-                Some(true) => "covered",
-                None => "-",
-            };
             md.push_str(&format!(
                 "| **{}** | `{}` | {} | `{}:{}` | `{}` |\n",
                 s.impact.label(),
-                s.kind.as_str(),
-                cov,
+                s.kind,
+                s.coverage,
                 s.file,
                 s.line,
                 orig
@@ -709,7 +846,7 @@ fn push_markdown_rows(md: &mut String, rows: &[&MutantOutcome], heading: &str, m
                 md.push_str(&format!(
                     "- **{}** `{}` `{}:{}`: `{}` -> `{}`\n",
                     s.impact.label(),
-                    s.kind.as_str(),
+                    s.kind,
                     s.file,
                     s.line,
                     s.original.replace('`', "'"),
@@ -723,53 +860,84 @@ fn push_markdown_rows(md: &mut String, rows: &[&MutantOutcome], heading: &str, m
 }
 
 pub fn render_markdown(report: &RunReport) -> String {
-    let score = report.score_pct;
+    let not_run = report.not_run.len();
     let status_badge = if !report.gate_passed {
         "FAIL"
-    } else if report.tested == 0 && report.unviable > 0 {
-        "WARN"
-    } else if report.tested == 0 && report.hollow_findings.is_empty() {
-        "N/A"
-    } else if score >= 80.0 && report.hollow_findings.is_empty() {
-        "PASS"
+    } else if report.dry_run {
+        "DRY-RUN"
     } else {
-        "WARN"
+        match report.score_pct {
+            None if report.unviable > 0 || not_run > 0 => "WARN",
+            None if report.hollow_findings.is_empty() => "N/A",
+            Some(score) if score >= 80.0 && report.hollow_findings.is_empty() => "PASS",
+            _ => "WARN",
+        }
     };
+    let issues = plural(
+        report.hollow_findings.len(),
+        "hollow/tampering issue",
+        "hollow/tampering issues",
+    );
 
-    let filled = ((score / 5.0).round() as usize).min(20);
-    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled));
-
-    let not_run = not_run_count(report);
     let mut md = String::new();
-    if report.tested == 0 && report.unviable > 0 {
+    if report.dry_run {
+        let planned = report.candidates.as_deref().unwrap_or_default();
         md.push_str(&format!(
-            "## brakecheck · `{status_badge}` · **0 tested ({} unviable)** (`{}`)\n\n",
-            report.unviable, report.diff_range
-        ));
-        md.push_str(&format!(
-            "All **{}** candidate mutant(s) failed instrumentation or baseline and were quarantined as unviable (`{}`). No mutations were verified.\n\n",
-            report.unviable, report.runner
-        ));
-    } else if report.tested == 0 {
-        md.push_str(&format!(
-            "## brakecheck · `{status_badge}` · No mutable logic in `{}`\n\n",
+            "## brakecheck · `{status_badge}` · **{}** (`{}`)\n\n",
+            candidates_label(report.total_candidates),
             report.diff_range
         ));
-    } else {
-        if report.tested == not_run && report.unviable == 0 {
-            md.push_str(&format!(
-                "## brakecheck · `{status_badge}` · **0 tested ({not_run} not run)** (`{}`)\n\n",
-                report.diff_range
-            ));
+        md.push_str(&format!(
+            "Dry run: no tests ran and no files were modified. {} of {} selected · **{issues}**\n\n",
+            planned.len(),
+            candidates_label(report.total_candidates),
+        ));
+    } else if report.tested == 0 && report.unviable > 0 {
+        let not_run_head = if not_run > 0 {
+            format!(", {not_run} not run")
         } else {
-            md.push_str(&format!(
-                "## brakecheck · `{status_badge}` · **{score:.1}%** (`{}`)\n\n",
-                report.diff_range
-            ));
-        }
-        let uncovered = report.uncovered_count - not_run;
-        let uncov_str = if uncovered > 0 {
-            format!(" ({uncovered} uncovered)")
+            String::new()
+        };
+        md.push_str(&format!(
+            "## brakecheck · `{status_badge}` · **0 tested ({} unviable{not_run_head})** (`{}`)\n\n",
+            report.unviable, report.diff_range
+        ));
+        let who = if not_run > 0 {
+            format!(
+                "**{}** quarantined as unviable and **{not_run}** not run",
+                plural(report.unviable, "candidate mutant", "candidate mutants")
+            )
+        } else if report.unviable == 1 {
+            "The only candidate mutant failed instrumentation or baseline and was quarantined as unviable".to_string()
+        } else {
+            format!(
+                "All **{} candidate mutants** failed instrumentation or baseline and were quarantined as unviable",
+                report.unviable
+            )
+        };
+        md.push_str(&format!(
+            "{who} (`{}`). No mutations were verified.\n\n",
+            report.runner
+        ));
+    } else if report.tested == 0 && not_run > 0 {
+        md.push_str(&format!(
+            "## brakecheck · `{status_badge}` · **0 tested ({not_run} not run)** (`{}`)\n\n",
+            report.diff_range
+        ));
+        md.push_str(&format!(
+            "No mutants were tested · **{not_run}** not run · **{issues}** · **{:.2}s** (`{}`)\n\n",
+            report.total_ms as f64 / 1000.0,
+            report.runner
+        ));
+    } else if let Some(score) = report.score_pct {
+        md.push_str(&format!(
+            "## brakecheck · `{status_badge}` · **{score:.1}%** (`{}`)\n\n",
+            report.diff_range
+        ));
+        let filled = ((score / 5.0).round() as usize).min(20);
+        let bar = format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled));
+        let uncov_str = if report.uncovered_count > 0 {
+            format!(" ({} uncovered)", report.uncovered_count)
         } else {
             String::new()
         };
@@ -789,13 +957,17 @@ pub fn render_markdown(report: &RunReport) -> String {
             String::new()
         };
         md.push_str(&format!(
-            "`{bar}` **{}/{}** mutants killed · **{}** survived{uncov_str}{not_run_str}{unviable_str}{accepted_str} · **{}** hollow/tampering issue(s) · **{:.2}s** (`{}`)\n\n",
+            "`{bar}` **{}/{}** mutants killed · **{}** survived{uncov_str}{not_run_str}{unviable_str}{accepted_str} · **{issues}** · **{:.2}s** (`{}`)\n\n",
             report.killed,
             report.tested,
-            report.survived_count - not_run,
-            report.hollow_findings.len(),
+            report.survived_count,
             report.total_ms as f64 / 1000.0,
             report.runner
+        ));
+    } else {
+        md.push_str(&format!(
+            "## brakecheck · `{status_badge}` · No mutable logic in `{}`\n\n",
+            report.diff_range
         ));
     }
 
@@ -807,13 +979,26 @@ pub fn render_markdown(report: &RunReport) -> String {
         md.push_str(&format!("> **Warning:** {w}\n\n"));
     }
 
-    let (ran, skipped) = split_not_run(&report.survivors);
+    let planned: Vec<MdRow> = report
+        .candidates
+        .iter()
+        .flatten()
+        .map(MdRow::planned)
+        .collect();
     push_markdown_rows(
         &mut md,
-        &ran,
+        &planned,
+        "### Planned mutants (dry run, not tested)",
+        "planned mutants",
+    );
+    let survivors: Vec<MdRow> = report.survivors.iter().map(MdRow::outcome).collect();
+    push_markdown_rows(
+        &mut md,
+        &survivors,
         "### Surviving mutations (tests stayed green)",
         "surviving mutations",
     );
+    let skipped: Vec<MdRow> = report.not_run.iter().map(MdRow::outcome).collect();
     push_markdown_rows(
         &mut md,
         &skipped,
@@ -974,10 +1159,10 @@ pub fn render_audit_terminal(report: &AuditReport, show_all: bool, color: bool) 
         c_dim(&format!("({})", report.scope), color)
     ));
     out.push_str(&format!(
-        "  {}   {} test file(s), {} test(s), {} lines ({}ms)\n",
+        "  {}   {}, {}, {} lines ({}ms)\n",
         c_dim("scan", color),
-        report.files_scanned,
-        report.tests_scanned,
+        plural(report.files_scanned, "test file", "test files"),
+        plural(report.tests_scanned, "test", "tests"),
         report.test_lines,
         report.total_ms
     ));
@@ -1066,10 +1251,10 @@ pub fn render_audit_terminal(report: &AuditReport, show_all: bool, color: bool) 
             ));
         } else {
             out.push_str(&format!(
-                "\n{} Audit gate failed (health {:.1}%, {} high finding(s)).\n",
+                "\n{} Audit gate failed (health {:.1}%, {}).\n",
                 c_red_bold("FAIL", color),
                 report.health_score_pct,
-                report.high_count
+                plural(report.high_count, "high finding", "high findings")
             ));
         }
     }
@@ -1095,9 +1280,19 @@ pub fn render_audit_markdown(report: &AuditReport) -> String {
         report.health_score_pct, report.scope
     ));
     md.push_str(&format!(
-        "Scanned **{}** test file(s) (**{}** tests) in **{}ms** · **{}** high · **{}** medium · **{}** low\n\n",
+        "Scanned **{}** {} (**{}** {}) in **{}ms** · **{}** high · **{}** medium · **{}** low\n\n",
         report.files_scanned,
+        if report.files_scanned == 1 {
+            "test file"
+        } else {
+            "test files"
+        },
         report.tests_scanned,
+        if report.tests_scanned == 1 {
+            "test"
+        } else {
+            "tests"
+        },
         report.total_ms,
         report.high_count,
         report.medium_count,
@@ -1283,45 +1478,129 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_keeps_survivors_and_score_adds_candidates() {
+    fn dry_run_lists_candidates_only_and_has_no_score() {
         let planned = vec![
             outcome(1, MutantStatus::Survived),
             outcome(2, MutantStatus::Survived),
         ];
         let r = build(planned, true, Some(80.0), capped());
-        // v0.5.0 type and value: scripts doing `.score_pct >= 80` keep working.
-        assert_eq!(r.score_pct, 100.0);
+        assert_eq!(r.score_pct, None);
         let v = serde_json::to_value(&r).unwrap();
-        assert_eq!(v["score_pct"].as_f64(), Some(100.0), "{v}");
+        assert!(v["score_pct"].is_null(), "{v}");
         assert_eq!(v["dry_run"], true);
+        for field in [
+            "tested",
+            "killed",
+            "survived_count",
+            "uncovered_count",
+            "not_run_count",
+        ] {
+            assert_eq!(v[field], 0, "{field}: {v}");
+        }
+        assert_eq!(v["survivors"], serde_json::json!([]), "{v}");
+        assert_eq!(v["not_run"], serde_json::json!([]), "{v}");
+        assert_eq!(v["total_candidates"], 9, "{v}");
+        // Only the hollow-test gate applies on a dry run.
         assert!(r.gate_passed);
-        // v0.5.0 scripts read `survivors[].key` from dry-run output.
-        assert_eq!(r.survivors.len(), 2);
-        let keys: Vec<&str> = r
-            .candidates
-            .as_ref()
+        let keys: Vec<&str> = v["candidates"]
+            .as_array()
             .unwrap()
             .iter()
-            .map(|c| c.key.as_str())
+            .map(|c| c["key"].as_str().unwrap())
             .collect();
         assert_eq!(keys, ["k0000001", "k0000002"]);
 
-        // Text formats keep what v0.5.0 printed for a dry run; only the sample line is new.
         let md = render_markdown(&r);
-        assert!(md.contains("· **100.0%** (`main...HEAD`)"), "{md}");
         assert!(
-            md.contains("### Surviving mutations (tests stayed green)"),
+            md.contains("## brakecheck · `DRY-RUN` · **9 candidates**"),
             "{md}"
         );
+        assert!(md.contains("Dry run: no tests ran"), "{md}");
+        assert!(
+            md.contains("### Planned mutants (dry run, not tested)"),
+            "{md}"
+        );
+        assert!(md.contains("| `calc.py:2` |"), "{md}");
+        for wrong in ["killed", "survived", "Surviving", "100.0%", "0.0%"] {
+            assert!(!md.contains(wrong), "{wrong}: {md}");
+        }
         assert!(
             md.contains("Sample: picked 2 of 7 critical, 0 of 2 high (--max-mutants 2,"),
             "{md}"
         );
         let text = render_terminal(&r, false, false);
         assert!(
-            text.contains("PASS Score 100.0% meets gate 80.0%."),
+            text.contains("9 candidates -> 2 selected (dry-run"),
             "{text}"
         );
+        assert!(text.contains("PLANNED MUTANTS (2)"), "{text}");
+        assert!(text.contains("calc.py:1 [k0000001]"), "{text}");
+        assert!(
+            text.contains("PASS Dry run: no tests ran, so the 80.0% gate was not checked."),
+            "{text}"
+        );
+        assert!(!text.contains("100.0%"), "{text}");
+        // Nothing survived, so nothing is reported as surviving.
+        let sarif: serde_json::Value = serde_json::from_str(&render_sarif(&r)).unwrap();
+        assert_eq!(
+            sarif["runs"][0]["results"],
+            serde_json::json!([]),
+            "{sarif}"
+        );
+        assert_eq!(render_github_annotations(&r), "");
+    }
+
+    #[test]
+    fn a_dry_run_gate_fails_only_on_a_high_hollow_finding() {
+        let finding = HollowFinding {
+            file: "tests/test_calc.py".into(),
+            line: 3,
+            test_name: "test_x".into(),
+            severity: FindingSeverity::High,
+            kind: crate::hollow::FindingKind::ZeroAssertions,
+            detail: "no assertions".into(),
+            hint: String::new(),
+        };
+        let input_report = |fail_on_hollow: bool| {
+            RunReport::build(ReportInput {
+                repo: "demo".into(),
+                diff_range: "main...HEAD".into(),
+                runner: "pytest".into(),
+                source_files: 1,
+                test_files: 1,
+                benchmark_files_skipped: 0,
+                tests_audited: 1,
+                total_candidates: 1,
+                accepted_count: 0,
+                selection: None,
+                outcomes: vec![outcome(1, MutantStatus::Survived)],
+                hollow_findings: vec![finding.clone()],
+                warnings: Vec::new(),
+                baseline_ms: 0,
+                total_ms: 0,
+                workers: 1,
+                fail_under: Some(80.0),
+                fail_on_hollow,
+                dry_run: true,
+                cache_hit: false,
+            })
+        };
+        assert!(input_report(false).gate_passed);
+        let r = input_report(true);
+        assert!(!r.gate_passed);
+        let text = render_terminal(&r, false, false);
+        assert!(
+            text.contains(
+                "FAIL Gate failed (nothing was tested; a high severity test integrity finding failed it)."
+            ),
+            "{text}"
+        );
+        assert!(text.contains("TEST INTEGRITY (1 issue)"), "{text}");
+        assert!(
+            text.contains("  diff   1 source file, 1 test file\n"),
+            "{text}"
+        );
+        assert!(render_markdown(&r).contains("**1 hollow/tampering issue**"));
     }
 
     #[test]
@@ -1335,7 +1614,7 @@ mod tests {
             Some(50.0),
             capped(),
         );
-        assert_eq!(r.score_pct, 50.0);
+        assert_eq!(r.score_pct, Some(50.0));
         assert!(r.gate_passed, "a score equal to the gate passes");
         assert!(r.candidates.is_none());
         let text = render_terminal(&r, false, false);
@@ -1552,13 +1831,37 @@ mod tests {
             let mut o = outcome(id, MutantStatus::Survived);
             o.covered = Some(false);
             o.ran = Some(false);
+            o.hint = "Add a test exercising the guard at calc.py:2 so removing it fails.".into();
             o
         };
         let r = build(vec![not_run(1), not_run(2), not_run(3)], false, None, None);
-        // JSON keeps the v0.6.0 counts; `ran: false` is the only addition.
-        assert_eq!((r.tested, r.survived_count, r.killed), (3, 3, 0));
+        assert_eq!(
+            (r.tested, r.survived_count, r.killed, r.uncovered_count),
+            (0, 0, 0, 0)
+        );
+        assert_eq!((r.not_run_count, r.score_pct), (3, None));
         let v = serde_json::to_value(&r).unwrap();
-        assert_eq!(v["survivors"][0]["ran"], false, "{v}");
+        assert_eq!(v["survivors"], serde_json::json!([]), "{v}");
+        assert!(v["score_pct"].is_null(), "{v}");
+        assert_eq!(v["not_run_count"], 3, "{v}");
+        let row = &v["not_run"][0];
+        assert_eq!(row["status"], "not_run", "{v}");
+        assert_eq!(row["ran"], false, "{v}");
+        assert!(row["covered"].is_null(), "{v}");
+        assert_eq!(row["key"], "k0000001", "{v}");
+        let hint = row["hint"].as_str().unwrap();
+        assert!(
+            hint.contains("Not run") && hint.contains("warnings"),
+            "{hint}"
+        );
+        assert!(!hint.contains("Add a test"), "{hint}");
+        // The report reads back: `not_run` rows keep their in-memory status.
+        let back: RunReport = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(back.not_run.len(), 3);
+        assert_eq!(back.not_run[0].status, MutantStatus::Survived);
+        assert_eq!(back.not_run[0].ran, Some(false));
+        assert_eq!(serde_json::to_value(&back).unwrap(), v);
+
         let text = render_terminal(&r, false, false);
         assert!(
             text.contains("9 candidates -> 0 tested, 3 not run ("),
@@ -1566,15 +1869,20 @@ mod tests {
         );
         assert!(text.contains("score  N/A (0 tested, 3 not run)"), "{text}");
         assert!(text.contains("NOT RUN (3)"), "{text}");
+        assert!(!text.contains("No executable logic"), "{text}");
         assert!(!text.contains("SURVIVED"), "{text}");
         assert!(!text.contains("stayed green"), "{text}");
         assert!(!text.contains("[not covered]"), "{text}");
         let md = render_markdown(&r);
         assert!(
-            md.contains("· **0 tested (3 not run)** (`main...HEAD`)"),
+            md.contains("## brakecheck · `WARN` · **0 tested (3 not run)** (`main...HEAD`)"),
             "{md}"
         );
-        assert!(md.contains("**0** survived · **3** not run"), "{md}");
+        assert!(
+            md.contains("No mutants were tested · **3** not run"),
+            "{md}"
+        );
+        assert!(!md.contains("No mutable logic"), "{md}");
         assert!(
             md.contains("### Not run (the warnings above say why)"),
             "{md}"
@@ -1589,8 +1897,17 @@ mod tests {
         assert!(md.contains("| not run |"), "{md}");
         assert!(!md.contains("Surviving mutations"), "{md}");
         assert!(!md.contains("stayed green"), "{md}");
+        // A mutant that never ran did not survive anything.
+        let sarif: serde_json::Value = serde_json::from_str(&render_sarif(&r)).unwrap();
+        assert_eq!(
+            sarif["runs"][0]["results"],
+            serde_json::json!([]),
+            "{sarif}"
+        );
+        assert_eq!(render_github_annotations(&r), "");
 
-        // Next to mutants that did run, each group gets its own heading.
+        // Next to mutants that did run, each group gets its own heading, and the score counts
+        // only the mutants that ran.
         let mut survivor = outcome(5, MutantStatus::Survived);
         survivor.covered = Some(false);
         let r = build(
@@ -1599,20 +1916,39 @@ mod tests {
             None,
             None,
         );
+        assert_eq!(r.score_pct, Some(50.0));
+        assert_eq!(
+            (
+                r.tested,
+                r.survived_count,
+                r.uncovered_count,
+                r.not_run_count
+            ),
+            (2, 1, 1, 1)
+        );
         let text = render_terminal(&r, false, false);
         assert!(text.contains("-> 2 tested, 1 not run ("), "{text}");
         assert!(
-            text.contains("(1/3 killed, 1 survived (1 uncovered), 1 not run)"),
+            text.contains("50.0% (1/2 killed, 1 survived (1 uncovered), 1 not run)"),
             "{text}"
         );
         assert!(text.contains("SURVIVED (1)"), "{text}");
         assert!(text.contains("NOT RUN (1)"), "{text}");
         let md = render_markdown(&r);
+        assert!(md.contains("· **50.0%** (`main...HEAD`)"), "{md}");
+        assert!(
+            md.contains("**1/2** mutants killed · **1** survived (1 uncovered) · **1** not run"),
+            "{md}"
+        );
         assert!(
             md.contains("### Surviving mutations (tests stayed green)"),
             "{md}"
         );
         assert!(md.contains("### Not run ("), "{md}");
+        let sarif: serde_json::Value = serde_json::from_str(&render_sarif(&r)).unwrap();
+        assert_eq!(sarif["runs"][0]["results"].as_array().unwrap().len(), 1);
+        assert_eq!(render_github_annotations(&r).lines().count(), 1);
+        assert!(render_github_annotations(&r).contains("calc.py,line=5"));
     }
 
     #[test]
@@ -1623,8 +1959,190 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(r.score_pct, 0.0, "all unviable");
-        let r = build(Vec::new(), false, None, None);
-        assert_eq!(r.score_pct, 100.0, "nothing to test");
+        assert_eq!(r.score_pct, None, "all unviable");
+        assert!(r.gate_passed, "no gate set");
+        let text = render_terminal(&r, false, false);
+        assert!(
+            text.contains("score  N/A (0 tested, 1 unviable - all mutants quarantined)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("WARN The only candidate mutant failed instrumentation/baseline and was quarantined; no mutations were verified."),
+            "{text}"
+        );
+        // No baseline was timed for a run where every mutant was quarantined.
+        assert!(text.contains("  time   0.00s total (1 worker)"), "{text}");
+        assert!(!text.contains("0.0%"), "{text}");
+        let md = render_markdown(&r);
+        assert!(md.contains("**0 tested (1 unviable)**"), "{md}");
+        assert!(
+            md.contains("The only candidate mutant failed instrumentation or baseline"),
+            "{md}"
+        );
+        let r = build(
+            vec![
+                outcome(1, MutantStatus::CompileError),
+                outcome(2, MutantStatus::CompileError),
+            ],
+            false,
+            None,
+            None,
+        );
+        assert!(render_terminal(&r, false, false).contains("WARN All 2 candidate mutants failed"));
+        assert!(render_markdown(&r).contains("All **2 candidate mutants** failed"));
+        assert!(!md.contains("0.0%") && !md.contains("█"), "{md}");
+
+        let r = build(Vec::new(), false, Some(80.0), None);
+        assert_eq!(r.score_pct, None, "nothing to test");
+        assert!(r.gate_passed, "no candidates passes the gate");
+        let text = render_terminal(&r, false, false);
+        assert!(text.contains("No executable logic changes found"), "{text}");
+        let mut r = r;
+        r.hollow_findings.push(HollowFinding {
+            file: "tests/test_calc.py".into(),
+            line: 3,
+            test_name: "test_x".into(),
+            severity: FindingSeverity::Low,
+            kind: crate::hollow::FindingKind::WeakAssertionsOnly,
+            detail: "weak".into(),
+            hint: String::new(),
+        });
+        let text = render_terminal(&r, false, false);
+        assert!(
+            text.contains("PASS No mutants to test, so the 80.0% gate was not checked."),
+            "{text}"
+        );
+        assert!(render_markdown(&r).contains("No mutable logic in `main...HEAD`"));
+    }
+
+    fn not_run_outcome(id: usize) -> MutantOutcome {
+        let mut o = outcome(id, MutantStatus::Survived);
+        o.ran = Some(false);
+        o
+    }
+
+    #[test]
+    fn the_gate_fails_when_nothing_was_tested() {
+        // 0.7.1 scored this 0.0% and `--fail-under 0` passed it.
+        let r = build(vec![not_run_outcome(1)], false, Some(0.0), None);
+        assert!(!r.gate_passed);
+        let text = render_terminal(&r, false, false);
+        assert!(
+            text.contains("FAIL Gate failed (nothing was tested, threshold 0.0%)."),
+            "{text}"
+        );
+        assert!(build(vec![not_run_outcome(1)], false, None, None).gate_passed);
+        let r = build(
+            vec![outcome(1, MutantStatus::CompileError)],
+            false,
+            Some(0.0),
+            None,
+        );
+        assert!(!r.gate_passed, "all unviable");
+        assert!(render_markdown(&r).contains("`FAIL`"));
+    }
+
+    #[test]
+    fn the_gate_fails_when_unjudged_mutants_outnumber_tested_ones() {
+        // 1 killed, 2 unviable, 3 not run: 100% over the one tested mutant is not enough.
+        let mut rows = vec![
+            outcome(1, MutantStatus::Killed),
+            outcome(2, MutantStatus::CompileError),
+            outcome(3, MutantStatus::CompileError),
+        ];
+        rows.extend((4..=6).map(not_run_outcome));
+        let r = build(rows.clone(), false, Some(20.0), None);
+        assert_eq!(r.score_pct, Some(100.0));
+        assert!(!r.gate_passed);
+        assert_eq!(
+            r.warnings,
+            [
+                "2 of 6 candidate mutants were quarantined as unviable and 3 were not run; score only reflects 1 tested mutant."
+            ]
+        );
+        assert!(build(rows, false, None, None).gate_passed, "no gate set");
+
+        // Unviable only, as in 0.7.1.
+        let r = build(
+            vec![
+                outcome(1, MutantStatus::Killed),
+                outcome(2, MutantStatus::CompileError),
+                outcome(3, MutantStatus::CompileError),
+            ],
+            false,
+            Some(20.0),
+            None,
+        );
+        assert!(!r.gate_passed);
+        assert_eq!(
+            r.warnings,
+            [
+                "2 of 3 candidate mutants were quarantined as unviable; score only reflects 1 tested mutant."
+            ]
+        );
+        let r = build(
+            vec![
+                outcome(1, MutantStatus::Killed),
+                outcome(2, MutantStatus::Survived),
+                not_run_outcome(3),
+                not_run_outcome(4),
+                not_run_outcome(5),
+            ],
+            false,
+            Some(20.0),
+            None,
+        );
+        assert!(!r.gate_passed);
+        assert_eq!(
+            r.warnings,
+            ["3 of 5 candidate mutants were not run; score only reflects 2 tested mutants."]
+        );
+
+        // As many unjudged as tested: the score decides.
+        let both = |fail_under| {
+            build(
+                vec![
+                    outcome(1, MutantStatus::Killed),
+                    outcome(2, MutantStatus::Survived),
+                    outcome(3, MutantStatus::CompileError),
+                    not_run_outcome(4),
+                ],
+                false,
+                Some(fail_under),
+                None,
+            )
+        };
+        assert!(both(50.0).gate_passed, "a score equal to the gate passes");
+        assert!(both(50.0).warnings.is_empty());
+        assert!(!both(50.1).gate_passed);
+        let text = render_terminal(&both(50.1), false, false);
+        assert!(
+            text.contains("FAIL Gate failed (score 50.0%, threshold 50.1%)."),
+            "{text}"
+        );
+        assert!(text.contains(", 1 not run, 1 unviable skipped)"), "{text}");
+    }
+
+    #[test]
+    fn tested_none_with_both_unviable_and_not_run_names_both() {
+        let r = build(
+            vec![outcome(1, MutantStatus::CompileError), not_run_outcome(2)],
+            false,
+            None,
+            None,
+        );
+        let text = render_terminal(&r, false, false);
+        assert!(
+            text.contains("score  N/A (0 tested, 1 unviable, 1 not run)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("WARN 1 candidate mutant quarantined as unviable and 1 not run; no mutations were verified."),
+            "{text}"
+        );
+        assert!(text.contains("NOT RUN (1)"), "{text}");
+        let md = render_markdown(&r);
+        assert!(md.contains("**0 tested (1 unviable, 1 not run)**"), "{md}");
+        assert!(md.contains("### Not run ("), "{md}");
     }
 }

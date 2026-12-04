@@ -2644,6 +2644,49 @@ mod tests {
         }
     }
 
+    /// A cache entry written by 0.7.1 (same format) gives the 0.8.0 report shape: its not-run
+    /// row moves to `not_run` and leaves the counts.
+    #[test]
+    fn a_cache_entry_from_0_7_1_gives_the_new_report_shape() {
+        let raw = r##"{"runner":"sh check.sh","baseline_ms":12,"warnings":["1 mutant(s) in venv/pkg/calc.py were not run"],"workers":1,"outcomes":[
+            {"id":1,"key":"aaaa0001","file":"app.py","line":2,"column":5,"kind":"guard-delete","impact":"critical","original":"if x < 0: return 0","replacement":"# guard deleted","hint":"Add a test.","status":"killed","duration_ms":3,"covered":true,"nearest_test":null},
+            {"id":2,"key":"aaaa0002","file":"venv/pkg/calc.py","line":2,"column":5,"kind":"guard-delete","impact":"critical","original":"if x < 0: return 0","replacement":"# guard deleted","hint":"Add a test.","status":"survived","duration_ms":0,"covered":false,"nearest_test":null,"ran":false}
+        ]}"##;
+        let entry: CachedRun = serde_json::from_str(raw).unwrap();
+        let report = RunReport::build(ReportInput {
+            repo: "demo".into(),
+            diff_range: "main...HEAD".into(),
+            runner: entry.runner,
+            source_files: 2,
+            test_files: 0,
+            benchmark_files_skipped: 0,
+            tests_audited: 0,
+            total_candidates: 2,
+            accepted_count: 0,
+            selection: None,
+            outcomes: entry.outcomes,
+            hollow_findings: Vec::new(),
+            warnings: entry.warnings,
+            baseline_ms: entry.baseline_ms,
+            total_ms: 0,
+            workers: entry.workers.unwrap_or(1),
+            fail_under: None,
+            fail_on_hollow: false,
+            dry_run: false,
+            cache_hit: true,
+        });
+        let v = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            (v["tested"].as_u64(), v["killed"].as_u64()),
+            (Some(1), Some(1))
+        );
+        assert_eq!(v["score_pct"].as_f64(), Some(100.0), "{v}");
+        assert_eq!(v["survivors"], serde_json::json!([]), "{v}");
+        assert_eq!(v["not_run_count"], 1, "{v}");
+        assert_eq!(v["not_run"][0]["key"], "aaaa0002", "{v}");
+        assert_eq!(v["not_run"][0]["status"], "not_run", "{v}");
+    }
+
     #[test]
     fn benchmark_files_are_default_ignored_at_any_depth() {
         for bench in [

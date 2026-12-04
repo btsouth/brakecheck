@@ -798,7 +798,7 @@ def check(x):
     );
     let dry_report: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
     assert_eq!(dry_report["dry_run"], true);
-    let survivors = dry_report["survivors"].as_array().unwrap();
+    let survivors = dry_report["candidates"].as_array().unwrap();
     // Line 3 (`if x == 0:`) was suppressed by `# brakecheck:ignore`, while line 5 (`if x < 0:`) remains!
     assert!(!survivors.iter().any(|s| s["line"].as_u64() == Some(3)));
     assert!(survivors.iter().any(|s| s["line"].as_u64() == Some(5)));
@@ -2223,7 +2223,7 @@ fn unmatched_only_key_fails_and_keys_survive_edits_above_h4() {
         .unwrap();
     assert!(dry1.status.success());
     let r1: serde_json::Value = serde_json::from_slice(&dry1.stdout).unwrap();
-    let key1 = r1["survivors"][0]["key"].as_str().unwrap().to_string();
+    let key1 = r1["candidates"][0]["key"].as_str().unwrap().to_string();
 
     // Insert lines above `def f(x)` -> key must stay identical!
     std::fs::write(
@@ -2246,7 +2246,7 @@ fn unmatched_only_key_fails_and_keys_survive_edits_above_h4() {
         .unwrap();
     assert!(dry2.status.success());
     let r2: serde_json::Value = serde_json::from_slice(&dry2.stdout).unwrap();
-    let key2 = r2["survivors"][0]["key"].as_str().unwrap().to_string();
+    let key2 = r2["candidates"][0]["key"].as_str().unwrap().to_string();
     assert_eq!(key1, key2, "key must survive edits above the mutant");
 
     // Unmatched `--only` MUST fail with exit 2 (never exit 0)!
@@ -2901,7 +2901,7 @@ fn stable_keys_match_between_partial_diff_and_whole_file_runs() {
         .unwrap();
     assert!(diff_out.status.success());
     let dr: serde_json::Value = serde_json::from_slice(&diff_out.stdout).unwrap();
-    let diff_line7_key = dr["survivors"]
+    let diff_line7_key = dr["candidates"]
         .as_array()
         .unwrap()
         .iter()
@@ -2928,7 +2928,7 @@ fn stable_keys_match_between_partial_diff_and_whole_file_runs() {
         .unwrap();
     assert!(full_out.status.success());
     let fr: serde_json::Value = serde_json::from_slice(&full_out.stdout).unwrap();
-    let full_line2_key = fr["survivors"]
+    let full_line2_key = fr["candidates"]
         .as_array()
         .unwrap()
         .iter()
@@ -2937,7 +2937,7 @@ fn stable_keys_match_between_partial_diff_and_whole_file_runs() {
         .as_str()
         .unwrap()
         .to_string();
-    let full_line7_key = fr["survivors"]
+    let full_line7_key = fr["candidates"]
         .as_array()
         .unwrap()
         .iter()
@@ -3840,7 +3840,7 @@ fn files_with_quoted_names_are_mutated_and_audited() {
         })
     }
     fn survivor_files(report: &serde_json::Value) -> Vec<String> {
-        report["survivors"]
+        report["candidates"]
             .as_array()
             .unwrap()
             .iter()
@@ -4434,9 +4434,8 @@ func Clamp(x int) int {
 }
 
 /// When every changed file is reached through a linked folder, no mutant runs. Those mutants are
-/// survivors marked not run, so `tested` counts them and `--fail-under` fails as in v0.6.0,
-/// where they ran and survived. Before, they vanished: `tested: 0` scored 100% and the gate
-/// passed with nothing tested.
+/// listed under `not_run`, nothing is tested, the score is `null` and `--fail-under` fails.
+/// Before 0.7.0 they vanished: `tested: 0` scored 100% and the gate passed with nothing tested.
 #[cfg(unix)]
 #[test]
 fn mutants_skipped_under_a_linked_folder_do_not_pass_the_gate() {
@@ -4483,23 +4482,27 @@ assert calc.double(3) == 6
         "report: {report} stderr: {stderr}"
     );
     assert_eq!(report["gate_passed"], false, "report: {report}");
-    let survivors = report["survivors"].as_array().unwrap();
-    assert!(!survivors.is_empty(), "report: {report}");
-    assert_eq!(report["tested"], survivors.len(), "report: {report}");
+    let not_run = report["not_run"].as_array().unwrap();
+    assert!(!not_run.is_empty(), "report: {report}");
+    assert_eq!(report["not_run_count"], not_run.len(), "report: {report}");
+    assert_eq!(report["tested"], 0, "report: {report}");
+    assert_eq!(report["survived_count"], 0, "report: {report}");
     assert_eq!(
-        report["survived_count"],
-        survivors.len(),
+        report["survivors"],
+        serde_json::json!([]),
         "report: {report}"
     );
+    assert!(report["score_pct"].is_null(), "report: {report}");
     assert_eq!(
         report["killed_mutants"],
         serde_json::json!([]),
         "report: {report}"
     );
     assert!(
-        survivors
-            .iter()
-            .all(|m| m["ran"] == false && m["covered"] == false && m["file"] == "venv/pkg/calc.py"),
+        not_run.iter().all(|m| m["ran"] == false
+            && m["status"] == "not_run"
+            && m["covered"].is_null()
+            && m["file"] == "venv/pkg/calc.py"),
         "report: {report}"
     );
     assert!(
@@ -4556,11 +4559,27 @@ assert calc.double(-1) == 0
     };
     let isolated = run(&[]);
     assert_ne!(isolated["cache_hit"], true, "{isolated}");
-    let survivors = isolated["survivors"].as_array().unwrap();
+    let not_run = isolated["not_run"].as_array().unwrap();
     assert!(
-        !survivors.is_empty() && survivors.iter().all(|m| m["ran"] == false),
+        !not_run.is_empty() && not_run.iter().all(|m| m["ran"] == false),
         "{isolated}"
     );
+    assert_eq!(isolated["survivors"], serde_json::json!([]), "{isolated}");
+    // From the cache the same rows come back under `not_run`.
+    let isolated_again = run(&[]);
+    assert_eq!(isolated_again["cache_hit"], true, "{isolated_again}");
+    for field in [
+        "not_run",
+        "not_run_count",
+        "survivors",
+        "tested",
+        "score_pct",
+    ] {
+        assert_eq!(
+            isolated_again[field], isolated[field],
+            "{field}: {isolated_again}"
+        );
+    }
     let in_place = run(&["--in-place"]);
     assert_ne!(in_place["cache_hit"], true, "{in_place}");
     assert!(
@@ -4575,6 +4594,7 @@ assert calc.double(-1) == 0
             .all(|m| m["ran"] != false),
         "{in_place}"
     );
+    assert_eq!(in_place["not_run"], serde_json::json!([]), "{in_place}");
     let again = run(&["--in-place"]);
     assert_eq!(again["cache_hit"], true, "{again}");
     // `workers` too: the cached report says how many workers produced the result (one, in
@@ -5443,18 +5463,23 @@ fn wrong_tree_cmd_is_caught_in_shadow_and_only_warned_in_place() {
     );
     assert!(stderr.contains(NO_SITE_NOTE), "shadow: {stderr}");
     assert_eq!(report["killed"], 0, "shadow: {report}");
-    let survivors = report["survivors"].as_array().unwrap();
-    assert!(!survivors.is_empty(), "shadow: {report}");
+    // No mutant ran: the rows are under `not_run`, nothing is tested and there is no score.
+    let not_run = report["not_run"].as_array().unwrap();
+    assert!(!not_run.is_empty(), "shadow: {report}");
     assert!(
-        survivors.iter().all(|s| s["covered"] == false),
+        not_run
+            .iter()
+            .all(|s| s["ran"] == false && s["status"] == "not_run" && s["covered"].is_null()),
         "shadow: {report}"
     );
-    // JSON keeps its v0.6.0 counts; only the new `ran: false` marks the rows that never ran.
-    assert!(
-        survivors.iter().all(|s| s["ran"] == false),
+    assert_eq!(
+        report["survivors"],
+        serde_json::json!([]),
         "shadow: {report}"
     );
-    assert_eq!(report["tested"], survivors.len(), "shadow: {report}");
+    assert_eq!(report["tested"], 0, "shadow: {report}");
+    assert_eq!(report["not_run_count"], not_run.len(), "shadow: {report}");
+    assert!(report["score_pct"].is_null(), "shadow: {report}");
     // The baseline and the canary ran in `other`, no mutant did, and the real file was intact.
     let seen = std::fs::read_to_string(&seen_log).unwrap();
     assert_eq!(seen.lines().count(), 2, "shadow: {seen}");
@@ -5747,7 +5772,7 @@ assert calc.double(-1) == 0 and calc.double(3) == 6
         warnings.contains("venv/pkg/calc.py") && warnings.contains("were not run"),
         "report: {report}"
     );
-    let all: Vec<&serde_json::Value> = ["killed_mutants", "survivors"]
+    let all: Vec<&serde_json::Value> = ["killed_mutants", "survivors", "not_run"]
         .iter()
         .flat_map(|k| report[*k].as_array().into_iter().flatten())
         .collect();
@@ -5756,16 +5781,21 @@ assert calc.double(-1) == 0 and calc.double(3) == 6
             .any(|m| m["file"] == "app.py" && m["ran"].is_null()),
         "app.py still runs: {report}"
     );
-    // The skipped mutants stay in the report as survivors that were not run.
+    // The skipped mutants are listed under `not_run`, and only there.
     let skipped: Vec<&&serde_json::Value> = all
         .iter()
         .filter(|m| m["file"] == "venv/pkg/calc.py")
         .collect();
     assert!(!skipped.is_empty(), "report: {report}");
+    assert_eq!(
+        skipped.len(),
+        report["not_run"].as_array().unwrap().len(),
+        "report: {report}"
+    );
     assert!(
         skipped
             .iter()
-            .all(|m| m["ran"] == false && m["covered"] == false),
+            .all(|m| m["ran"] == false && m["status"] == "not_run" && m["covered"].is_null()),
         "report: {report}"
     );
     assert!(
@@ -5832,7 +5862,7 @@ fn low_rank_keeps_v050_ids_and_keys() {
         .output()
         .unwrap();
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    let got: Vec<(u64, String)> = report["survivors"]
+    let got: Vec<(u64, String)> = report["candidates"]
         .as_array()
         .unwrap()
         .iter()
@@ -5860,7 +5890,7 @@ fn low_rank_keeps_v050_ids_and_keys() {
     got_sorted.sort();
     assert_eq!(got_sorted, want, "{report}");
     let impact = |id: u64| {
-        report["survivors"]
+        report["candidates"]
             .as_array()
             .unwrap()
             .iter()
@@ -6001,7 +6031,7 @@ fn include_and_exclude_narrow_diff_mode_without_changing_keys() {
             String::from_utf8_lossy(&out.stderr).contains("--include/--exclude skipped ");
         assert_eq!(filtered_note, !extra.is_empty(), "stderr note");
         let rep: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        let mut keys: Vec<(String, String)> = rep["survivors"]
+        let mut keys: Vec<(String, String)> = rep["candidates"]
             .as_array()
             .unwrap()
             .iter()
@@ -6200,7 +6230,7 @@ fn include_and_exclude_resolve_like_files_from_a_subdirectory() {
             String::from_utf8_lossy(&out.stderr)
         );
         let rep: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        let mut f: Vec<String> = rep["survivors"]
+        let mut f: Vec<String> = rep["candidates"]
             .as_array()
             .unwrap()
             .iter()
@@ -6364,7 +6394,7 @@ fn include_scopes_mutation_but_changed_tests_are_still_audited() {
             .collect()
     };
     let files_of = |rep: &serde_json::Value| -> std::collections::BTreeSet<String> {
-        rep["survivors"]
+        rep["candidates"]
             .as_array()
             .unwrap()
             .iter()
@@ -6603,26 +6633,26 @@ def price(x, y):
     // Entry 13: dry-run JSON.
     let dry: serde_json::Value =
         serde_json::from_slice(&run(&["--dry-run", "--format", "json"]).stdout).unwrap();
-    assert_eq!(dry["score_pct"].as_f64(), Some(100.0), "{dry}");
+    assert!(dry["score_pct"].is_null(), "{dry}");
     assert_eq!(dry["dry_run"].as_bool(), Some(true), "{dry}");
-    let survivor_keys: Vec<&str> = dry["survivors"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| s["key"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        survivor_keys.len(),
-        2,
-        "v0.5.0 scripts read survivors[].key"
-    );
+    assert_eq!(dry["survivors"], serde_json::json!([]), "{dry}");
+    assert_eq!(dry["not_run"], serde_json::json!([]), "{dry}");
+    for field in ["tested", "killed", "survived_count", "uncovered_count"] {
+        assert_eq!(dry[field], 0, "{field}: {dry}");
+    }
     let candidates = dry["candidates"].as_array().unwrap();
     let candidate_keys: Vec<&str> = candidates
         .iter()
         .map(|c| c["key"].as_str().unwrap())
         .collect();
-    assert_eq!(candidate_keys, survivor_keys);
+    assert_eq!(candidate_keys.len(), 2, "{dry}");
     assert!(candidates.iter().all(|c| c.get("status").is_none()));
+    let dry_md = String::from_utf8(run(&["--dry-run", "--format", "markdown"]).stdout).unwrap();
+    assert!(dry_md.contains("Dry run: no tests ran"), "{dry_md}");
+    assert!(
+        !dry_md.contains("killed") && !dry_md.contains("survived"),
+        "{dry_md}"
+    );
 
     // Entry 17: the sample rule, in JSON and in the text report.
     let sel = &dry["selection"];
@@ -6655,7 +6685,7 @@ def price(x, y):
         "plain progress is sparse: {stderr}"
     );
     // A single mutant gets no progress lines, and `--only` has no sample rule.
-    let one = run(&["--only", survivor_keys[0], "--format", "json"]);
+    let one = run(&["--only", candidate_keys[0], "--format", "json"]);
     let one_err = String::from_utf8_lossy(&one.stderr);
     assert!(!one_err.contains("mutants ("), "{one_err}");
     let one_report: serde_json::Value = serde_json::from_slice(&one.stdout).unwrap();
@@ -6845,7 +6875,7 @@ fn benchmark_files_are_skipped_and_counted() {
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        text.contains("1 source file(s), 0 test file(s), 4 benchmark file(s) skipped"),
+        text.contains("1 source file, 0 test files, 4 benchmark files skipped"),
         "{text}"
     );
 }
