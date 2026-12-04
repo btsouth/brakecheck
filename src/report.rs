@@ -33,7 +33,7 @@ pub struct RunReport {
     pub workers: usize,
     pub gate_passed: bool,
     pub fail_under: Option<f64>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub cache_hit: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,

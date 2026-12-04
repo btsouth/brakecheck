@@ -204,6 +204,12 @@ fn run() -> Result<ExitCode> {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(out_path, &rendered)?;
+        if report.cache_hit {
+            eprintln!(
+                "brakecheck: wrote {} from cached results; no tests ran (pass --no-cache to run them)",
+                out_path.display()
+            );
+        }
     } else {
         print!("{rendered}");
     }

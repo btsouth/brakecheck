@@ -4558,9 +4558,9 @@ fn cache_key_covers_cmd_script_content() {
     let cmd = format!("{} {}", py_bin(), helper.display());
 
     let (_, first, stderr) = run_app_json(root, cache.path(), &["--cmd", &cmd]);
-    // `cache_hit` is omitted from the JSON when false.
+    // `cache_hit` is always present, `false` when nothing came from the cache.
     assert!(first.is_object(), "stderr: {stderr}");
-    assert!(first.get("cache_hit").is_none(), "first run: {first}");
+    assert_eq!(first["cache_hit"], false, "first run: {first}");
     let (_, again, _) = run_app_json(root, cache.path(), &["--cmd", &cmd]);
     assert_eq!(
         again["cache_hit"], true,
@@ -4575,8 +4575,8 @@ fn cache_key_covers_cmd_script_content() {
     )
     .unwrap();
     let (_, edited, stderr) = run_app_json(root, cache.path(), &["--cmd", &cmd]);
-    assert!(
-        edited.get("cache_hit").is_none(),
+    assert_eq!(
+        edited["cache_hit"], false,
         "edited script must not hit the cache: {edited} stderr: {stderr}"
     );
     assert!(
@@ -4602,7 +4602,7 @@ fn cache_key_ignores_redirected_output_files() {
     );
     let (_, first, stderr) = run_app_json(root, cache.path(), &["--cmd", &cmd]);
     assert!(first.is_object(), "stderr: {stderr}");
-    assert!(first.get("cache_hit").is_none(), "first run: {first}");
+    assert_eq!(first["cache_hit"], false, "first run: {first}");
     assert!(log.exists(), "the command must write its log");
     let (_, again, stderr) = run_app_json(root, cache.path(), &["--cmd", &cmd]);
     assert_eq!(again["cache_hit"], true, "{again} stderr: {stderr}");
@@ -5698,4 +5698,50 @@ fn file_walk_outside_git_skips_tox_and_site_packages() {
         .map(|c| c["file"].as_str().unwrap())
         .collect();
     assert_eq!(files, ["clamp.py"].into(), "{report}");
+}
+
+/// A report written to a file from cached results says so on stderr, since nothing else is
+/// printed and no test ran.
+#[test]
+fn cached_report_written_to_a_file_says_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let out_dir = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("app.py"), CLAMP_PY).unwrap();
+    std::fs::write(root.join("check.py"), CLAMP_CHECK_PY).unwrap();
+    let report_path = out_dir.path().join("report.json");
+    let cmd = format!("{} check.py", py_bin());
+    let run = || {
+        Command::cargo_bin("brakecheck")
+            .unwrap()
+            .arg("-C")
+            .arg(root)
+            .args(["--files", "app.py", "--cmd", &cmd, "--format", "json", "-o"])
+            .arg(&report_path)
+            .env("XDG_CACHE_HOME", cache.path())
+            .output()
+            .unwrap()
+    };
+    let first = run();
+    let stderr = String::from_utf8_lossy(&first.stderr).to_string();
+    assert!(first.status.success(), "{stderr}");
+    assert!(!stderr.contains("from cached results"), "{stderr}");
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert_eq!(report["cache_hit"], false, "{report}");
+
+    let again = run();
+    let stderr = String::from_utf8_lossy(&again.stderr).to_string();
+    assert!(again.status.success(), "{stderr}");
+    assert!(again.stdout.is_empty());
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert_eq!(report["cache_hit"], true, "{report}");
+    let notes: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.contains("from cached results"))
+        .collect();
+    assert_eq!(notes.len(), 1, "{stderr}");
+    assert!(notes[0].contains("report.json"), "{stderr}");
 }
