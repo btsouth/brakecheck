@@ -7097,12 +7097,8 @@ fn isolated_copies_link_node_modules_and_leave_it_intact() {
     assert!(left.is_empty(), "isolated copies left behind: {left:?}");
 }
 
-/// A run that fails after its options were accepted (here a failing baseline) removes the report
-/// an earlier run left at `-o`, so a script that ignores the exit code cannot read stale results.
-/// A usage error leaves the file alone, and so does a failed run when the path is a directory or
-/// a symlink.
 #[test]
-fn a_failed_run_removes_the_stale_report_at_the_output_path() {
+fn a_failed_run_preserves_existing_files_at_the_output_path() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     std::fs::write(root.join("app.py"), CLAMP_PY).unwrap();
@@ -7149,7 +7145,7 @@ fn a_failed_run_removes_the_stale_report_at_the_output_path() {
         assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
         assert!(report.exists(), "{args:?}: {stderr}");
         assert!(
-            !stderr.contains("brakecheck: removed"),
+            !stderr.contains("this run wrote no report"),
             "{args:?}: {stderr}"
         );
     }
@@ -7161,14 +7157,21 @@ fn a_failed_run_removes_the_stale_report_at_the_output_path() {
         stderr.contains("baseline tests failed before mutating"),
         "{stderr}"
     );
-    assert!(
-        !report.exists(),
-        "the stale report is still there: {stderr}"
+    assert_eq!(
+        std::fs::read_to_string(&report).unwrap(),
+        "{\"stale\": true}"
     );
     assert!(
-        stderr.contains("brakecheck: removed ")
-            && stderr.contains("report.json because this run failed and wrote no report"),
+        stderr.contains("report.json was left unchanged; this run wrote no report"),
         "{stderr}"
+    );
+
+    // The output path can accidentally name source rather than a previous report.
+    let out = run("app.py", &root.join("app.py"));
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        std::fs::read_to_string(root.join("app.py")).unwrap(),
+        CLAMP_PY
     );
 
     // A directory at the path is not touched.
@@ -7177,7 +7180,7 @@ fn a_failed_run_removes_the_stale_report_at_the_output_path() {
     let out = run("app.py", &dir);
     assert_eq!(out.status.code(), Some(2));
     assert!(dir.is_dir());
-    assert!(!String::from_utf8_lossy(&out.stderr).contains("brakecheck: removed"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("this run wrote no report"));
 
     // Neither is a symlink, nor the file it points to.
     #[cfg(unix)]
@@ -7191,6 +7194,59 @@ fn a_failed_run_removes_the_stale_report_at_the_output_path() {
         assert!(std::fs::symlink_metadata(&link).is_ok());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "{}");
     }
+}
+
+#[test]
+fn a_timeout_cannot_pass_a_positive_score_gate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join("app.py"),
+        "def clamp(x):\n    if x < 0:\n        return 0\n    return x\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("check.py"),
+        "import time\nfrom app import clamp\nif clamp(-1) != 0:\n    time.sleep(30)\n",
+    )
+    .unwrap();
+    let cmd = format!("{} check.py", py_bin());
+    let report = root.join("report.json");
+    std::fs::write(&report, "old result").unwrap();
+    let out = brakecheck_cmd()
+        .unwrap()
+        .arg("-C")
+        .arg(root)
+        .args(["--files", "app.py", "--cmd", &cmd, "--no-cache", "-j", "1"])
+        .args([
+            "--max-mutants",
+            "1",
+            "--min-timeout-ms",
+            "1000",
+            "--fail-under",
+            "100",
+        ])
+        .args(["--format", "json", "-o"])
+        .arg(&report)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let result: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+    assert_eq!(result["tested"], 1, "{result}");
+    assert_eq!(result["killed"], 0, "{result}");
+    assert_eq!(
+        result["timed_out_mutants"][0]["status"], "timeout",
+        "{result}"
+    );
+    assert_eq!(result["killed_mutants"], serde_json::json!([]), "{result}");
+    assert_eq!(result["score_pct"], 0.0, "{result}");
+    assert_eq!(result["gate_passed"], false, "{result}");
 }
 
 /// `--files benches` on a top-level `benches/` folder: its files are skipped by the default
@@ -7720,6 +7776,77 @@ fn a_staged_run_only_applies_staged_finding_accepts() {
         .map(|f| f["kind"].as_str().unwrap())
         .collect();
     assert_eq!(kinds, ["suppression-added"], "{r}");
+}
+
+#[test]
+fn moving_an_accept_file_to_the_root_is_flagged_in_staged_and_committed_diffs() {
+    let tmp = accept_finding_repo();
+    let root = tmp.path();
+    let (_, before) = audit_json(root, &[]);
+    let key = keys_for(&before, "findings", "test_other")[0].clone();
+    assert!(
+        accept_finding_cmd(root, &key, "runner smoke test")
+            .status
+            .success()
+    );
+    let config = ".brakecheck-accept.toml";
+    let nested = "examples/.brakecheck-accept.toml";
+    std::fs::create_dir(root.join("examples")).unwrap();
+    std::fs::rename(root.join(config), root.join(nested)).unwrap();
+    git(root, &["add", nested]);
+    git(root, &["commit", "-q", "-m", "example config"]);
+    let (_, before_move) = audit_json(root, &[]);
+    assert_eq!(before_move["accepted_count"], 0, "{before_move}");
+
+    git(root, &["mv", nested, config]);
+    std::fs::write(
+        root.join("tests/test_jobs.py"),
+        SAME_NAMED_HOLLOW_PY.replace(
+            "def test_other():\n    run()",
+            "def test_other():\n    run(1)",
+        ),
+    )
+    .unwrap();
+    git(root, &["add", "tests/test_jobs.py"]);
+    let rename = StdCmd::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["diff", "--cached", "--name-status", "--find-renames"])
+        .output()
+        .unwrap();
+    assert!(rename.status.success());
+    assert!(String::from_utf8_lossy(&rename.stdout).contains(&format!("R100\t{nested}\t{config}")));
+
+    for range in ["--staged", "HEAD~1..HEAD"] {
+        if range != "--staged" {
+            git(root, &["commit", "-q", "-m", "activate config"]);
+        }
+        let out = brakecheck_cmd()
+            .unwrap()
+            .arg("-C")
+            .arg(root)
+            .args([range, "--dry-run", "--format", "json"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            keys_for(&r, "accepted_findings", "test_other"),
+            std::slice::from_ref(&key)
+        );
+        assert!(
+            r["hollow_findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| { f["kind"] == "suppression-added" && f["file"] == config }),
+            "{r}"
+        );
+    }
 }
 
 /// An entry that could not apply (its `test` names another test) and is then corrected starts

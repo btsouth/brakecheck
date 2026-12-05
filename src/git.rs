@@ -1155,6 +1155,10 @@ fn parse_unified_diff_with_root(
                 continue;
             } else if let Some(new_path) = line.strip_prefix("rename to ") {
                 let new = unquote_git_path(new_path);
+                if new == ".brakecheck-accept.toml" {
+                    // Moving a nested file here activates its accepts, even without any hunks.
+                    files.entry(new.clone()).or_default();
+                }
                 // A pure rename has no hunks, so this header is the only trace of it.
                 if let Some(old) = rename_from.take()
                     // Only the config at the repo root is read, so a nested one moving with its

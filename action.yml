@@ -153,19 +153,21 @@ runs:
         if [ "$BC_ANNOTATIONS" = "true" ]; then
           MD_ARGS+=(--github-annotations)
         fi
-        set +e
-        brakecheck "${MD_ARGS[@]}"
-        EXIT_CODE=$?
-        if [ "$BC_REVIEW_COMMENTS" = "true" ]; then
-          brakecheck "${COMMON_ARGS[@]}" --format json -o "$REPORT_DIR/brakecheck-report.json" >/dev/null 2>&1 || true
-        fi
-        set -e
-        # Later steps (and users' own steps) read the reports from the workspace.
-        for report in brakecheck-report.md brakecheck-report.json; do
-          if [ -f "$REPORT_DIR/$report" ]; then
-            cp "$REPORT_DIR/$report" "$report"
+        EXIT_CODE=0
+        brakecheck "${MD_ARGS[@]}" || EXIT_CODE=$?
+        # Exit 1 is a valid report that failed a gate; a fatal error produced no result.
+        if [ "$EXIT_CODE" -le 1 ]; then
+          if [ -f "$REPORT_DIR/brakecheck-report.md" ]; then
+            cp "$REPORT_DIR/brakecheck-report.md" brakecheck-report.md
           fi
-        done
+          if [ "$BC_REVIEW_COMMENTS" = "true" ]; then
+            JSON_EXIT=0
+            brakecheck "${COMMON_ARGS[@]}" --format json -o "$REPORT_DIR/brakecheck-report.json" >/dev/null 2>&1 || JSON_EXIT=$?
+            if [ "$JSON_EXIT" -le 1 ] && [ -f "$REPORT_DIR/brakecheck-report.json" ]; then
+              cp "$REPORT_DIR/brakecheck-report.json" brakecheck-report.json
+            fi
+          fi
+        fi
         rm -rf "$REPORT_DIR"
         if [ -s brakecheck-report.md ]; then
           cat brakecheck-report.md >> "$GITHUB_STEP_SUMMARY"

@@ -4,6 +4,13 @@ All notable changes to `brakecheck` are documented here.
 
 ## [0.9.0] - Unreleased
 
+### Trustworthy mutation scores
+
+- A timeout earns no kill credit. One kill and one timeout now score 50%. JSON and MCP reports list timeouts in `timed_out_mutants`, and `killed_mutants` contains only kills. The mutation score and `--fail-under` use the new count.
+- With one worker, Brakecheck rechecks kills that follow a failed or timed-out run, including when it needs to rerun a custom `--cmd` in full. A timeout during a single-test recheck stays a timeout in the report.
+- A run that fails before it can produce a report preserves the existing `-o` file. Scripts should check the exit code before reading it. The GitHub Action publishes reports only from commands that return 0 or 1.
+- JavaScript and TypeScript audit no longer treat application calls named `ok`, `equal`, or `fail` as assertions just because of their names.
+
 ### Accept an audit finding with a reason
 Some tests the audit flags are fine, such as a Go helper process, a test that a call does not raise, or an exact interaction check. After reading one, you can now accept that finding in `.brakecheck-accept.toml` instead of living with the warning:
 
@@ -15,7 +22,7 @@ The key is shown next to each acceptable finding (`zero-assertions`, `weak-asser
 
 - Accepted findings leave `findings`, the counts, the health score and the gates. `brakecheck audit` prints how many were accepted (`--all` lists them) and its JSON has the new fields `accepted_count`, `accepted_findings` and `unused_accepts` (entries that matched nothing).
 - Findings that can be accepted carry a new `key` field in JSON, and the key is shown in the terminal and Markdown reports.
-- A diff run flags a newly added `[[accept_finding]]` entry as `suppression-added`, and lists the accepted findings of tests the change touched, with their reasons, in the new `accepted_findings` field and in the terminal and Markdown reports. `accepted_count` still counts mutants only.
+- A diff run flags a newly added `[[accept_finding]]` entry as `suppression-added`, including when an accept file is moved to the repository root and becomes active. It lists the accepted findings of tests the change touched, with their reasons, in `accepted_findings` and in the terminal and Markdown reports. `accepted_count` still counts mutants only.
 - `brakecheck accept <key>` for mutants and `[[accept]]` entries work as before. brakecheck 0.8.0 and older ignore the new table.
 
 ## [0.8.0] - 2026-12-04

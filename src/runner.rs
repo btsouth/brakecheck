@@ -3044,7 +3044,7 @@ fn strip_ansi(text: &str) -> String {
     out
 }
 
-fn is_kill(status: MutantStatus) -> bool {
+fn is_failed_attempt(status: MutantStatus) -> bool {
     matches!(status, MutantStatus::Killed | MutantStatus::Timeout)
 }
 
@@ -3138,16 +3138,16 @@ impl KillRecheck<'_> {
                 }
             };
             if clean {
-                let (status, _code, _ms, out) =
+                let (status, _code, duration_ms, out) =
                     execute_plan_with_probe(&single, Some(o.id), None, self.timeout);
-                if status == MutantStatus::Killed {
-                    record_failure(o, &out);
-                }
                 if status != MutantStatus::Survived {
                     self.after_failed_rerun();
                 }
-                if is_kill(status) {
-                    o.confirmed = Some(true);
+                if is_failed_attempt(status) {
+                    o.confirmed = (status == MutantStatus::Killed).then_some(true);
+                    o.status = status;
+                    o.duration_ms = duration_ms;
+                    record_failure(o, &out);
                     return Ok(true);
                 }
                 // Passed alone with the mutant on: only the whole command can settle it.
@@ -3170,10 +3170,11 @@ impl KillRecheck<'_> {
         }
         Ok(match status {
             MutantStatus::Killed | MutantStatus::Timeout => {
+                o.confirmed =
+                    (status == MutantStatus::Killed || o.status == status).then_some(true);
                 o.status = status;
                 o.duration_ms = duration_ms;
                 record_failure(o, &out);
-                o.confirmed = Some(true);
                 true
             }
             MutantStatus::Survived => {
@@ -3206,8 +3207,8 @@ struct Progress {
     total: usize,
     tty: bool,
     start: Instant,
-    /// (done, killed, survived, time of the last plain line)
-    state: Mutex<(usize, usize, usize, Instant)>,
+    /// (done, killed, survived, timed out, time of the last plain line)
+    state: Mutex<(usize, usize, usize, usize, Instant)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3237,7 +3238,7 @@ impl Progress {
             total,
             tty,
             start: now,
-            state: Mutex::new((0, 0, 0, now)),
+            state: Mutex::new((0, 0, 0, 0, now)),
         };
         if p.enabled() {
             p.emit(&Self::start_line(phase, total, label));
@@ -3258,14 +3259,22 @@ impl Progress {
         total: usize,
         killed: usize,
         survived: usize,
+        timed_out: usize,
         eta: &str,
     ) -> String {
+        let timeout_note = if timed_out > 0 {
+            format!(", {timed_out} timed out")
+        } else {
+            String::new()
+        };
         match phase {
             ProgressPhase::Mutants => {
-                format!("{done}/{total} mutants ({killed} killed, {survived} survived, ETA {eta})")
+                format!(
+                    "{done}/{total} mutants ({killed} killed, {survived} survived{timeout_note}, ETA {eta})"
+                )
             }
             ProgressPhase::Recheck => format!(
-                "rechecking kills alone: {done}/{total} ({killed} failed again, {survived} passed alone, ETA {eta})"
+                "rechecking kills alone: {done}/{total} ({killed} failed again, {survived} passed alone{timeout_note}, ETA {eta})"
             ),
         }
     }
@@ -3294,18 +3303,19 @@ impl Progress {
         };
         st.0 += 1;
         match status {
-            MutantStatus::Killed | MutantStatus::Timeout => st.1 += 1,
+            MutantStatus::Killed => st.1 += 1,
             MutantStatus::Survived => st.2 += 1,
+            MutantStatus::Timeout => st.3 += 1,
             _ => {}
         }
-        let (done, killed, survived, last) = *st;
+        let (done, killed, survived, timed_out, last) = *st;
         if !Self::should_print(self.tty, done, self.total, last.elapsed()) {
             return;
         }
-        st.3 = Instant::now();
+        st.4 = Instant::now();
         let eta = format_eta(self.start.elapsed(), done, self.total);
         self.emit(&Self::count_line(
-            self.phase, done, self.total, killed, survived, &eta,
+            self.phase, done, self.total, killed, survived, timed_out, &eta,
         ));
     }
 
@@ -3340,7 +3350,7 @@ fn confirm_parallel_kills(
 
 /// See `KillRecheck`. Returns the indexes of the retracted kills and how many kills could not
 /// be rechecked; `warnings` gets what the report should say about the suite itself. Each
-/// rechecked kill is counted on `progress`, started with `count_kills(outcomes)`.
+/// rechecked kill is counted on `progress`, started with `count_recheck_candidates(outcomes)`.
 fn confirm_parallel_kills_with(
     plan: &ExecPlan,
     outcomes: &mut [MutantOutcome],
@@ -3362,7 +3372,7 @@ fn confirm_parallel_kills_with(
     };
     let mut retracted: Vec<usize> = Vec::new();
     for (idx, o) in outcomes.iter_mut().enumerate() {
-        if is_kill(o.status) {
+        if is_failed_attempt(o.status) {
             let kept = recheck.recheck(o)?;
             progress.record(o.status);
             if !kept {
@@ -3380,8 +3390,8 @@ fn any_timed_out(outcomes: &[MutantOutcome]) -> bool {
 
 /// A kill or a timeout is the only thing that can leave the suite broken for the runs after it,
 /// so only then is the control at the end worth a run.
-fn any_killed(outcomes: &[MutantOutcome]) -> bool {
-    outcomes.iter().any(|o| is_kill(o.status))
+fn any_failed_attempt(outcomes: &[MutantOutcome]) -> bool {
+    outcomes.iter().any(|o| is_failed_attempt(o.status))
 }
 
 /// The tests passed before the mutants ran and fail afterwards with every mutant switched off.
@@ -3472,11 +3482,8 @@ fn recheck_warnings(
     warnings
 }
 
-/// At `-j 1`: rechecks each kill in `ids` (kills whose previous run failed or timed out) through
-/// `KillRecheck`, but only where the runner can run the failing test alone: the test must pass
-/// without the mutant and fail with it, and when it passes alone with the mutant the whole
-/// command decides. A kill that does not fail again becomes a survivor with
-/// `unreproduced_failure`. Kills without a single-test rerun keep their verdict, unchecked.
+/// At `-j 1`: recheck kills whose previous run failed or timed out. Use the failing test
+/// when the runner can rerun it alone, or the whole command otherwise.
 fn recheck_kills_after_a_failure(
     plan: &ExecPlan,
     outcomes: &mut [MutantOutcome],
@@ -3487,11 +3494,7 @@ fn recheck_kills_after_a_failure(
     let selected: Vec<usize> = outcomes
         .iter()
         .enumerate()
-        .filter(|(_, o)| {
-            ids.contains(&o.id)
-                && o.status == MutantStatus::Killed
-                && plan.single_test_plan_for(o).is_some()
-        })
+        .filter(|(_, o)| ids.contains(&o.id) && o.status == MutantStatus::Killed)
         .map(|(idx, _)| idx)
         .collect();
     if selected.is_empty() {
@@ -3653,8 +3656,11 @@ fn cmd_ignores_mutated_files(
     })
 }
 
-fn count_kills(outcomes: &[MutantOutcome]) -> usize {
-    outcomes.iter().filter(|o| is_kill(o.status)).count()
+fn count_recheck_candidates(outcomes: &[MutantOutcome]) -> usize {
+    outcomes
+        .iter()
+        .filter(|o| is_failed_attempt(o.status))
+        .count()
 }
 
 fn format_eta(elapsed: Duration, done: usize, total: usize) -> String {
@@ -3828,7 +3834,7 @@ pub fn run_mutants(
             if previous_failed && o.status == MutantStatus::Killed {
                 after_failure.insert(o.id);
             }
-            previous_failed = is_kill(o.status);
+            previous_failed = is_failed_attempt(o.status);
             outcomes.push(o);
         }
         outcomes
@@ -3846,7 +3852,8 @@ pub fn run_mutants(
     let ran_at_once = effective_workers.min(to_execute.len());
     if ran_at_once > 1 {
         executed_outcomes.sort_by_key(|o| o.id);
-        let recheck_progress = Progress::start_recheck(count_kills(&executed_outcomes));
+        let recheck_progress =
+            Progress::start_recheck(count_recheck_candidates(&executed_outcomes));
         let rechecked = confirm_parallel_kills_with(
             plan,
             &mut executed_outcomes,
@@ -3872,7 +3879,7 @@ pub fn run_mutants(
             Duration::from_secs(baseline_timeout_secs.max(5)),
         )?);
     }
-    if any_killed(&executed_outcomes) {
+    if any_failed_attempt(&executed_outcomes) {
         warnings.extend(suite_still_passes_clean(
             plan,
             Duration::from_secs(baseline_timeout_secs.max(5)),
@@ -3992,12 +3999,12 @@ mod tests {
             "rechecking kills alone: 0/3..."
         );
         assert_eq!(
-            Progress::count_line(ProgressPhase::Recheck, 2, 3, 1, 1, "4s"),
+            Progress::count_line(ProgressPhase::Recheck, 2, 3, 1, 1, 0, "4s"),
             "rechecking kills alone: 2/3 (1 failed again, 1 passed alone, ETA 4s)"
         );
         assert_eq!(
-            Progress::count_line(ProgressPhase::Mutants, 2, 3, 1, 1, "4s"),
-            "2/3 mutants (1 killed, 1 survived, ETA 4s)"
+            Progress::count_line(ProgressPhase::Mutants, 2, 3, 1, 0, 1, "4s"),
+            "2/3 mutants (1 killed, 0 survived, 1 timed out, ETA 4s)"
         );
 
         assert_eq!(format_eta(s(10), 0, 4), "0s");
@@ -4885,6 +4892,40 @@ mod tests {
             }
         }
 
+        #[test]
+        fn a_single_test_recheck_timeout_cannot_confirm_a_kill() {
+            let tmp = tempfile::tempdir().unwrap();
+            let log = tmp.path().join("runs");
+            let mut plan = pytest_like_plan(&log, &[]);
+            let ExecPlan::Shell { args, .. } = &mut plan else {
+                panic!("expected a shell plan");
+            };
+            args[1] = format!(
+                "echo \"$__BC_M|$2\" >> '{}'; if [ \"$__BC_M|$2\" = '1|t.py::test_x' ]; then sleep 30; fi",
+                log.display()
+            );
+            let mut outcome = parallel_kill(1, "boom");
+            outcome.failed_test = Some("t.py::test_x".into());
+            let mut outcomes = [outcome];
+            confirm_parallel_kills(
+                &plan,
+                &mut outcomes,
+                Duration::from_millis(500),
+                Duration::from_secs(20),
+                &mut Vec::new(),
+            )
+            .unwrap();
+            assert_eq!(outcomes[0].status, MutantStatus::Timeout);
+            assert_eq!(outcomes[0].confirmed, None);
+            assert_eq!(outcomes[0].failed_test, None);
+            assert!(outcomes[0].duration_ms >= 500, "{outcomes:?}");
+            assert_eq!(
+                outcomes[0].failure_line,
+                Some(format!("timed out after {} ms", outcomes[0].duration_ms))
+            );
+            assert_eq!(runs(&log), ["|t.py::test_x", "1|t.py::test_x"]);
+        }
+
         fn mutant(id: usize) -> Mutant {
             serde_json::from_value(serde_json::json!({
                 "id": id, "file": "calc.py", "language": "python", "line": id, "column": 1,
@@ -5110,13 +5151,33 @@ mod tests {
         }
 
         #[test]
-        fn one_worker_without_a_single_test_rerun_changes_nothing() {
+        fn one_worker_rechecks_a_leftover_with_the_whole_custom_command() {
             let tmp = tempfile::tempdir().unwrap();
-            let (outcomes, _) = run_one_worker(&leftover_plan(tmp.path(), false));
-            // The false kill stays: only a whole-command rerun exists, as the README says.
-            assert_eq!(outcomes[1].status, MutantStatus::Killed);
+            let (outcomes, warnings) = run_one_worker(&leftover_plan(tmp.path(), false));
+            assert_eq!(outcomes[0].status, MutantStatus::Killed);
+            assert_eq!(outcomes[1].status, MutantStatus::Survived);
             assert_eq!(outcomes[1].confirmed, None);
-            assert_eq!(runs(&tmp.path().join("runs")), ["|", "1|", "2|", "3|", "|"]);
+            assert_eq!(
+                outcomes[1].unreproduced_failure.as_deref(),
+                Some("t.py::test_leftover: stale leftover")
+            );
+            assert!(warnings.iter().any(|w| w.contains("passed when rechecked")));
+            assert_eq!(
+                runs(&tmp.path().join("runs")),
+                ["|", "1|", "2|", "3|", "|", "2|", "|"]
+            );
+        }
+
+        #[test]
+        fn one_worker_confirms_a_second_real_kill_with_a_custom_command() {
+            let plan = plan_failing_for(&[1, 2]);
+            let (outcomes, warnings) = run_one_worker(&plan);
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(outcomes[0].status, MutantStatus::Killed);
+            assert_eq!(outcomes[0].confirmed, None);
+            assert_eq!(outcomes[1].status, MutantStatus::Killed);
+            assert_eq!(outcomes[1].confirmed, Some(true));
+            assert_eq!(outcomes[2].status, MutantStatus::Survived);
         }
 
         /// A stand-in for a local `vitest` binary: logs `mutant|args` and fails `negative`
@@ -5460,11 +5521,11 @@ mod tests {
                 o.status = status;
                 vec![o]
             };
-            assert!(any_killed(&with(MutantStatus::Killed)));
-            assert!(any_killed(&with(MutantStatus::Timeout)));
-            assert!(!any_killed(&with(MutantStatus::Survived)));
-            assert!(!any_killed(&with(MutantStatus::CompileError)));
-            assert!(!any_killed(&[]));
+            assert!(any_failed_attempt(&with(MutantStatus::Killed)));
+            assert!(any_failed_attempt(&with(MutantStatus::Timeout)));
+            assert!(!any_failed_attempt(&with(MutantStatus::Survived)));
+            assert!(!any_failed_attempt(&with(MutantStatus::CompileError)));
+            assert!(!any_failed_attempt(&[]));
             assert!(any_timed_out(&with(MutantStatus::Timeout)));
             assert!(!any_timed_out(&with(MutantStatus::Killed)));
         }

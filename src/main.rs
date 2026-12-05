@@ -68,7 +68,8 @@ fn run() -> Result<ExitCode> {
                     fail_on_hollow: eff_fail_on_hollow,
                     fail_under: eff_fail_under,
                     include_suppressions: *include_suppressions,
-                })?;
+                })
+                .inspect_err(|_| warn_existing_report(eff_output.map(|path| path.as_path())))?;
                 let use_color = !*no_color
                     && !cli.no_color
                     && !brakecheck::config::no_color_env_set()
@@ -215,13 +216,8 @@ fn run() -> Result<ExitCode> {
     let report = match brakecheck::run_pipeline(&opts) {
         Ok(report) => report,
         Err(err) => {
-            // A report left at `-o` by an earlier run would read as this run's result. Only
-            // when this run got as far as running tests: a bad range or `--only` key, or a
-            // lock held by another run, leaves the file alone.
-            if brakecheck::tests_were_started()
-                && let Some(ref out_path) = opts.output_path
-            {
-                remove_stale_report(out_path);
+            if brakecheck::tests_were_started() {
+                warn_existing_report(opts.output_path.as_deref());
             }
             return Err(err);
         }
@@ -268,13 +264,12 @@ fn run() -> Result<ExitCode> {
     }
 }
 
-/// Removes the file at `-o` after a failed run, so it cannot be mistaken for this run's report.
-/// Only a regular file: a directory or a symlink is left alone.
-fn remove_stale_report(path: &std::path::Path) {
-    let is_file = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file());
-    if is_file && std::fs::remove_file(path).is_ok() {
+fn warn_existing_report(path: Option<&std::path::Path>) {
+    if let Some(path) = path
+        && std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir())
+    {
         eprintln!(
-            "brakecheck: removed {} because this run failed and wrote no report",
+            "brakecheck: {} was left unchanged; this run wrote no report",
             path.display()
         );
     }

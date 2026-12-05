@@ -101,10 +101,12 @@ pub struct RunReport {
     /// why. Serialized with `status: "not_run"`.
     #[serde(default, with = "not_run_rows")]
     pub not_run: Vec<MutantOutcome>,
-    /// Every killed or timed-out mutant, with the test that failed and its first failure line,
-    /// so a kill can be checked by hand and two runs can be compared.
+    /// Every killed mutant, with the test that failed and its first failure line when known.
     #[serde(default)]
     pub killed_mutants: Vec<MutantOutcome>,
+    /// Runs that exceeded the timeout. They count as attempted, but earn no kill credit.
+    #[serde(default)]
+    pub timed_out_mutants: Vec<MutantOutcome>,
     pub hollow_findings: Vec<HollowFinding>,
     /// Audit findings of tests this change touched that `.brakecheck-accept.toml` accepts.
     /// Not in `hollow_findings` or the gate; `accepted_count` counts mutants only.
@@ -166,18 +168,10 @@ impl RunReport {
             .iter()
             .filter(|o| o.status == MutantStatus::CompileError)
             .count();
-        let killed = outcomes
-            .iter()
-            .filter(|o| o.status == MutantStatus::Killed)
-            .count();
-        let timed_out = outcomes
-            .iter()
-            .filter(|o| o.status == MutantStatus::Timeout)
-            .count();
         let (survived, rest): (Vec<MutantOutcome>, Vec<MutantOutcome>) = outcomes
             .into_iter()
             .partition(|o| o.status == MutantStatus::Survived);
-        let killed_mutants: Vec<MutantOutcome> = rest
+        let (killed_mutants, timed_out_mutants): (Vec<MutantOutcome>, Vec<MutantOutcome>) = rest
             .into_iter()
             .filter(|o| matches!(o.status, MutantStatus::Killed | MutantStatus::Timeout))
             .map(|mut o| {
@@ -189,7 +183,9 @@ impl RunReport {
                 }
                 o
             })
-            .collect();
+            .partition(|o| o.status == MutantStatus::Killed);
+        let killed = killed_mutants.len();
+        let timed_out = timed_out_mutants.len();
 
         // A dry run ran no tests: its mutants are candidates only, never survivors.
         let (candidates, survivors, not_run) = if dry_run {
@@ -217,8 +213,7 @@ impl RunReport {
             .filter(|s| s.covered == Some(false))
             .count();
 
-        let effective_killed = killed + timed_out;
-        let tested = effective_killed + survived_count;
+        let tested = killed + timed_out + survived_count;
         // Unviable and not-run mutants got no verdict. When they outnumber the tested ones (or
         // nothing was tested at all) the score says too little, so `--fail-under` fails.
         // A dry run has neither (no tests ran, so nothing was quarantined or ruled out).
@@ -241,7 +236,7 @@ impl RunReport {
         }
 
         let score_pct = (!dry_run && tested > 0)
-            .then(|| ((effective_killed as f64 / tested as f64) * 1000.0).round() / 10.0);
+            .then(|| ((killed as f64 / tested as f64) * 1000.0).round() / 10.0);
 
         let score_ok = if dry_run {
             true
@@ -276,7 +271,7 @@ impl RunReport {
             total_candidates,
             accepted_count,
             tested,
-            killed: effective_killed,
+            killed,
             timed_out,
             unviable,
             survived_count,
@@ -295,6 +290,7 @@ impl RunReport {
             survivors,
             not_run,
             killed_mutants,
+            timed_out_mutants,
             hollow_findings,
             accepted_findings,
         }
@@ -604,13 +600,18 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
                 } else {
                     String::new()
                 };
+                let timeout_note = if report.timed_out > 0 {
+                    format!(", {} timed out", report.timed_out)
+                } else {
+                    String::new()
+                };
                 let accepted_note = if report.accepted_count > 0 {
                     format!(", {} accepted", report.accepted_count)
                 } else {
                     String::new()
                 };
                 out.push_str(&format!(
-                    "  {}  {} ({}/{} killed, {} survived{uncov_note}{not_run_note}{unviable_note}{accepted_note})\n",
+                    "  {}  {} ({}/{} killed, {} survived{uncov_note}{timeout_note}{not_run_note}{unviable_note}{accepted_note})\n",
                     c_dim("score", color),
                     score_colored,
                     report.killed,
@@ -638,6 +639,7 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
         }
 
         let survivors: Vec<&MutantOutcome> = report.survivors.iter().collect();
+        let timed_out: Vec<&MutantOutcome> = report.timed_out_mutants.iter().collect();
         let skipped: Vec<&MutantOutcome> = report.not_run.iter().collect();
         push_survivor_rows(
             &mut out,
@@ -645,6 +647,15 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
             &format!("SURVIVED ({})", survivors.len()),
             "Tests stayed green even after breaking these lines:",
             "survivors",
+            show_all,
+            color,
+        );
+        push_survivor_rows(
+            &mut out,
+            &timed_out,
+            &format!("TIMED OUT ({})", timed_out.len()),
+            "These mutations exceeded the test timeout and earned no kill credit:",
+            "timed-out mutations",
             show_all,
             color,
         );
@@ -803,6 +814,7 @@ fn push_survivor_rows(
                 Impact::Low => pad_label(s.impact.label()),
             };
             let cov_tag = match s.covered {
+                _ if s.status == MutantStatus::Timeout => String::new(),
                 _ if s.ran == Some(false) => String::new(),
                 Some(false) => format!(" {}", c_red("[not covered]", color)),
                 Some(true) => format!(" {}", c_yellow_bold("[covered, unasserted]", color)),
@@ -835,6 +847,11 @@ fn push_survivor_rows(
                     "        {}\n",
                     c_dim(&format!("test: {nt}"), color)
                 ));
+            }
+            if s.status == MutantStatus::Timeout
+                && let Some(ref failure) = s.failure_line
+            {
+                out.push_str(&format!("        {}\n", c_dim(failure, color)));
             }
         }
         if !show_all && rows.len() > limit {
@@ -1034,6 +1051,11 @@ pub fn render_markdown(report: &RunReport) -> String {
         } else {
             String::new()
         };
+        let timeout_str = if report.timed_out > 0 {
+            format!(" · **{}** timed out", report.timed_out)
+        } else {
+            String::new()
+        };
         let unviable_str = if report.unviable > 0 {
             format!(" · **{}** unviable skipped", report.unviable)
         } else {
@@ -1045,7 +1067,7 @@ pub fn render_markdown(report: &RunReport) -> String {
             String::new()
         };
         md.push_str(&format!(
-            "`{bar}` **{}/{}** mutants killed · **{}** survived{uncov_str}{not_run_str}{unviable_str}{accepted_str} · **{issues}** · **{:.2}s** (`{}`)\n\n",
+            "`{bar}` **{}/{}** mutants killed · **{}** survived{uncov_str}{timeout_str}{not_run_str}{unviable_str}{accepted_str} · **{issues}** · **{:.2}s** (`{}`)\n\n",
             report.killed,
             report.tested,
             report.survived_count,
@@ -1087,6 +1109,17 @@ pub fn render_markdown(report: &RunReport) -> String {
         "surviving mutations",
     );
     let skipped: Vec<MdRow> = report.not_run.iter().map(MdRow::outcome).collect();
+    let timed_out: Vec<MdRow> = report
+        .timed_out_mutants
+        .iter()
+        .map(MdRow::outcome)
+        .collect();
+    push_markdown_rows(
+        &mut md,
+        &timed_out,
+        "### Timed-out mutations (no kill credit)",
+        "timed-out mutations",
+    );
     push_markdown_rows(
         &mut md,
         &skipped,
@@ -1930,8 +1963,6 @@ mod tests {
             o.failed_test = failed.map(str::to_string);
             o
         };
-        let mut timed_out = with(Some("tests/test_calc.py::test_neg"));
-        timed_out.status = MutantStatus::Timeout;
         let mut survivor = outcome(9, MutantStatus::Survived);
         survivor.hint = survivor_hint.into();
         let r = build(
@@ -1944,7 +1975,6 @@ mod tests {
                 with(Some("tests.test_calc.TestCalc.test_neg")),
                 with(Some("clamp > keeps zero")),
                 with(None),
-                timed_out,
                 survivor,
             ],
             false,
@@ -1967,7 +1997,6 @@ mod tests {
                 None,
                 None,
                 None,
-                Some("tests/test_calc.py"),
             ]
         );
         for k in &r.killed_mutants {
@@ -1980,6 +2009,45 @@ mod tests {
         assert_eq!(r.survivors[0].hint, survivor_hint);
         let v = serde_json::to_value(&r).unwrap();
         assert!(v["killed_mutants"][0]["hint"].is_string(), "{v}");
+    }
+
+    #[test]
+    fn timeouts_stay_in_the_denominator_and_are_reported_separately() {
+        let mut timeout = outcome(2, MutantStatus::Timeout);
+        timeout.covered = Some(true);
+        timeout.failure_line = Some("timed out after 4000 ms".into());
+        let r = build(
+            vec![outcome(1, MutantStatus::Killed), timeout],
+            false,
+            Some(60.0),
+            None,
+        );
+        assert_eq!(
+            (r.tested, r.killed, r.timed_out, r.score_pct),
+            (2, 1, 1, Some(50.0))
+        );
+        assert!(!r.gate_passed);
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["killed_mutants"].as_array().unwrap().len(), 1);
+        assert_eq!(json["timed_out_mutants"][0]["status"], "timeout");
+        assert_eq!(
+            json["timed_out_mutants"][0]["failure_line"],
+            "timed out after 4000 ms"
+        );
+        let terminal = render_terminal(&r, false, false);
+        assert!(
+            terminal.contains("1/2 killed, 0 survived, 1 timed out"),
+            "{terminal}"
+        );
+        assert!(terminal.contains("timed out after 4000 ms"), "{terminal}");
+        assert!(!terminal.contains("covered, unasserted"), "{terminal}");
+        let markdown = render_markdown(&r);
+        assert!(markdown.contains("**1** timed out"), "{markdown}");
+        assert!(
+            markdown.contains("### Timed-out mutations (no kill credit)"),
+            "{markdown}"
+        );
+        assert_eq!(render_github_annotations(&r), "");
     }
 
     #[test]
