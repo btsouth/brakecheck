@@ -1,0 +1,71 @@
+name: Brakecheck Marketplace smoke
+
+on:
+  push:
+    branches: [smoke/marketplace-0.9.1]
+
+permissions:
+  contents: read
+
+jobs:
+  refund-example:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - example: missing-assertion
+            threshold: '100'
+            expected: failure
+            badge: FAIL
+          - example: score-equals-threshold
+            threshold: '0'
+            expected: success
+            badge: PASS
+          - example: duplicate-refund-assertion
+            threshold: '100'
+            expected: success
+            badge: PASS
+    runs-on: ubuntu-latest
+    name: ${{ matrix.example }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Add the duplicate refund assertion
+        if: matrix.example == 'duplicate-refund-assertion'
+        run: |
+          cat >> tests/test_refunds.py <<'PY'
+
+              def test_rejects_a_duplicate_refund(self):
+                  self.assertFalse(approve_refund(500, "admin", already_refunded=True))
+          PY
+      - name: Run the published-ref candidate Action
+        id: brakecheck
+        continue-on-error: true
+        uses: btsouth/brakecheck@f231fb1e94368706234daf811ec8a9fe1f7867ae
+        with:
+          range: 'HEAD^..HEAD'
+          cmd: 'python3 -m unittest'
+          fail-under: ${{ matrix.threshold }}
+          comment: 'false'
+          review-comments: 'true'
+      - name: Verify gate, report and duplicate-refund verdict
+        env:
+          ACTUAL: ${{ steps.brakecheck.outcome }}
+          EXPECTED: ${{ matrix.expected }}
+          BADGE: ${{ matrix.badge }}
+          THRESHOLD: ${{ matrix.threshold }}
+          EXAMPLE: ${{ matrix.example }}
+        run: |
+          test "$ACTUAL" = "$EXPECTED"
+          head -n 1 brakecheck-report.md | grep -F "$BADGE"
+          grep -Fx "Mutation score threshold **$THRESHOLD%**." brakecheck-report.md
+          jq -e '.cache_hit' brakecheck-report.json
+          if [[ "$EXAMPLE" == duplicate-refund-assertion ]]; then
+            jq -e '.killed_mutants | any(.kind == "guard-delete" and (.original | contains("already_refunded")))' brakecheck-report.json
+          else
+            jq -e '.survivors | any(.kind == "guard-delete" and (.original | contains("already_refunded")))' brakecheck-report.json
+          fi
