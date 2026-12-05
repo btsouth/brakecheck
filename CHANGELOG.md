@@ -2,6 +2,10 @@
 
 All notable changes to `brakecheck` are documented here.
 
+## [0.9.2] - Unreleased
+
+- The GitHub Action uses the name **Brakecheck Test Quality** for its Marketplace listing. Existing workflow references to `btsouth/brakecheck` continue to work.
+
 ## [0.9.1] - 2026-12-05
 
 - PR reports show the configured mutation threshold and reflect the score gate result, including a score exactly at the threshold. Cached reports identify themselves.
