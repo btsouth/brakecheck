@@ -8207,6 +8207,18 @@ fn changed_test_context_is_audited_without_a_body_edit() {
             "describe('new suite', () => {\n    test('sample', () => run());\n});\n",
             "sample",
         ),
+        (
+            "tests/cfg.rs",
+            "#[cfg(windows)]\n\nmod cases {\n    #[test]\n    fn sample() {}\n}\n",
+            "\nmod cases {\n    #[test]\n    fn sample() {}\n}\n",
+            "sample",
+        ),
+        (
+            "tests/test_demo.py",
+            "@pytest.mark.usefixtures('data')\n\ndef test_demo():\n    run()\n",
+            "\ndef test_demo():\n    run()\n",
+            "test_demo",
+        ),
     ];
     for (rel, before, after, name) in variants {
         let tmp = accept_finding_repo();
@@ -8250,10 +8262,10 @@ fn deleting_only_a_should_panic_attribute_still_audits_the_test() {
     let tmp = accept_finding_repo();
     let root = tmp.path();
     let path = root.join("tests/panic.rs");
-    std::fs::write(&path, "#[test]\n#[should_panic]\nfn sample() {}\n").unwrap();
+    std::fs::write(&path, "#[test]\n\n#[should_panic]\n\nfn sample() {}\n").unwrap();
     git(root, &["add", "."]);
     git(root, &["commit", "-q", "-m", "expect panic"]);
-    std::fs::write(path, "#[test]\nfn sample() {}\n").unwrap();
+    std::fs::write(path, "#[test]\n\n\nfn sample() {}\n").unwrap();
     let out = brakecheck_cmd()
         .unwrap()
         .arg("-C")
@@ -8276,4 +8288,36 @@ fn deleting_only_a_should_panic_attribute_still_audits_the_test() {
     let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(keys_for(&r, "hollow_findings", "sample").len(), 1, "{r}");
     assert_eq!(r["total_candidates"], 0, "{r}");
+}
+
+#[test]
+fn deleting_a_comment_does_not_report_an_unchanged_hollow_test() {
+    let tmp = accept_finding_repo();
+    let root = tmp.path();
+    let path = root.join("tests/test_comment.py");
+    let test = "def test_demo():\n    run()\n";
+    std::fs::write(&path, format!("# spare comment\n{test}")).unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "original test"]);
+    std::fs::write(path, test).unwrap();
+    let out = brakecheck_cmd()
+        .unwrap()
+        .arg("-C")
+        .arg(root)
+        .args([
+            "--uncommitted",
+            "--dry-run",
+            "--fail-on-hollow",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["hollow_findings"], serde_json::json!([]));
 }

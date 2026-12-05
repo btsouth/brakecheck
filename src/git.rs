@@ -2,7 +2,6 @@ use crate::hollow::{FindingKind, FindingSeverity, HollowFinding};
 use crate::lang::{is_file_suppression_line, is_inline_suppression_line};
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,23 +14,10 @@ pub struct DiffScope {
     pub(crate) snapshot: DiffSnapshot,
     /// Relative path (from git repo root) -> 1-based changed/added line numbers in the current file.
     pub changed_lines: ChangedLines,
-    pub(crate) deletion_neighbors: ChangedLines,
+    pub(crate) deletion_files: BTreeSet<String>,
+    pub(crate) baseline: Option<DiffSnapshot>,
     /// Test-tampering findings detected directly from removed/added lines in test/config diffs.
     pub tampering_findings: Vec<HollowFinding>,
-}
-
-impl DiffScope {
-    /// A deletion can weaken the surrounding test without adding any lines to mutate.
-    pub(crate) fn audit_lines<'a>(
-        &self,
-        path: &str,
-        added: &'a BTreeSet<usize>,
-    ) -> Cow<'a, BTreeSet<usize>> {
-        match self.deletion_neighbors.get(path) {
-            Some(lines) => Cow::Owned(added.union(lines).copied().collect()),
-            None => Cow::Borrowed(added),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -747,7 +733,7 @@ pub fn resolve_diff(
         DiffSnapshot::Worktree
     };
 
-    let (mut changed_lines, mut tampering_findings, deletion_neighbors) =
+    let (mut changed_lines, mut tampering_findings, deletion_files) =
         parse_unified_diff_with_root(&raw_diff, Some((repo_dir, &snapshot)));
 
     // Filter out legitimate Playwright `addInitScript` browser bridge lines using full-file context.
@@ -897,7 +883,8 @@ pub fn resolve_diff(
         label,
         snapshot,
         changed_lines,
-        deletion_neighbors,
+        deletion_files,
+        baseline: accept_base_rev.map(DiffSnapshot::Commit),
         tampering_findings,
     })
 }
@@ -1121,10 +1108,10 @@ fn diff_header_path(rest: &str, side: &str) -> Option<String> {
 fn parse_unified_diff_with_root(
     raw: &str,
     source: Option<(&Path, &DiffSnapshot)>,
-) -> (ChangedLines, Vec<HollowFinding>, ChangedLines) {
+) -> (ChangedLines, Vec<HollowFinding>, BTreeSet<String>) {
     let mut file_src_cache: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut files: ChangedLines = BTreeMap::new();
-    let mut deletion_neighbors: ChangedLines = BTreeMap::new();
+    let mut deletion_files = BTreeSet::new();
     let mut tampering: Vec<HollowFinding> = Vec::new();
     let mut cur_old_file: Option<String> = None;
     let mut cur_file: Option<String> = None;
@@ -1346,9 +1333,7 @@ fn parse_unified_diff_with_root(
                         set.insert(ln);
                     }
                 } else if is_test_file(f) || f.ends_with(".rs") {
-                    let lines = deletion_neighbors.entry(f.clone()).or_default();
-                    // Git's zero-length range is anchored after `start`, or before line 1.
-                    lines.extend([start.max(1), start.saturating_add(1)]);
+                    deletion_files.insert(f.clone());
                 }
             }
         } else if !in_file_header && let Some(f) = &cur_file {
@@ -1542,7 +1527,7 @@ fn parse_unified_diff_with_root(
         }
     }
 
-    (files, tampering, deletion_neighbors)
+    (files, tampering, deletion_files)
 }
 
 #[cfg(test)]

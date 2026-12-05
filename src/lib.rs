@@ -237,7 +237,8 @@ fn scope_from_explicit_files(repo_dir: &Path, files: &[String]) -> Result<DiffSc
         label,
         snapshot: git::DiffSnapshot::Worktree,
         changed_lines,
-        deletion_neighbors: BTreeMap::new(),
+        deletion_files: BTreeSet::new(),
+        baseline: None,
         tampering_findings: Vec::new(),
     })
 }
@@ -697,6 +698,48 @@ fn assign_diff_finding_keys(findings: &mut [HollowFinding], ctx: &lang::AuditCon
     }
 }
 
+/// A deletion-only hunk has no new line to audit. Compare full-file findings in both
+/// snapshots to catch newly hollow tests without reporting existing findings next to a deletion.
+fn audit_changed_file(
+    rel: &str,
+    lang_id: LanguageId,
+    source: &str,
+    added: &BTreeSet<usize>,
+    audit_ctx: &lang::AuditContext,
+    deletion_baseline: Option<&lang::AuditContext>,
+) -> Result<hollow::FileAuditResult> {
+    let mut result =
+        lang::audit_hollow_tests_detailed(rel, lang_id, source, added, false, audit_ctx)?;
+    let Some(baseline) = deletion_baseline else {
+        return Ok(result);
+    };
+    let Some(old_source) = baseline.read(rel) else {
+        return Ok(result);
+    };
+    let old = lang::audit_file_full(rel, lang_id, &old_source, false, baseline)?;
+    let new = lang::audit_file_full(rel, lang_id, source, false, audit_ctx)?;
+    let old_keys: BTreeSet<&str> = old
+        .findings
+        .iter()
+        .filter_map(|f| f.key.as_deref())
+        .collect();
+    let mut emitted: BTreeSet<(String, usize)> = result
+        .findings
+        .iter()
+        .filter_map(|f| f.key.as_ref().map(|key| (key.clone(), f.line)))
+        .collect();
+    for f in new.findings {
+        if let Some(key) = &f.key
+            && !old_keys.contains(key.as_str())
+            && emitted.insert((key.clone(), f.line))
+        {
+            result.findings.push(f);
+        }
+    }
+    result.tests_scanned = new.tests_scanned;
+    Ok(result)
+}
+
 /// Findings of the diff audit without `all`/`paths` (MCP `audit_tests`), with accepts applied.
 #[derive(Debug, Clone, Default)]
 pub struct StaticAuditResult {
@@ -711,10 +754,16 @@ pub fn run_static_audit_only(repo_dir: &Path, range: Option<&str>) -> Result<Sta
     let fc: FileConfig = scope.snapshot.read_toml(&repo_root, ".brakecheck.toml")?;
     let mut findings = std::mem::take(&mut scope.tampering_findings);
     let audit_ctx = lang::AuditContext::for_diff(&repo_root, &scope.snapshot);
+    let baseline = scope
+        .baseline
+        .as_ref()
+        .map(|s| lang::AuditContext::for_diff(&repo_root, s));
 
-    for (rel_path, added) in &scope.changed_lines {
-        let lines = scope.audit_lines(rel_path, added);
-        if lines.is_empty() || is_ignored(rel_path, &fc.ignore) {
+    for (rel_path, lines) in &scope.changed_lines {
+        let deletion_baseline = baseline
+            .as_ref()
+            .filter(|_| scope.deletion_files.contains(rel_path));
+        if (lines.is_empty() && deletion_baseline.is_none()) || is_ignored(rel_path, &fc.ignore) {
             continue;
         }
         let Some(lang_id) = LanguageId::from_path(rel_path) else {
@@ -724,10 +773,16 @@ pub fn run_static_audit_only(repo_dir: &Path, range: Option<&str>) -> Result<Sta
             continue;
         }
         if let Some(src) = audit_ctx.read(rel_path)
-            && let Ok(mut file_findings) =
-                lang::audit_hollow_tests(rel_path, lang_id, &src, &lines, &audit_ctx)
+            && let Ok(mut audit) = audit_changed_file(
+                rel_path,
+                lang_id,
+                &src,
+                lines,
+                &audit_ctx,
+                deletion_baseline,
+            )
         {
-            findings.append(&mut file_findings);
+            findings.append(&mut audit.findings);
         }
     }
 
@@ -1963,6 +2018,10 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
     let mut path_filtered = 0usize;
     let mut path_kept_sources = 0usize;
     let audit_ctx = lang::AuditContext::for_diff(&opts.repo_dir, &scope.snapshot);
+    let baseline = scope
+        .baseline
+        .as_ref()
+        .map(|s| lang::AuditContext::for_diff(&opts.repo_dir, s));
     let snapshot_config: Option<FileConfig> =
         if opts.no_hollow || matches!(scope.snapshot, git::DiffSnapshot::Worktree) {
             None
@@ -1982,10 +2041,12 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             opts.no_default_ignore_cli || c.no_default_ignore.unwrap_or(false)
         });
     for (rel_path, lines) in &scope.changed_lines {
-        let audit_lines = scope.audit_lines(rel_path, lines);
+        let deletion_baseline = baseline
+            .as_ref()
+            .filter(|_| scope.deletion_files.contains(rel_path));
         let audit_path = !opts.no_hollow && !is_ignored(rel_path, audit_ignore);
         let ignored_for_mutation = is_ignored(rel_path, &opts.ignore_globs);
-        if (lines.is_empty() && (!audit_path || audit_lines.is_empty()))
+        if (lines.is_empty() && (!audit_path || deletion_baseline.is_none()))
             || (ignored_for_mutation && !audit_path)
         {
             continue;
@@ -2014,13 +2075,13 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             };
             test_files += 1;
             if audit_path
-                && let Ok(mut audit_res) = lang::audit_hollow_tests_detailed(
+                && let Ok(mut audit_res) = audit_changed_file(
                     rel_path,
                     lang_id,
                     &src,
-                    &audit_lines,
-                    false,
+                    lines,
                     &audit_ctx,
+                    deletion_baseline,
                 )
             {
                 tests_audited += audit_res.tests_scanned;
@@ -2033,13 +2094,13 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                     || audit_no_default_ignore
                     || !is_on_default_ignore_list(rel_path))
                 && let Some(src) = scope.snapshot.read(&opts.repo_dir, rel_path)
-                && let Ok(mut inline_res) = lang::audit_hollow_tests_detailed(
+                && let Ok(mut inline_res) = audit_changed_file(
                     rel_path,
                     lang_id,
                     &src,
-                    &audit_lines,
-                    false,
+                    lines,
                     &audit_ctx,
+                    deletion_baseline,
                 )
             {
                 tests_audited += inline_res.tests_scanned;
