@@ -1266,31 +1266,27 @@ pub fn audit_hollow_tests_with_ctx(
         inline_test_lines: &mut usize,
         findings: &mut Vec<HollowFinding>,
     ) {
-        if node.kind() == "function_item" && touches_changed_lines(node, changed_lines) {
+        if node.kind() == "function_item"
+            && (touches_changed_lines(node, changed_lines)
+                || super::rust_attributes(node)
+                    .any(|attr| touches_changed_lines(attr, changed_lines)))
+        {
             let mut is_test = false;
             let mut is_should_panic = false;
             let mut ignore_sev: Option<FindingSeverity> = None;
-            let mut prev = node.prev_sibling();
-            while let Some(sib) = prev {
-                if sib.kind() == "attribute_item" {
-                    let attr = node_text(sib, source);
-                    if is_rust_test_attr(attr) {
-                        is_test = true;
-                    }
-                    if attr.contains("should_panic") {
-                        is_should_panic = true;
-                    }
-                    if let Some(sev) = classify_rust_ignore_attr(sib, source) {
-                        ignore_sev = Some(match ignore_sev {
-                            Some(prev) => prev.min(sev),
-                            None => sev,
-                        });
-                    }
-                    prev = sib.prev_sibling();
-                } else if matches!(sib.kind(), "line_comment" | "block_comment") {
-                    prev = sib.prev_sibling();
-                } else {
-                    break;
+            for sib in super::rust_attributes(node) {
+                let attr = node_text(sib, source);
+                if is_rust_test_attr(attr) {
+                    is_test = true;
+                }
+                if attr.contains("should_panic") {
+                    is_should_panic = true;
+                }
+                if let Some(sev) = classify_rust_ignore_attr(sib, source) {
+                    ignore_sev = Some(match ignore_sev {
+                        Some(prev) => prev.min(sev),
+                        None => sev,
+                    });
                 }
             }
 

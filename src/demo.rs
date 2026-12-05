@@ -103,6 +103,7 @@ class TestRefunds(unittest.TestCase):
         show_all: true,
         isolated: true,
         no_default_ignore: false,
+        no_default_ignore_cli: false,
         no_cache: true,
         no_hollow: false,
         ignore_globs: Vec::new(),

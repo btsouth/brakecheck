@@ -1974,6 +1974,11 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
     let audit_ignore = snapshot_config
         .as_ref()
         .map_or(opts.ignore_globs.as_slice(), |c| c.ignore.as_slice());
+    let audit_no_default_ignore = snapshot_config
+        .as_ref()
+        .map_or(opts.no_default_ignore, |c| {
+            opts.no_default_ignore_cli || c.no_default_ignore.unwrap_or(false)
+        });
     for (rel_path, lines) in &scope.changed_lines {
         let audit_path = !opts.no_hollow && !is_ignored(rel_path, audit_ignore);
         let ignored_for_mutation = is_ignored(rel_path, &opts.ignore_globs);
@@ -2012,31 +2017,11 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                 hollow_findings.append(&mut audit_res.findings);
             }
         } else {
-            // Skip default-excluded non-production files (config files, conftest.py, build.rs, benches,
-            // examples, migrations, scripts, generated files) unless explicitly passed via `--files` or `--no-default-ignore`.
-            if !explicit_files_mode && !opts.no_default_ignore && is_default_ignored(rel_path) {
-                if is_benchmark_file(rel_path) {
-                    if in_scope {
-                        benchmark_files_skipped += 1;
-                    }
-                    // A file that only the benchmark patterns skip is not mutated, but its inline
-                    // Rust tests are still audited, as they were before those patterns existed.
-                    if lang_id == LanguageId::Rust
-                        && audit_path
-                        && !is_on_default_ignore_list(rel_path)
-                        && let Some(src) = scope.snapshot.read(&opts.repo_dir, rel_path)
-                        && let Ok(mut inline_res) = lang::audit_hollow_tests_detailed(
-                            rel_path, lang_id, &src, lines, false, &audit_ctx,
-                        )
-                    {
-                        tests_audited += inline_res.tests_scanned;
-                        hollow_findings.append(&mut inline_res.findings);
-                    }
-                }
-                continue;
-            }
             if lang_id == LanguageId::Rust
                 && audit_path
+                && (explicit_files_mode
+                    || audit_no_default_ignore
+                    || !is_on_default_ignore_list(rel_path))
                 && let Some(src) = scope.snapshot.read(&opts.repo_dir, rel_path)
                 && let Ok(mut inline_res) = lang::audit_hollow_tests_detailed(
                     rel_path, lang_id, &src, lines, false, &audit_ctx,
@@ -2044,6 +2029,14 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             {
                 tests_audited += inline_res.tests_scanned;
                 hollow_findings.append(&mut inline_res.findings);
+            }
+            // Default exclusions select mutations. Benchmark locations may still contain
+            // inline Rust tests, which the audit above checks separately.
+            if !explicit_files_mode && !opts.no_default_ignore && is_default_ignored(rel_path) {
+                if is_benchmark_file(rel_path) && in_scope {
+                    benchmark_files_skipped += 1;
+                }
+                continue;
             }
             if !in_scope {
                 continue;
@@ -2133,16 +2126,15 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
     });
     assign_diff_finding_keys(&mut hollow_findings, &audit_ctx);
 
-    let accepted_file = AcceptedSurvivorsFile::load(&opts.repo_dir)?;
-    let finding_accepts = if matches!(scope.snapshot, git::DiffSnapshot::Worktree) {
-        accepted_file.accept_finding.clone()
-    } else {
-        scope
-            .snapshot
-            .read_toml::<AcceptedSurvivorsFile>(&opts.repo_dir, AcceptedSurvivorsFile::FILENAME)?
-            .accept_finding
-    };
-    let split = apply_finding_accepts(hollow_findings, &finding_accepts);
+    let accepted_file: AcceptedSurvivorsFile =
+        if matches!(scope.snapshot, git::DiffSnapshot::Worktree) {
+            AcceptedSurvivorsFile::load(&opts.repo_dir)?
+        } else {
+            scope
+                .snapshot
+                .read_toml(&opts.repo_dir, AcceptedSurvivorsFile::FILENAME)?
+        };
+    let split = apply_finding_accepts(hollow_findings, &accepted_file.accept_finding);
     let hollow_findings = split.kept;
     let accepted_findings = split.accepted;
 
@@ -3059,6 +3051,7 @@ mod tests {
             show_all: false,
             isolated: true,
             no_default_ignore: false,
+            no_default_ignore_cli: false,
             no_cache: true,
             no_hollow: true,
             ignore_globs: Vec::new(),

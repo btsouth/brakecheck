@@ -291,12 +291,43 @@ fn key_test_findings(findings: &mut [HollowFinding], node: Node<'_>, source: &st
         if let Some(name) = name {
             identity.push(parent.kind());
             identity.push(node_text(name, source));
+            push_declaration_attributes(&mut identity, parent, source);
         }
     }
+    push_declaration_attributes(&mut identity, node, source);
     identity.push(node_text(node, source));
     for finding in findings.iter_mut().filter(|f| f.kind.is_acceptable()) {
         finding.key = Some(crate::hollow::finding_key(finding, &identity));
     }
+}
+
+fn push_declaration_attributes<'src>(
+    identity: &mut Vec<&'src str>,
+    node: Node<'_>,
+    source: &'src str,
+) {
+    if matches!(node.kind(), "function_item" | "mod_item") {
+        identity.extend(rust_attributes(node).map(|attr| node_text(attr, source)));
+    } else if let Some(parent) = node.parent().filter(|n| n.kind() == "decorated_definition") {
+        let mut cursor = parent.walk();
+        identity.extend(
+            parent
+                .named_children(&mut cursor)
+                .filter(|n| n.kind() == "decorator")
+                .map(|attr| node_text(attr, source)),
+        );
+    }
+}
+
+fn rust_attributes(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    std::iter::successors(node.prev_named_sibling(), |n| n.prev_named_sibling())
+        .take_while(|n| {
+            matches!(
+                n.kind(),
+                "attribute_item" | "line_comment" | "block_comment"
+            )
+        })
+        .filter(|n| n.kind() == "attribute_item")
 }
 
 pub fn node_line(node: Node<'_>) -> usize {

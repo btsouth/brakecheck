@@ -7804,7 +7804,12 @@ fn a_staged_audit_ignores_unstaged_test_content() {
         staged.replace("run(2)", "assert run(2) == 2"),
     )
     .unwrap();
-    std::fs::write(root.join(".brakecheck.toml"), "ignore = [\"tests/**\"]\n").unwrap();
+    std::fs::write(
+        root.join(".brakecheck.toml"),
+        "base = \"HEAD\"\nignore = [\"tests/**\"]\n",
+    )
+    .unwrap();
+    std::fs::write(root.join(".brakecheck-accept.toml"), "[[invalid\n").unwrap();
     let out = brakecheck_cmd()
         .unwrap()
         .arg("-C")
@@ -7821,6 +7826,46 @@ fn a_staged_audit_ignores_unstaged_test_content() {
     assert_eq!(out.status.code(), Some(1));
     let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(keys_for(&r, "hollow_findings", "test_other"), staged_key);
+    assert_eq!(r["diff_range"], "staged");
+}
+
+#[test]
+fn staged_inline_audit_keeps_the_indexed_default_ignore_setting() {
+    let tmp = accept_finding_repo();
+    let root = tmp.path();
+    std::fs::create_dir(root.join("scripts")).unwrap();
+    let config = root.join(".brakecheck.toml");
+    std::fs::write(&config, "base = \"HEAD\"\nno_default_ignore = true\n").unwrap();
+    git(root, &["add", ".brakecheck.toml"]);
+    git(root, &["commit", "-q", "-m", "audit scripts"]);
+    std::fs::write(
+        root.join("scripts/runner.rs"),
+        "#[test]\nfn sample() { run(); }\n",
+    )
+    .unwrap();
+    git(root, &["add", "scripts/runner.rs"]);
+    std::fs::write(config, "no_default_ignore = false\n").unwrap();
+    let out = brakecheck_cmd()
+        .unwrap()
+        .arg("-C")
+        .arg(root)
+        .args([
+            "--staged",
+            "--dry-run",
+            "--fail-on-hollow",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(keys_for(&r, "hollow_findings", "sample").len(), 1, "{r}");
 }
 
 #[test]
@@ -8088,4 +8133,49 @@ fn fixing_an_accepted_test_cannot_transfer_its_exception_to_another_declaration(
     assert_eq!(r["accepted_findings"], serde_json::json!([]));
     let (_, audit) = audit_json(root, &[]);
     assert_eq!(audit["unused_accepts"][0]["key"], keys[0]);
+}
+
+#[test]
+fn an_accept_does_not_follow_a_rust_test_attribute_to_another_declaration() {
+    let tmp = accept_finding_repo();
+    let root = tmp.path();
+    let path = root.join("tests/cfg.rs");
+    let unix = "#[cfg(unix)]\n#[test]\nfn sample() { run(); }\n\n#[cfg(windows)]\nfn sample() { run(); }\n";
+    let windows = "#[cfg(unix)]\nfn sample() { run(); }\n\n#[cfg(windows)]\n#[test]\nfn sample() { run(); }\n";
+    std::fs::write(&path, unix).unwrap();
+    let (_, before) = audit_json(root, &[]);
+    let old_key = keys_for(&before, "findings", "sample")[0].clone();
+    assert!(
+        accept_finding_cmd(root, &old_key, "Unix smoke test")
+            .status
+            .success()
+    );
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "accept Unix test"]);
+    std::fs::write(path, windows).unwrap();
+
+    let out = brakecheck_cmd()
+        .unwrap()
+        .arg("-C")
+        .arg(root)
+        .args([
+            "--uncommitted",
+            "--dry-run",
+            "--fail-on-hollow",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let keys = keys_for(&r, "hollow_findings", "sample");
+    assert_eq!(keys.len(), 1, "{r}");
+    assert_ne!(keys[0], old_key, "{r}");
+    assert_eq!(r["accepted_findings"], serde_json::json!([]));
 }

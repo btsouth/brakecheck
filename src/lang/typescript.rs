@@ -701,6 +701,7 @@ const NODE_ASSERT_FNS: &[&str] = &[
     "notStrictEqual",
     "deepStrictEqual",
     "notDeepStrictEqual",
+    "partialDeepStrictEqual",
     "deepEqual",
     "notDeepEqual",
     "equal",
@@ -2766,6 +2767,7 @@ test("Vitest assert", () => { vitestAssert.isTrue(load()); });
 import assert = require('node:assert/strict');
 import foreignAssert = require('./application');
 import /* comment */ type typeAssert = require('node:assert/strict');
+test("Node partial deep", () => { assert.partialDeepStrictEqual(load(), { ready: true }); });
 test("match", () => { assert.match(load(), /ready/); });
 test("doesNotMatch", () => { assert.doesNotMatch(load(), /error/); });
 test("ifError", () => { assert.ifError(loadError()); });

@@ -452,6 +452,7 @@ pub struct RunOptions {
     pub show_all: bool,
     pub isolated: bool,
     pub no_default_ignore: bool,
+    pub(crate) no_default_ignore_cli: bool,
     pub no_cache: bool,
     pub no_hollow: bool,
     pub ignore_globs: Vec<String>,
@@ -847,7 +848,11 @@ impl RunOptions {
         let start_dir = std::fs::canonicalize(&cli.dir).unwrap_or_else(|_| cli.dir.clone());
         let repo_root =
             crate::git::find_repo_root(&start_dir).unwrap_or_else(|_| start_dir.clone());
-        let fc = FileConfig::load(&repo_root)?;
+        let fc: FileConfig = if cli.staged && cli.range.is_none() && cli.files.is_empty() {
+            crate::git::DiffSnapshot::Index.read_toml(&repo_root, ".brakecheck.toml")?
+        } else {
+            FileConfig::load(&repo_root)?
+        };
         let no_default_ignore = cli.no_default_ignore || fc.no_default_ignore.unwrap_or(false);
         let files = resolve_explicit_files(
             &start_dir,
@@ -921,7 +926,11 @@ impl RunOptions {
 
         Ok(Self {
             repo_dir: repo_root,
-            range: cli.range.clone().or(config_range),
+            range: cli.range.clone().or(if cli.staged || cli.uncommitted {
+                None
+            } else {
+                config_range
+            }),
             files,
             staged: cli.staged,
             uncommitted: cli.uncommitted,
@@ -947,6 +956,7 @@ impl RunOptions {
             show_all: cli.all,
             isolated,
             no_default_ignore,
+            no_default_ignore_cli: cli.no_default_ignore,
             no_cache: cli.no_cache || fc.no_cache.unwrap_or(false),
             no_hollow: cli.no_hollow,
             ignore_globs: fc.ignore,
@@ -1026,6 +1036,7 @@ impl RunOptions {
             show_all: true,
             isolated,
             no_default_ignore,
+            no_default_ignore_cli: false,
             no_cache: fc.no_cache.unwrap_or(false),
             no_hollow: false,
             ignore_globs: fc.ignore,
