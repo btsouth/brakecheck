@@ -7702,13 +7702,16 @@ fn a_staged_run_only_applies_staged_finding_accepts() {
     };
     let r = staged();
     assert_eq!(r["accepted_findings"], serde_json::json!([]), "{r}");
-    assert_eq!(keys_for(&r, "hollow_findings", "test_other"), [key.clone()]);
+    assert_eq!(
+        keys_for(&r, "hollow_findings", "test_other"),
+        std::slice::from_ref(&key)
+    );
 
     git(root, &["add", ".brakecheck-accept.toml"]);
     let r = staged();
     assert_eq!(
         keys_for(&r, "accepted_findings", "test_other"),
-        [key.clone()]
+        std::slice::from_ref(&key)
     );
     let kinds: Vec<&str> = r["hollow_findings"]
         .as_array()
