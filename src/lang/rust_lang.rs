@@ -1267,9 +1267,7 @@ pub fn audit_hollow_tests_with_ctx(
         findings: &mut Vec<HollowFinding>,
     ) {
         if node.kind() == "function_item"
-            && (touches_changed_lines(node, changed_lines)
-                || super::rust_attributes(node)
-                    .any(|attr| touches_changed_lines(attr, changed_lines)))
+            && super::test_declaration_touched(node, source, changed_lines)
         {
             let mut is_test = false;
             let mut is_should_panic = false;

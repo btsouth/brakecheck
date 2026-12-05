@@ -237,6 +237,7 @@ fn scope_from_explicit_files(repo_dir: &Path, files: &[String]) -> Result<DiffSc
         label,
         snapshot: git::DiffSnapshot::Worktree,
         changed_lines,
+        deletion_neighbors: BTreeMap::new(),
         tampering_findings: Vec::new(),
     })
 }
@@ -706,12 +707,13 @@ pub struct StaticAuditResult {
 pub fn run_static_audit_only(repo_dir: &Path, range: Option<&str>) -> Result<StaticAuditResult> {
     let repo_root = git::find_repo_root(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
     schemata::recover_before_run(&repo_root)?;
-    let scope = resolve_diff(&repo_root, range, false, false)?;
+    let mut scope = resolve_diff(&repo_root, range, false, false)?;
     let fc: FileConfig = scope.snapshot.read_toml(&repo_root, ".brakecheck.toml")?;
-    let mut findings = scope.tampering_findings;
+    let mut findings = std::mem::take(&mut scope.tampering_findings);
     let audit_ctx = lang::AuditContext::for_diff(&repo_root, &scope.snapshot);
 
-    for (rel_path, lines) in &scope.changed_lines {
+    for (rel_path, added) in &scope.changed_lines {
+        let lines = scope.audit_lines(rel_path, added);
         if lines.is_empty() || is_ignored(rel_path, &fc.ignore) {
             continue;
         }
@@ -723,7 +725,7 @@ pub fn run_static_audit_only(repo_dir: &Path, range: Option<&str>) -> Result<Sta
         }
         if let Some(src) = audit_ctx.read(rel_path)
             && let Ok(mut file_findings) =
-                lang::audit_hollow_tests(rel_path, lang_id, &src, lines, &audit_ctx)
+                lang::audit_hollow_tests(rel_path, lang_id, &src, &lines, &audit_ctx)
         {
             findings.append(&mut file_findings);
         }
@@ -1980,9 +1982,12 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             opts.no_default_ignore_cli || c.no_default_ignore.unwrap_or(false)
         });
     for (rel_path, lines) in &scope.changed_lines {
+        let audit_lines = scope.audit_lines(rel_path, lines);
         let audit_path = !opts.no_hollow && !is_ignored(rel_path, audit_ignore);
         let ignored_for_mutation = is_ignored(rel_path, &opts.ignore_globs);
-        if lines.is_empty() || (ignored_for_mutation && !audit_path) {
+        if (lines.is_empty() && (!audit_path || audit_lines.is_empty()))
+            || (ignored_for_mutation && !audit_path)
+        {
             continue;
         }
         // The filters decide what is mutated. Changed tests are audited wherever they are:
@@ -2010,7 +2015,12 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             test_files += 1;
             if audit_path
                 && let Ok(mut audit_res) = lang::audit_hollow_tests_detailed(
-                    rel_path, lang_id, &src, lines, false, &audit_ctx,
+                    rel_path,
+                    lang_id,
+                    &src,
+                    &audit_lines,
+                    false,
+                    &audit_ctx,
                 )
             {
                 tests_audited += audit_res.tests_scanned;
@@ -2024,7 +2034,12 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                     || !is_on_default_ignore_list(rel_path))
                 && let Some(src) = scope.snapshot.read(&opts.repo_dir, rel_path)
                 && let Ok(mut inline_res) = lang::audit_hollow_tests_detailed(
-                    rel_path, lang_id, &src, lines, false, &audit_ctx,
+                    rel_path,
+                    lang_id,
+                    &src,
+                    &audit_lines,
+                    false,
+                    &audit_ctx,
                 )
             {
                 tests_audited += inline_res.tests_scanned;
@@ -2038,7 +2053,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                 }
                 continue;
             }
-            if !in_scope {
+            if !in_scope || lines.is_empty() {
                 continue;
             }
             // Mutation execution still runs against the working tree. Audit findings and their

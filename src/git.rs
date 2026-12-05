@@ -2,6 +2,7 @@ use crate::hollow::{FindingKind, FindingSeverity, HollowFinding};
 use crate::lang::{is_file_suppression_line, is_inline_suppression_line};
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -12,8 +13,23 @@ pub struct DiffScope {
     pub(crate) snapshot: DiffSnapshot,
     /// Relative path (from git repo root) -> 1-based changed/added line numbers in the current file.
     pub changed_lines: BTreeMap<String, BTreeSet<usize>>,
+    pub(crate) deletion_neighbors: BTreeMap<String, BTreeSet<usize>>,
     /// Test-tampering findings detected directly from removed/added lines in test/config diffs.
     pub tampering_findings: Vec<HollowFinding>,
+}
+
+impl DiffScope {
+    /// A deletion can weaken the surrounding test without adding any lines to mutate.
+    pub(crate) fn audit_lines<'a>(
+        &self,
+        path: &str,
+        added: &'a BTreeSet<usize>,
+    ) -> Cow<'a, BTreeSet<usize>> {
+        match self.deletion_neighbors.get(path) {
+            Some(lines) => Cow::Owned(added.union(lines).copied().collect()),
+            None => Cow::Borrowed(added),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -729,7 +745,7 @@ pub fn resolve_diff(
         DiffSnapshot::Worktree
     };
 
-    let (mut changed_lines, mut tampering_findings) =
+    let (mut changed_lines, mut tampering_findings, deletion_neighbors) =
         parse_unified_diff_with_root(&raw_diff, Some((repo_dir, &snapshot)));
 
     // Filter out legitimate Playwright `addInitScript` browser bridge lines using full-file context.
@@ -879,6 +895,7 @@ pub fn resolve_diff(
         label,
         snapshot,
         changed_lines,
+        deletion_neighbors,
         tampering_findings,
     })
 }
@@ -1030,7 +1047,8 @@ fn looks_like_assertion_line(line: &str) -> bool {
 }
 
 pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<HollowFinding>) {
-    parse_unified_diff_with_root(raw, None)
+    let (files, findings, _) = parse_unified_diff_with_root(raw, None);
+    (files, findings)
 }
 
 /// Decode a C-style quoted path as git writes it (`"tab\there\303\251.py"`). `quoted` starts
@@ -1101,9 +1119,14 @@ fn diff_header_path(rest: &str, side: &str) -> Option<String> {
 fn parse_unified_diff_with_root(
     raw: &str,
     source: Option<(&Path, &DiffSnapshot)>,
-) -> (BTreeMap<String, BTreeSet<usize>>, Vec<HollowFinding>) {
+) -> (
+    BTreeMap<String, BTreeSet<usize>>,
+    Vec<HollowFinding>,
+    BTreeMap<String, BTreeSet<usize>>,
+) {
     let mut file_src_cache: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut files: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    let mut deletion_neighbors: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     let mut tampering: Vec<HollowFinding> = Vec::new();
     let mut cur_old_file: Option<String> = None;
     let mut cur_file: Option<String> = None;
@@ -1324,6 +1347,10 @@ fn parse_unified_diff_with_root(
                     for ln in start..(start + count) {
                         set.insert(ln);
                     }
+                } else if is_test_file(f) || f.ends_with(".rs") {
+                    let lines = deletion_neighbors.entry(f.clone()).or_default();
+                    // Git's zero-length range is anchored after `start`, or before line 1.
+                    lines.extend([start.max(1), start.saturating_add(1)]);
                 }
             }
         } else if !in_file_header && let Some(f) = &cur_file {
@@ -1517,7 +1544,7 @@ fn parse_unified_diff_with_root(
         }
     }
 
-    (files, tampering)
+    (files, tampering, deletion_neighbors)
 }
 
 #[cfg(test)]

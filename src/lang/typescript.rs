@@ -2111,18 +2111,20 @@ pub fn audit_hollow_tests_detailed(
         findings: &mut Vec<HollowFinding>,
     ) {
         if node.kind() == "call_expression"
-            && touches_changed_lines(node, changed_lines)
             && let Some(func) = node.child_by_field_name("function")
         {
             let fname = node_text(func, source);
+            let touched = touches_changed_lines(node, changed_lines);
 
             let first_finding = findings.len();
             // Detect self-mocking: `vi.mock('../auth')` / `jest.mock('./auth')` inside `auth.test.ts`
             // (exempting partial mocks that call `importOriginal` or `requireActual`).
-            if matches!(
-                fname,
-                "vi.mock" | "jest.mock" | "mock.module" | "vi.doMock" | "jest.doMock"
-            ) && let Some(subj) = subject_stem
+            if touched
+                && matches!(
+                    fname,
+                    "vi.mock" | "jest.mock" | "mock.module" | "vi.doMock" | "jest.doMock"
+                )
+                && let Some(subj) = subject_stem
                 && let Some(args) = node.child_by_field_name("arguments")
                 && let Some(mod_arg) = args.named_child(0)
             {
@@ -2148,7 +2150,7 @@ pub fn audit_hollow_tests_detailed(
             }
 
             // Detect existing skipped/disabled/focused tests during whole-repo `brakecheck audit`.
-            if audit_skips {
+            if audit_skips && touched {
                 let is_low_placeholder = matches!(
                     fname,
                     "it.todo"
@@ -2266,6 +2268,7 @@ pub fn audit_hollow_tests_detailed(
                 || fname.starts_with("test.each(")
                 || fname.starts_with("it.effect.each(");
             if is_test_call
+                && (touched || super::test_declaration_touched(node, source, changed_lines))
                 && let Some(args) = node.child_by_field_name("arguments")
                 && let Some(name_arg) = args.named_child(0)
                 && let Some(body_arg) = find_test_body_arg(args)

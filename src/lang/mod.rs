@@ -272,51 +272,76 @@ fn key_test_findings(findings: &mut [HollowFinding], node: Node<'_>, source: &st
     }
     let mut identity = Vec::new();
     for parent in std::iter::successors(node.parent(), |n| n.parent()) {
-        let name = match parent.kind() {
-            "class_declaration" | "class_definition" | "mod_item" | "function_definition" => {
-                parent.child_by_field_name("name")
-            }
-            "call_expression"
-                if parent.child_by_field_name("function").is_some_and(|f| {
-                    let name = node_text(f, source);
-                    matches!(name, "describe" | "suite") || name.starts_with("describe.")
-                }) =>
-            {
-                parent
-                    .child_by_field_name("arguments")
-                    .and_then(|a| a.named_child(0))
-            }
-            _ => None,
-        };
+        let name = declaration_scope_name(parent, source);
         if let Some(name) = name {
             identity.push(parent.kind());
             identity.push(node_text(name, source));
-            push_declaration_attributes(&mut identity, parent, source);
+            visit_declaration_attributes(parent, |attr| identity.push(node_text(attr, source)));
         }
     }
-    push_declaration_attributes(&mut identity, node, source);
+    visit_declaration_attributes(node, |attr| identity.push(node_text(attr, source)));
     identity.push(node_text(node, source));
     for finding in findings.iter_mut().filter(|f| f.kind.is_acceptable()) {
         finding.key = Some(crate::hollow::finding_key(finding, &identity));
     }
 }
 
-fn push_declaration_attributes<'src>(
-    identity: &mut Vec<&'src str>,
-    node: Node<'_>,
-    source: &'src str,
-) {
+fn declaration_scope_name<'tree>(node: Node<'tree>, source: &str) -> Option<Node<'tree>> {
+    match node.kind() {
+        "class_declaration" | "class_definition" | "mod_item" | "function_definition" => {
+            node.child_by_field_name("name")
+        }
+        "call_expression"
+            if node.child_by_field_name("function").is_some_and(|f| {
+                let name = node_text(f, source);
+                matches!(name, "describe" | "suite") || name.starts_with("describe.")
+            }) =>
+        {
+            node.child_by_field_name("arguments")
+                .and_then(|a| a.named_child(0))
+        }
+        _ => None,
+    }
+}
+
+fn visit_declaration_attributes<'tree>(node: Node<'tree>, mut visit: impl FnMut(Node<'tree>)) {
     if matches!(node.kind(), "function_item" | "mod_item") {
-        identity.extend(rust_attributes(node).map(|attr| node_text(attr, source)));
+        rust_attributes(node).for_each(&mut visit);
+        if node.kind() == "mod_item"
+            && let Some(body) = node.child_by_field_name("body")
+        {
+            let mut cursor = body.walk();
+            body.named_children(&mut cursor)
+                .take_while(|n| {
+                    matches!(
+                        n.kind(),
+                        "inner_attribute_item" | "line_comment" | "block_comment"
+                    )
+                })
+                .filter(|n| n.kind() == "inner_attribute_item")
+                .for_each(visit);
+        }
     } else if let Some(parent) = node.parent().filter(|n| n.kind() == "decorated_definition") {
         let mut cursor = parent.walk();
-        identity.extend(
-            parent
-                .named_children(&mut cursor)
-                .filter(|n| n.kind() == "decorator")
-                .map(|attr| node_text(attr, source)),
-        );
+        parent
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() == "decorator")
+            .for_each(visit);
     }
+}
+
+fn test_declaration_touched(node: Node<'_>, source: &str, lines: &BTreeSet<usize>) -> bool {
+    let attrs_touched = |n| {
+        let mut touched = false;
+        visit_declaration_attributes(n, |attr| touched |= touches_changed_lines(attr, lines));
+        touched
+    };
+    touches_changed_lines(node, lines)
+        || attrs_touched(node)
+        || std::iter::successors(node.parent(), |n| n.parent()).any(|scope| {
+            declaration_scope_name(scope, source)
+                .is_some_and(|name| touches_changed_lines(name, lines) || attrs_touched(scope))
+        })
 }
 
 fn rust_attributes(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {

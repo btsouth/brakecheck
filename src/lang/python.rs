@@ -2061,7 +2061,7 @@ pub fn audit_hollow_tests_detailed(
         findings: &mut Vec<HollowFinding>,
     ) {
         if node.kind() == "function_definition"
-            && touches_changed_lines(node, changed_lines)
+            && super::test_declaration_touched(node, source, changed_lines)
             && let Some(name_node) = node.child_by_field_name("name")
         {
             let name = node_text(name_node, source);

@@ -8179,3 +8179,101 @@ fn an_accept_does_not_follow_a_rust_test_attribute_to_another_declaration() {
     assert_ne!(keys[0], old_key, "{r}");
     assert_eq!(r["accepted_findings"], serde_json::json!([]));
 }
+
+#[test]
+fn changed_test_context_is_audited_without_a_body_edit() {
+    let variants = [
+        (
+            "tests/cfg.rs",
+            "mod cases {\n    #![cfg(unix)]\n    #[test]\n    fn sample() {}\n}\nmod cases {\n    #![cfg(windows)]\n    fn sample() {}\n}\n",
+            "mod cases {\n    #![cfg(unix)]\n    fn sample() {}\n}\nmod cases {\n    #![cfg(windows)]\n    #[test]\n    fn sample() {}\n}\n",
+            "sample",
+        ),
+        (
+            "tests/cfg.rs",
+            "#[cfg(unix)]\nmod cases {\n    #[test]\n    fn sample() {}\n}\n",
+            "#[cfg(windows)]\nmod cases {\n    #[test]\n    fn sample() {}\n}\n",
+            "sample",
+        ),
+        (
+            "tests/test_demo.py",
+            "@pytest.mark.parametrize('value', [1])\ndef test_demo(value):\n    run(value)\n",
+            "@pytest.mark.parametrize('value', [2])\ndef test_demo(value):\n    run(value)\n",
+            "test_demo",
+        ),
+        (
+            "tests/demo.test.js",
+            "describe('old suite', () => {\n    test('sample', () => run());\n});\n",
+            "describe('new suite', () => {\n    test('sample', () => run());\n});\n",
+            "sample",
+        ),
+    ];
+    for (rel, before, after, name) in variants {
+        let tmp = accept_finding_repo();
+        let root = tmp.path();
+        std::fs::write(root.join(rel), before).unwrap();
+        let old_key = keys_for(&audit_json(root, &[]).1, "findings", name)[0].clone();
+        assert!(
+            accept_finding_cmd(root, &old_key, "original test context")
+                .status
+                .success()
+        );
+        git(root, &["add", "."]);
+        git(root, &["commit", "-q", "-m", "accept original context"]);
+        std::fs::write(root.join(rel), after).unwrap();
+        git(root, &["add", rel]);
+        for scope in ["--staged", "--uncommitted"] {
+            let out = brakecheck_cmd()
+                .unwrap()
+                .arg("-C")
+                .arg(root)
+                .args([scope, "--dry-run", "--fail-on-hollow", "--format", "json"])
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "{rel} {scope}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            let keys = keys_for(&r, "hollow_findings", name);
+            assert_eq!(keys.len(), 1, "{r}");
+            assert_ne!(keys[0], old_key, "{r}");
+            assert_eq!(r["accepted_findings"], serde_json::json!([]));
+        }
+    }
+}
+
+#[test]
+fn deleting_only_a_should_panic_attribute_still_audits_the_test() {
+    let tmp = accept_finding_repo();
+    let root = tmp.path();
+    let path = root.join("tests/panic.rs");
+    std::fs::write(&path, "#[test]\n#[should_panic]\nfn sample() {}\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "expect panic"]);
+    std::fs::write(path, "#[test]\nfn sample() {}\n").unwrap();
+    let out = brakecheck_cmd()
+        .unwrap()
+        .arg("-C")
+        .arg(root)
+        .args([
+            "--uncommitted",
+            "--dry-run",
+            "--fail-on-hollow",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(keys_for(&r, "hollow_findings", "sample").len(), 1, "{r}");
+    assert_eq!(r["total_candidates"], 0, "{r}");
+}
