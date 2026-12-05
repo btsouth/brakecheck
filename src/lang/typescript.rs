@@ -1011,7 +1011,8 @@ fn is_assert_import_call(import: ImportBinding<'_, '_>, members: &[&str]) -> boo
         }
     } else if is_deno_assert_module(module) {
         match (export, members) {
-            (name, []) | ("*", [name]) => DENO_ASSERT_FNS.contains(&name),
+            (name, []) => DENO_ASSERT_FNS.contains(&name),
+            ("*", [name]) => DENO_ASSERT_FNS.contains(name),
             _ => false,
         }
     } else {
