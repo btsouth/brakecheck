@@ -254,7 +254,7 @@ Add Brakecheck to a repository with a working test command. Run this from the re
 brakecheck init --github-action
 ```
 
-The generated workflow posts a Markdown PR summary, annotates relevant lines, and sets an 80% mutation score gate. Remove `fail-under` for a report-only trial. To gate on high-severity test findings, enable `fail-on-hollow`. If the workflow has a read-only pull-request token, set `comment: "false"` and use the Actions job summary.
+The generated workflow posts a Markdown PR summary, annotates relevant lines, and sets an 80% mutation score gate. For a report-only trial, remove `fail-under` from the workflow and leave `fail_under` and `fail_on_hollow` unset in `.brakecheck.toml`. If the workflow has a read-only pull-request token, set `comment: "false"` and use the Actions job summary.
 
 ## Configuration (`.brakecheck.toml`)
 

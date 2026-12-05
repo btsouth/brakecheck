@@ -1099,7 +1099,7 @@ pub fn render_markdown(report: &RunReport) -> String {
             ""
         };
         md.push_str(&format!(
-            "Mutation score threshold **{min:.1}%**{score_context}.\n\n"
+            "Mutation score threshold **{min}%**{score_context}.\n\n"
         ));
     }
 
@@ -1731,7 +1731,11 @@ mod tests {
             "{md}"
         );
         assert!(md.contains("| `calc.py:2` |"), "{md}");
-        for wrong in ["killed", "survived", "Surviving", "100.0%", "0.0%"] {
+        assert!(
+            md.contains("Mutation score threshold **80%** (no mutation score)."),
+            "{md}"
+        );
+        for wrong in ["killed", "survived", "Surviving", "**100.0%**", "**0.0%**"] {
             assert!(!md.contains(wrong), "{wrong}: {md}");
         }
         assert!(
@@ -1841,7 +1845,7 @@ mod tests {
         );
         assert!(md.contains("Sample: picked 2 of 7"), "{md}");
         assert!(md.contains("`PASS` · **50.0%** (`main...HEAD`)"), "{md}");
-        assert!(md.contains("Mutation score threshold **50.0%**."), "{md}");
+        assert!(md.contains("Mutation score threshold **50%**."), "{md}");
         assert!(!md.contains("DRY-RUN"), "{md}");
 
         let mut cached = r;
@@ -1849,6 +1853,19 @@ mod tests {
         let md = render_markdown(&cached);
         assert!(md.contains("**cached result**"), "{md}");
         assert!(!md.contains("0.00s"), "{md}");
+
+        let above_score = build(
+            vec![
+                outcome(1, MutantStatus::Killed),
+                outcome(2, MutantStatus::Survived),
+            ],
+            false,
+            Some(50.04),
+            None,
+        );
+        let md = render_markdown(&above_score);
+        assert!(md.contains("`FAIL` · **50.0%**"), "{md}");
+        assert!(md.contains("Mutation score threshold **50.04%**."), "{md}");
 
         // Nothing left out: no sample line.
         let mut all = capped().unwrap();
@@ -2073,7 +2090,7 @@ mod tests {
         let markdown = render_markdown(&r);
         assert!(markdown.contains("`FAIL` · **50.0%**"), "{markdown}");
         assert!(
-            markdown.contains("Mutation score threshold **60.0%**."),
+            markdown.contains("Mutation score threshold **60%**."),
             "{markdown}"
         );
         assert!(markdown.contains("**1** timed out"), "{markdown}");
@@ -2189,7 +2206,10 @@ mod tests {
             (2, 1, 1, 1)
         );
         let text = render_terminal(&r, false, false);
-        assert!(text.contains("-> 2 tested, 1 not run ("), "{text}");
+        assert!(
+            text.contains("-> 2 scored (1 uncovered), 1 not run ("),
+            "{text}"
+        );
         assert!(
             text.contains("50.0% (1/2 killed, 1 survived (1 uncovered), 1 not run)"),
             "{text}"
