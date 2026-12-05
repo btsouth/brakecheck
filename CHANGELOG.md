@@ -2,7 +2,7 @@
 
 All notable changes to `brakecheck` are documented here.
 
-## [0.9.2] - Unreleased
+## [0.9.2] - 2026-12-05
 
 - The GitHub Action uses the name **Brakecheck Test Quality** for its Marketplace listing. Existing workflow references to `btsouth/brakecheck` continue to work.
 
