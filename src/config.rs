@@ -170,7 +170,11 @@ pub enum Commands {
     /// Accept an equivalent or intentional surviving mutant in .brakecheck-accept.toml with a documented reason
     Accept {
         /// 8-character stable mutant key shown in brakecheck output (e.g. 439733fc)
-        key: String,
+        #[arg(required_unless_present = "finding")]
+        key: Option<String>,
+        /// Accept an audit finding by the key `brakecheck audit` shows next to it, instead of a mutant
+        #[arg(long, value_name = "KEY", conflicts_with_all = ["key", "file"])]
+        finding: Option<String>,
         /// Required reason explaining why this surviving mutant is equivalent or intentionally accepted
         #[arg(short = 'r', long)]
         reason: String,
@@ -274,10 +278,26 @@ pub struct AcceptedMutant {
     pub reason: String,
 }
 
+/// An accepted audit finding (`[[accept_finding]]`). `kind`, `file` and `test` are written for
+/// the reader; when present they must agree with the finding the key matches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptedFindingEntry {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test: Option<String>,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AcceptedSurvivorsFile {
     #[serde(default)]
     pub accept: Vec<AcceptedMutant>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accept_finding: Vec<AcceptedFindingEntry>,
 }
 
 impl AcceptedSurvivorsFile {
@@ -345,12 +365,64 @@ impl AcceptedSurvivorsFile {
                 reason: r.to_string(),
             });
         }
-        let mut out = String::from(
-            "# Accepted equivalent or intentional surviving mutants.\n# Managed by `brakecheck accept <key> --reason \"...\"`.\n\n",
-        );
-        out.push_str(&toml::to_string_pretty(&cur)?);
-        std::fs::write(&path, out).with_context(|| format!("write {}", path.display()))?;
+        cur.write(&path)?;
         Ok(path)
+    }
+
+    /// Write (or update the reason of) the `[[accept_finding]]` entry for a keyed finding.
+    pub fn add_finding_entry(
+        repo_dir: &Path,
+        finding: &crate::hollow::HollowFinding,
+        reason: &str,
+    ) -> Result<PathBuf> {
+        let Some(key) = finding
+            .key
+            .as_deref()
+            .filter(|_| finding.kind.is_acceptable())
+        else {
+            anyhow::bail!(
+                "finding kind `{}` cannot be accepted",
+                finding.kind.as_str()
+            );
+        };
+        let r = reason.trim();
+        if r.is_empty() {
+            anyhow::bail!("--reason cannot be empty when accepting a finding");
+        }
+        let path = repo_dir.join(Self::FILENAME);
+        let mut cur = Self::load(repo_dir)?;
+        let entry = AcceptedFindingEntry {
+            key: key.to_string(),
+            kind: Some(finding.kind.as_str().to_string()),
+            file: Some(finding.file.replace('\\', "/")),
+            test: Some(finding.test_name.clone()),
+            reason: r.to_string(),
+        };
+        if let Some(existing) = cur
+            .accept_finding
+            .iter_mut()
+            .find(|e| e.key.trim().eq_ignore_ascii_case(key))
+        {
+            *existing = entry;
+        } else {
+            cur.accept_finding.push(entry);
+        }
+        cur.write(&path)?;
+        Ok(path)
+    }
+
+    fn write(&self, path: &Path) -> Result<()> {
+        let mut out = String::from(
+            "# Accepted equivalent or intentional surviving mutants.\n# Managed by `brakecheck accept <key> --reason \"...\"`.\n",
+        );
+        if !self.accept_finding.is_empty() {
+            out.push_str(
+                "# Accepted audit findings: `brakecheck accept --finding <key> --reason \"...\"`.\n",
+            );
+        }
+        out.push('\n');
+        out.push_str(&toml::to_string_pretty(self)?);
+        std::fs::write(path, out).with_context(|| format!("write {}", path.display()))
     }
 }
 
@@ -380,6 +452,7 @@ pub struct RunOptions {
     pub show_all: bool,
     pub isolated: bool,
     pub no_default_ignore: bool,
+    pub(crate) no_default_ignore_cli: bool,
     pub no_cache: bool,
     pub no_hollow: bool,
     pub ignore_globs: Vec<String>,
@@ -775,7 +848,11 @@ impl RunOptions {
         let start_dir = std::fs::canonicalize(&cli.dir).unwrap_or_else(|_| cli.dir.clone());
         let repo_root =
             crate::git::find_repo_root(&start_dir).unwrap_or_else(|_| start_dir.clone());
-        let fc = FileConfig::load(&repo_root)?;
+        let fc: FileConfig = if cli.staged && cli.range.is_none() && cli.files.is_empty() {
+            crate::git::DiffSnapshot::Index.read_toml(&repo_root, ".brakecheck.toml")?
+        } else {
+            FileConfig::load(&repo_root)?
+        };
         let no_default_ignore = cli.no_default_ignore || fc.no_default_ignore.unwrap_or(false);
         let files = resolve_explicit_files(
             &start_dir,
@@ -849,7 +926,11 @@ impl RunOptions {
 
         Ok(Self {
             repo_dir: repo_root,
-            range: cli.range.clone().or(config_range),
+            range: cli.range.clone().or(if cli.staged || cli.uncommitted {
+                None
+            } else {
+                config_range
+            }),
             files,
             staged: cli.staged,
             uncommitted: cli.uncommitted,
@@ -875,6 +956,7 @@ impl RunOptions {
             show_all: cli.all,
             isolated,
             no_default_ignore,
+            no_default_ignore_cli: cli.no_default_ignore,
             no_cache: cli.no_cache || fc.no_cache.unwrap_or(false),
             no_hollow: cli.no_hollow,
             ignore_globs: fc.ignore,
@@ -954,6 +1036,7 @@ impl RunOptions {
             show_all: true,
             isolated,
             no_default_ignore,
+            no_default_ignore_cli: false,
             no_cache: fc.no_cache.unwrap_or(false),
             no_hollow: false,
             ignore_globs: fc.ignore,
@@ -961,5 +1044,93 @@ impl RunOptions {
             exclude_paths: Vec::new(),
             python: fc.python,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hollow::{FindingKind, FindingSeverity, HollowFinding};
+
+    fn keyed(kind: FindingKind, key: Option<&str>) -> HollowFinding {
+        HollowFinding {
+            file: "tests\\test_a.py".to_string(),
+            line: 3,
+            test_name: "test_runs".to_string(),
+            severity: FindingSeverity::High,
+            kind,
+            detail: "d".to_string(),
+            hint: "h".to_string(),
+            key: key.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn both_writers_keep_both_tables_and_the_header() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        AcceptedSurvivorsFile::add_entry(root, "aaaa0001", None, "equivalent").unwrap();
+        let only_mutants =
+            std::fs::read_to_string(root.join(AcceptedSurvivorsFile::FILENAME)).unwrap();
+        assert!(!only_mutants.contains("accept_finding"), "{only_mutants}");
+        AcceptedSurvivorsFile::add_finding_entry(
+            root,
+            &keyed(FindingKind::ZeroAssertions, Some("bbbb0002")),
+            "helper process",
+        )
+        .unwrap();
+        AcceptedSurvivorsFile::add_entry(root, "aaaa0003", None, "equivalent too").unwrap();
+        // Same key again updates the reason instead of adding an entry.
+        AcceptedSurvivorsFile::add_finding_entry(
+            root,
+            &keyed(FindingKind::ZeroAssertions, Some("bbbb0002")),
+            "helper process, relaunched",
+        )
+        .unwrap();
+        let raw = std::fs::read_to_string(root.join(AcceptedSurvivorsFile::FILENAME)).unwrap();
+        assert!(raw.starts_with("# Accepted equivalent or intentional surviving mutants.\n"));
+        assert!(raw.contains("brakecheck accept --finding"), "{raw}");
+        assert!(raw.contains("--reason \"...\"`.\n\n["), "{raw}");
+        let f = AcceptedSurvivorsFile::load(root).unwrap();
+        let mutant_keys: Vec<&str> = f.accept.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(mutant_keys, ["aaaa0001", "aaaa0003"]);
+        assert_eq!(
+            f.accept_finding,
+            vec![AcceptedFindingEntry {
+                key: "bbbb0002".to_string(),
+                kind: Some("zero-assertions".to_string()),
+                file: Some("tests/test_a.py".to_string()),
+                test: Some("test_runs".to_string()),
+                reason: "helper process, relaunched".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn finding_writer_refuses_unacceptable_kinds_and_empty_reasons() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let path = root.join(AcceptedSurvivorsFile::FILENAME);
+        let skipped = keyed(FindingKind::SuppressionAdded, Some("cccc0003"));
+        assert!(AcceptedSurvivorsFile::add_finding_entry(root, &skipped, "x").is_err());
+        let ok = keyed(FindingKind::ZeroAssertions, Some("cccc0004"));
+        assert!(AcceptedSurvivorsFile::add_finding_entry(root, &ok, " ").is_err());
+        let unkeyed = keyed(FindingKind::ZeroAssertions, None);
+        assert!(AcceptedSurvivorsFile::add_finding_entry(root, &unkeyed, "x").is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_file_with_only_mutant_entries_loads_as_before() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join(AcceptedSurvivorsFile::FILENAME),
+            "[[accept]]\nkey = \"aaaa0001\"\nreason = \"eq\"\n",
+        )
+        .unwrap();
+        let f = AcceptedSurvivorsFile::load(tmp.path()).unwrap();
+        assert_eq!(f.accept.len(), 1);
+        assert!(f.accept_finding.is_empty());
+        assert!(f.is_accepted("aaaa0001", "x.py"));
     }
 }

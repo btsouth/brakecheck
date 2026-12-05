@@ -929,11 +929,13 @@ pub fn audit_hollow_tests_with_ctx(
                     None
                 };
 
+                let first_finding = findings.len();
                 let mut saw_return = false;
                 if audit_skips
                     && has_unconditional_go_skip(body, source, &t_names, false, &mut saw_return)
                 {
                     findings.push(HollowFinding {
+                        key: None,
                         file: rel_path.to_string(),
                         line: node_line(node),
                         test_name: name.to_string(),
@@ -948,6 +950,7 @@ pub fn audit_hollow_tests_with_ctx(
                     && !has_go_assertion(body, source, &t_names, suite_recv.as_deref())
                 {
                     findings.push(HollowFinding {
+                        key: None,
                         file: rel_path.to_string(),
                         line: node_line(node),
                         test_name: name.to_string(),
@@ -959,6 +962,7 @@ pub fn audit_hollow_tests_with_ctx(
                             .to_string(),
                     });
                 }
+                super::key_test_findings(&mut findings[first_finding..], node, source);
             }
         }
         let mut cursor = node.walk();

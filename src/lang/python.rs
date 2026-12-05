@@ -1,7 +1,7 @@
 use crate::hollow::{FileAuditResult, FindingKind, FindingSeverity, HollowFinding};
 use crate::lang::{
     call_node_delete_impact, has_ancestor_kind, in_cleanup_block, node_col, node_line, node_text,
-    starts_on_changed_line, touches_changed_lines,
+    starts_on_changed_line,
 };
 use crate::mutant::{Impact, LanguageId, Mutant, MutantKind, WrapMode, clean_snippet};
 use anyhow::{Context, Result};
@@ -2061,7 +2061,7 @@ pub fn audit_hollow_tests_detailed(
         findings: &mut Vec<HollowFinding>,
     ) {
         if node.kind() == "function_definition"
-            && touches_changed_lines(node, changed_lines)
+            && super::test_declaration_touched(node, source, changed_lines)
             && let Some(name_node) = node.child_by_field_name("name")
         {
             let name = node_text(name_node, source);
@@ -2125,9 +2125,11 @@ pub fn audit_hollow_tests_detailed(
                         &mut skip_sev,
                     );
                 }
+                let first_finding = findings.len();
                 let line = node_line(node);
                 if audit_skips && let Some(sev) = skip_sev {
                     findings.push(HollowFinding {
+                        key: None,
                         file: rel_path.to_string(),
                         line,
                         test_name: name.to_string(),
@@ -2144,6 +2146,7 @@ pub fn audit_hollow_tests_detailed(
                 }
                 for (ml, leaf) in self_mocks {
                     findings.push(HollowFinding {
+                        key: None,
                         file: rel_path.to_string(),
                         line: ml,
                         test_name: name.to_string(),
@@ -2165,6 +2168,7 @@ pub fn audit_hollow_tests_detailed(
                             || (!called_targets.is_empty() && is_python_no_raise_test_name(name));
                         if is_no_raise_candidate {
                             findings.push(HollowFinding {
+                                key: None,
                                 file: rel_path.to_string(),
                                 line,
                                 test_name: name.to_string(),
@@ -2177,6 +2181,7 @@ pub fn audit_hollow_tests_detailed(
                             });
                         } else {
                             findings.push(HollowFinding {
+                                key: None,
                                 file: rel_path.to_string(),
                                 line,
                                 test_name: name.to_string(),
@@ -2190,6 +2195,7 @@ pub fn audit_hollow_tests_detailed(
                         }
                     } else if strong == 0 && tautologies > 0 && tautologies == asserts {
                         findings.push(HollowFinding {
+                            key: None,
                             file: rel_path.to_string(),
                             line,
                             test_name: name.to_string(),
@@ -2203,6 +2209,7 @@ pub fn audit_hollow_tests_detailed(
                         });
                     } else if strong == 0 {
                         findings.push(HollowFinding {
+                            key: None,
                             file: rel_path.to_string(),
                             line,
                             test_name: name.to_string(),
@@ -2216,6 +2223,7 @@ pub fn audit_hollow_tests_detailed(
                     }
                     if swallowed > 0 {
                         findings.push(HollowFinding {
+                            key: None,
                             file: rel_path.to_string(),
                             line,
                             test_name: name.to_string(),
@@ -2227,6 +2235,7 @@ pub fn audit_hollow_tests_detailed(
                         });
                     }
                 }
+                super::key_test_findings(&mut findings[first_finding..], node, source);
             }
         }
         let mut cursor = node.walk();

@@ -1,7 +1,54 @@
-use crate::hollow::{AuditReport, FindingSeverity, HollowFinding};
+use crate::hollow::{AcceptedHollowFinding, AuditReport, FindingSeverity, HollowFinding};
 use crate::mutant::{Impact, MutantOutcome, MutantStatus, PlannedMutant, SelectionSummary};
 use owo_colors::OwoColorize;
 use serde::{Deserialize, Serialize};
+
+/// ` [1a2b3c4d]` after a finding that can be accepted, empty otherwise.
+fn finding_key_suffix(h: &HollowFinding, color: bool) -> String {
+    match h.key.as_deref() {
+        Some(k) => format!(" {}", c_dim(&format!("[{k}]"), color)),
+        None => String::new(),
+    }
+}
+
+fn md_finding_key(h: &HollowFinding) -> String {
+    match h.key.as_deref() {
+        Some(k) => format!(" `[{k}]`"),
+        None => String::new(),
+    }
+}
+
+fn push_accepted_terminal(out: &mut String, accepted: &[AcceptedHollowFinding], color: bool) {
+    for a in accepted {
+        let h = &a.finding;
+        out.push_str(&format!(
+            "  {}  {:<22} {}:{} \"{}\"{}\n        {}\n",
+            c_dim(&pad_label("OK"), color),
+            c_dim(h.kind.as_str(), color),
+            c_bold(&h.file, color),
+            h.line,
+            h.test_name,
+            finding_key_suffix(h, color),
+            c_dim(&format!("reason: {}", a.reason), color)
+        ));
+    }
+}
+
+fn push_accepted_markdown(md: &mut String, accepted: &[AcceptedHollowFinding]) {
+    md.push_str("| Issue | Location | Test | Reason |\n|---|---|---|---|\n");
+    for a in accepted {
+        let h = &a.finding;
+        md.push_str(&format!(
+            "| `{}`{} | `{}:{}` | `{}` | {} |\n",
+            h.kind.as_str(),
+            md_finding_key(h),
+            h.file,
+            h.line,
+            h.test_name.replace('|', "\\|").replace('`', "'"),
+            a.reason.replace('|', "\\|")
+        ));
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunReport {
@@ -54,11 +101,17 @@ pub struct RunReport {
     /// why. Serialized with `status: "not_run"`.
     #[serde(default, with = "not_run_rows")]
     pub not_run: Vec<MutantOutcome>,
-    /// Every killed or timed-out mutant, with the test that failed and its first failure line,
-    /// so a kill can be checked by hand and two runs can be compared.
+    /// Every killed mutant, with the test that failed and its first failure line when known.
     #[serde(default)]
     pub killed_mutants: Vec<MutantOutcome>,
+    /// Runs that exceeded the timeout. They count as attempted, but earn no kill credit.
+    #[serde(default)]
+    pub timed_out_mutants: Vec<MutantOutcome>,
     pub hollow_findings: Vec<HollowFinding>,
+    /// Audit findings of tests this change touched that `.brakecheck-accept.toml` accepts.
+    /// Not in `hollow_findings` or the gate; `accepted_count` counts mutants only.
+    #[serde(default)]
+    pub accepted_findings: Vec<AcceptedHollowFinding>,
 }
 
 pub struct ReportInput {
@@ -74,6 +127,7 @@ pub struct ReportInput {
     pub selection: Option<SelectionSummary>,
     pub outcomes: Vec<MutantOutcome>,
     pub hollow_findings: Vec<HollowFinding>,
+    pub accepted_findings: Vec<AcceptedHollowFinding>,
     pub warnings: Vec<String>,
     pub baseline_ms: u64,
     pub total_ms: u64,
@@ -99,6 +153,7 @@ impl RunReport {
             selection,
             outcomes,
             hollow_findings,
+            accepted_findings,
             mut warnings,
             baseline_ms,
             total_ms,
@@ -113,18 +168,10 @@ impl RunReport {
             .iter()
             .filter(|o| o.status == MutantStatus::CompileError)
             .count();
-        let killed = outcomes
-            .iter()
-            .filter(|o| o.status == MutantStatus::Killed)
-            .count();
-        let timed_out = outcomes
-            .iter()
-            .filter(|o| o.status == MutantStatus::Timeout)
-            .count();
         let (survived, rest): (Vec<MutantOutcome>, Vec<MutantOutcome>) = outcomes
             .into_iter()
             .partition(|o| o.status == MutantStatus::Survived);
-        let killed_mutants: Vec<MutantOutcome> = rest
+        let (killed_mutants, timed_out_mutants): (Vec<MutantOutcome>, Vec<MutantOutcome>) = rest
             .into_iter()
             .filter(|o| matches!(o.status, MutantStatus::Killed | MutantStatus::Timeout))
             .map(|mut o| {
@@ -136,7 +183,9 @@ impl RunReport {
                 }
                 o
             })
-            .collect();
+            .partition(|o| o.status == MutantStatus::Killed);
+        let killed = killed_mutants.len();
+        let timed_out = timed_out_mutants.len();
 
         // A dry run ran no tests: its mutants are candidates only, never survivors.
         let (candidates, survivors, not_run) = if dry_run {
@@ -164,8 +213,7 @@ impl RunReport {
             .filter(|s| s.covered == Some(false))
             .count();
 
-        let effective_killed = killed + timed_out;
-        let tested = effective_killed + survived_count;
+        let tested = killed + timed_out + survived_count;
         // Unviable and not-run mutants got no verdict. When they outnumber the tested ones (or
         // nothing was tested at all) the score says too little, so `--fail-under` fails.
         // A dry run has neither (no tests ran, so nothing was quarantined or ruled out).
@@ -188,7 +236,7 @@ impl RunReport {
         }
 
         let score_pct = (!dry_run && tested > 0)
-            .then(|| ((effective_killed as f64 / tested as f64) * 1000.0).round() / 10.0);
+            .then(|| ((killed as f64 / tested as f64) * 1000.0).round() / 10.0);
 
         let score_ok = if dry_run {
             true
@@ -223,7 +271,7 @@ impl RunReport {
             total_candidates,
             accepted_count,
             tested,
-            killed: effective_killed,
+            killed,
             timed_out,
             unviable,
             survived_count,
@@ -242,7 +290,9 @@ impl RunReport {
             survivors,
             not_run,
             killed_mutants,
+            timed_out_mutants,
             hollow_findings,
+            accepted_findings,
         }
     }
 }
@@ -550,13 +600,18 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
                 } else {
                     String::new()
                 };
+                let timeout_note = if report.timed_out > 0 {
+                    format!(", {} timed out", report.timed_out)
+                } else {
+                    String::new()
+                };
                 let accepted_note = if report.accepted_count > 0 {
                     format!(", {} accepted", report.accepted_count)
                 } else {
                     String::new()
                 };
                 out.push_str(&format!(
-                    "  {}  {} ({}/{} killed, {} survived{uncov_note}{not_run_note}{unviable_note}{accepted_note})\n",
+                    "  {}  {} ({}/{} killed, {} survived{uncov_note}{timeout_note}{not_run_note}{unviable_note}{accepted_note})\n",
                     c_dim("score", color),
                     score_colored,
                     report.killed,
@@ -574,6 +629,7 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
             && report.unviable == 0
             && not_run == 0
             && report.hollow_findings.is_empty()
+            && report.accepted_findings.is_empty()
         {
             out.push_str(&format!(
                 "\n  {} No executable logic changes found in diff.\n",
@@ -583,6 +639,7 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
         }
 
         let survivors: Vec<&MutantOutcome> = report.survivors.iter().collect();
+        let timed_out: Vec<&MutantOutcome> = report.timed_out_mutants.iter().collect();
         let skipped: Vec<&MutantOutcome> = report.not_run.iter().collect();
         push_survivor_rows(
             &mut out,
@@ -590,6 +647,15 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
             &format!("SURVIVED ({})", survivors.len()),
             "Tests stayed green even after breaking these lines:",
             "survivors",
+            show_all,
+            color,
+        );
+        push_survivor_rows(
+            &mut out,
+            &timed_out,
+            &format!("TIMED OUT ({})", timed_out.len()),
+            "These mutations exceeded the test timeout and earned no kill credit:",
+            "timed-out mutations",
             show_all,
             color,
         );
@@ -631,15 +697,32 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
                 FindingSeverity::Low => c_dim(&pad_label(h.severity.label()), color),
             };
             out.push_str(&format!(
-                "  {}  {:<18} {}:{} \"{}\"\n        {}\n",
+                "  {}  {:<18} {}:{} \"{}\"{}\n        {}\n",
                 sev,
                 c_dim(h.kind.as_str(), color),
                 c_bold(&h.file, color),
                 h.line,
                 h.test_name,
+                finding_key_suffix(h, color),
                 c_dim(&h.detail, color)
             ));
         }
+    }
+
+    // A diff run only audits tests the change touched, so an accepted one is always listed.
+    if !report.accepted_findings.is_empty() {
+        out.push_str(&format!(
+            "\n{} {}\n",
+            c_yellow_bold(
+                &format!("ACCEPTED FINDINGS ({})", report.accepted_findings.len()),
+                color
+            ),
+            c_dim(
+                "tests this change touched that .brakecheck-accept.toml accepts:",
+                color
+            )
+        ));
+        push_accepted_terminal(&mut out, &report.accepted_findings, color);
     }
 
     if let Some(min) = report.fail_under {
@@ -731,6 +814,7 @@ fn push_survivor_rows(
                 Impact::Low => pad_label(s.impact.label()),
             };
             let cov_tag = match s.covered {
+                _ if s.status == MutantStatus::Timeout => String::new(),
                 _ if s.ran == Some(false) => String::new(),
                 Some(false) => format!(" {}", c_red("[not covered]", color)),
                 Some(true) => format!(" {}", c_yellow_bold("[covered, unasserted]", color)),
@@ -763,6 +847,11 @@ fn push_survivor_rows(
                     "        {}\n",
                     c_dim(&format!("test: {nt}"), color)
                 ));
+            }
+            if s.status == MutantStatus::Timeout
+                && let Some(ref failure) = s.failure_line
+            {
+                out.push_str(&format!("        {}\n", c_dim(failure, color)));
             }
         }
         if !show_all && rows.len() > limit {
@@ -962,6 +1051,11 @@ pub fn render_markdown(report: &RunReport) -> String {
         } else {
             String::new()
         };
+        let timeout_str = if report.timed_out > 0 {
+            format!(" · **{}** timed out", report.timed_out)
+        } else {
+            String::new()
+        };
         let unviable_str = if report.unviable > 0 {
             format!(" · **{}** unviable skipped", report.unviable)
         } else {
@@ -973,7 +1067,7 @@ pub fn render_markdown(report: &RunReport) -> String {
             String::new()
         };
         md.push_str(&format!(
-            "`{bar}` **{}/{}** mutants killed · **{}** survived{uncov_str}{not_run_str}{unviable_str}{accepted_str} · **{issues}** · **{:.2}s** (`{}`)\n\n",
+            "`{bar}` **{}/{}** mutants killed · **{}** survived{uncov_str}{timeout_str}{not_run_str}{unviable_str}{accepted_str} · **{issues}** · **{:.2}s** (`{}`)\n\n",
             report.killed,
             report.tested,
             report.survived_count,
@@ -1015,6 +1109,17 @@ pub fn render_markdown(report: &RunReport) -> String {
         "surviving mutations",
     );
     let skipped: Vec<MdRow> = report.not_run.iter().map(MdRow::outcome).collect();
+    let timed_out: Vec<MdRow> = report
+        .timed_out_mutants
+        .iter()
+        .map(MdRow::outcome)
+        .collect();
+    push_markdown_rows(
+        &mut md,
+        &timed_out,
+        "### Timed-out mutations (no kill credit)",
+        "timed-out mutations",
+    );
     push_markdown_rows(
         &mut md,
         &skipped,
@@ -1027,14 +1132,23 @@ pub fn render_markdown(report: &RunReport) -> String {
         md.push_str("| Severity | Issue | Location | Detail |\n|---|---|---|---|\n");
         for h in &report.hollow_findings {
             md.push_str(&format!(
-                "| **{}** | `{}` | `{}:{}` | {} |\n",
+                "| **{}** | `{}`{} | `{}:{}` | {} |\n",
                 h.severity.label(),
                 h.kind.as_str(),
+                md_finding_key(h),
                 h.file,
                 h.line,
                 h.detail.replace('|', "\\|")
             ));
         }
+    }
+
+    if !report.accepted_findings.is_empty() {
+        md.push_str(&format!(
+            "\n### Accepted findings ({})\n\nTests this change touched that `.brakecheck-accept.toml` accepts:\n\n",
+            report.accepted_findings.len()
+        ));
+        push_accepted_markdown(&mut md, &report.accepted_findings);
     }
 
     md
@@ -1235,12 +1349,13 @@ pub fn render_audit_terminal(report: &AuditReport, show_all: bool, color: bool) 
                 FindingSeverity::Low => c_dim(&pad_label(h.severity.label()), color),
             };
             out.push_str(&format!(
-                "  {}  {:<22} {}:{} \"{}\"\n        {}\n",
+                "  {}  {:<22} {}:{} \"{}\"{}\n        {}\n",
                 sev,
                 c_dim(h.kind.as_str(), color),
                 c_bold(&h.file, color),
                 h.line,
                 h.test_name,
+                finding_key_suffix(h, color),
                 c_dim(&h.detail, color)
             ));
         }
@@ -1256,6 +1371,25 @@ pub fn render_audit_terminal(report: &AuditReport, show_all: bool, color: bool) 
                 )
             ));
         }
+    }
+
+    if report.accepted_count > 0 {
+        out.push_str(&format!(
+            "\n  {} {} accepted in .brakecheck-accept.toml{}\n",
+            c_dim("accepted", color),
+            report.accepted_count,
+            if show_all { ":" } else { " (--all lists them)" }
+        ));
+        if show_all {
+            push_accepted_terminal(&mut out, &report.accepted_findings, color);
+        }
+    }
+    for e in &report.unused_accepts {
+        out.push_str(&format!(
+            "  {} {}\n",
+            c_yellow_bold("warning:", color),
+            unused_accept_text(e)
+        ));
     }
 
     if report.fail_under.is_some() || !report.gate_passed {
@@ -1282,7 +1416,30 @@ pub fn render_audit_json(report: &AuditReport) -> String {
     serde_json::to_string_pretty(report).unwrap_or_else(|_| "{}".to_string())
 }
 
+fn unused_accept_text(e: &crate::config::AcceptedFindingEntry) -> String {
+    let mut parts = Vec::new();
+    for v in [&e.kind, &e.file, &e.test].into_iter().flatten() {
+        if !v.trim().is_empty() {
+            parts.push(v.trim().to_string());
+        }
+    }
+    let what = if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
+    };
+    format!(
+        "accept_finding entry [{}]{what} in .brakecheck-accept.toml matched no finding",
+        e.key.trim()
+    )
+}
+
 pub fn render_audit_markdown(report: &AuditReport) -> String {
+    render_audit_markdown_all(report, false)
+}
+
+/// Markdown audit report; `show_all` also lists the accepted findings with their reasons.
+pub fn render_audit_markdown_all(report: &AuditReport, show_all: bool) -> String {
     let badge = if !report.gate_passed {
         "FAIL"
     } else if report.high_count == 0 && report.medium_count == 0 {
@@ -1318,9 +1475,10 @@ pub fn render_audit_markdown(report: &AuditReport) -> String {
         md.push_str("| Severity | Issue | Location | Test | Detail |\n|---|---|---|---|---|\n");
         for h in report.findings.iter().take(50) {
             md.push_str(&format!(
-                "| **{}** | `{}` | `{}:{}` | `{}` | {} |\n",
+                "| **{}** | `{}`{} | `{}:{}` | `{}` | {} |\n",
                 h.severity.label(),
                 h.kind.as_str(),
+                md_finding_key(h),
                 h.file,
                 h.line,
                 h.test_name.replace('|', "\\|").replace('`', "'"),
@@ -1333,6 +1491,19 @@ pub fn render_audit_markdown(report: &AuditReport) -> String {
                 report.findings.len() - 50
             ));
         }
+    }
+    if report.accepted_count > 0 {
+        md.push_str(&format!(
+            "\n{} accepted in `.brakecheck-accept.toml`{}\n",
+            report.accepted_count,
+            if show_all { ":\n" } else { "." }
+        ));
+        if show_all {
+            push_accepted_markdown(&mut md, &report.accepted_findings);
+        }
+    }
+    for e in &report.unused_accepts {
+        md.push_str(&format!("\n> **Warning:** {}\n", unused_accept_text(e)));
     }
     md
 }
@@ -1446,6 +1617,7 @@ mod tests {
             selection,
             outcomes,
             hollow_findings: Vec::new(),
+            accepted_findings: Vec::new(),
             warnings: Vec::new(),
             baseline_ms: 0,
             total_ms: 0,
@@ -1569,6 +1741,7 @@ mod tests {
     #[test]
     fn a_dry_run_gate_fails_only_on_a_high_hollow_finding() {
         let finding = HollowFinding {
+            key: None,
             file: "tests/test_calc.py".into(),
             line: 3,
             test_name: "test_x".into(),
@@ -1591,6 +1764,7 @@ mod tests {
                 selection: None,
                 outcomes: vec![outcome(1, MutantStatus::Survived)],
                 hollow_findings: vec![finding.clone()],
+                accepted_findings: Vec::new(),
                 warnings: Vec::new(),
                 baseline_ms: 0,
                 total_ms: 0,
@@ -1789,8 +1963,6 @@ mod tests {
             o.failed_test = failed.map(str::to_string);
             o
         };
-        let mut timed_out = with(Some("tests/test_calc.py::test_neg"));
-        timed_out.status = MutantStatus::Timeout;
         let mut survivor = outcome(9, MutantStatus::Survived);
         survivor.hint = survivor_hint.into();
         let r = build(
@@ -1803,7 +1975,6 @@ mod tests {
                 with(Some("tests.test_calc.TestCalc.test_neg")),
                 with(Some("clamp > keeps zero")),
                 with(None),
-                timed_out,
                 survivor,
             ],
             false,
@@ -1826,7 +1997,6 @@ mod tests {
                 None,
                 None,
                 None,
-                Some("tests/test_calc.py"),
             ]
         );
         for k in &r.killed_mutants {
@@ -1839,6 +2009,45 @@ mod tests {
         assert_eq!(r.survivors[0].hint, survivor_hint);
         let v = serde_json::to_value(&r).unwrap();
         assert!(v["killed_mutants"][0]["hint"].is_string(), "{v}");
+    }
+
+    #[test]
+    fn timeouts_stay_in_the_denominator_and_are_reported_separately() {
+        let mut timeout = outcome(2, MutantStatus::Timeout);
+        timeout.covered = Some(true);
+        timeout.failure_line = Some("timed out after 4000 ms".into());
+        let r = build(
+            vec![outcome(1, MutantStatus::Killed), timeout],
+            false,
+            Some(60.0),
+            None,
+        );
+        assert_eq!(
+            (r.tested, r.killed, r.timed_out, r.score_pct),
+            (2, 1, 1, Some(50.0))
+        );
+        assert!(!r.gate_passed);
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["killed_mutants"].as_array().unwrap().len(), 1);
+        assert_eq!(json["timed_out_mutants"][0]["status"], "timeout");
+        assert_eq!(
+            json["timed_out_mutants"][0]["failure_line"],
+            "timed out after 4000 ms"
+        );
+        let terminal = render_terminal(&r, false, false);
+        assert!(
+            terminal.contains("1/2 killed, 0 survived, 1 timed out"),
+            "{terminal}"
+        );
+        assert!(terminal.contains("timed out after 4000 ms"), "{terminal}");
+        assert!(!terminal.contains("covered, unasserted"), "{terminal}");
+        let markdown = render_markdown(&r);
+        assert!(markdown.contains("**1** timed out"), "{markdown}");
+        assert!(
+            markdown.contains("### Timed-out mutations (no kill credit)"),
+            "{markdown}"
+        );
+        assert_eq!(render_github_annotations(&r), "");
     }
 
     #[test]
@@ -1971,6 +2180,33 @@ mod tests {
     }
 
     #[test]
+    fn accepted_findings_are_listed_when_nothing_else_is_reported() {
+        // A change that only edits an accepted test: no mutants, no findings left. The
+        // accepted test must still show, with its reason.
+        let mut r = build(Vec::new(), false, None, None);
+        r.accepted_findings
+            .push(crate::hollow::AcceptedHollowFinding {
+                finding: HollowFinding {
+                    key: Some("1a2b3c4d".into()),
+                    file: "tests/test_jobs.py".into(),
+                    line: 9,
+                    test_name: "test_other".into(),
+                    severity: FindingSeverity::High,
+                    kind: crate::hollow::FindingKind::ZeroAssertions,
+                    detail: "Test executes code with 0 assertions.".into(),
+                    hint: String::new(),
+                },
+                reason: "smoke test of the runner".into(),
+            });
+        let text = render_terminal(&r, false, false);
+        assert!(text.contains("ACCEPTED FINDINGS (1)"), "{text}");
+        assert!(text.contains("smoke test of the runner"), "{text}");
+        assert!(text.contains("test_other"), "{text}");
+        let md = render_markdown(&r);
+        assert!(md.contains("smoke test of the runner"), "{md}");
+    }
+
+    #[test]
     fn score_edge_cases() {
         let r = build(
             vec![outcome(1, MutantStatus::CompileError)],
@@ -2027,6 +2263,7 @@ mod tests {
         );
         let mut r = r;
         r.hollow_findings.push(HollowFinding {
+            key: None,
             file: "tests/test_calc.py".into(),
             line: 3,
             test_name: "test_x".into(),

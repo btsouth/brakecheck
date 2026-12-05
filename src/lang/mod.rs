@@ -245,6 +245,7 @@ pub fn audit_file_full(
         for (idx, line) in source.lines().enumerate() {
             if is_file_suppression_line(line) || is_inline_suppression_line(line) {
                 res.findings.push(HollowFinding {
+                    key: None,
                     file: rel_path.to_string(),
                     line: idx + 1,
                     test_name: line.trim().chars().take(60).collect(),
@@ -262,6 +263,96 @@ pub fn audit_file_full(
 
 pub fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
     source.get(node.start_byte()..node.end_byte()).unwrap_or("")
+}
+
+/// Bind an exception to the declaration that was reviewed, independent of its line number.
+fn key_test_findings(findings: &mut [HollowFinding], node: Node<'_>, source: &str) {
+    if !findings.iter().any(|f| f.kind.is_acceptable()) {
+        return;
+    }
+    let mut identity = Vec::new();
+    for parent in std::iter::successors(node.parent(), |n| n.parent()) {
+        let name = declaration_scope_name(parent, source);
+        if let Some(name) = name {
+            identity.push(parent.kind());
+            identity.push(node_text(name, source));
+            visit_declaration_attributes(parent, |attr| identity.push(node_text(attr, source)));
+        }
+    }
+    visit_declaration_attributes(node, |attr| identity.push(node_text(attr, source)));
+    identity.push(node_text(node, source));
+    for finding in findings.iter_mut().filter(|f| f.kind.is_acceptable()) {
+        finding.key = Some(crate::hollow::finding_key(finding, &identity));
+    }
+}
+
+fn declaration_scope_name<'tree>(node: Node<'tree>, source: &str) -> Option<Node<'tree>> {
+    match node.kind() {
+        "class_declaration" | "class_definition" | "mod_item" | "function_definition" => {
+            node.child_by_field_name("name")
+        }
+        "call_expression"
+            if node.child_by_field_name("function").is_some_and(|f| {
+                let name = node_text(f, source);
+                matches!(name, "describe" | "suite") || name.starts_with("describe.")
+            }) =>
+        {
+            node.child_by_field_name("arguments")
+                .and_then(|a| a.named_child(0))
+        }
+        _ => None,
+    }
+}
+
+fn visit_declaration_attributes<'tree>(node: Node<'tree>, mut visit: impl FnMut(Node<'tree>)) {
+    if matches!(node.kind(), "function_item" | "mod_item") {
+        rust_attributes(node).for_each(&mut visit);
+        if node.kind() == "mod_item"
+            && let Some(body) = node.child_by_field_name("body")
+        {
+            let mut cursor = body.walk();
+            body.named_children(&mut cursor)
+                .take_while(|n| {
+                    matches!(
+                        n.kind(),
+                        "inner_attribute_item" | "line_comment" | "block_comment"
+                    )
+                })
+                .filter(|n| n.kind() == "inner_attribute_item")
+                .for_each(visit);
+        }
+    } else if let Some(parent) = node.parent().filter(|n| n.kind() == "decorated_definition") {
+        let mut cursor = parent.walk();
+        parent
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() == "decorator")
+            .for_each(visit);
+    }
+}
+
+fn test_declaration_touched(node: Node<'_>, source: &str, lines: &BTreeSet<usize>) -> bool {
+    let attrs_touched = |n| {
+        let mut touched = false;
+        visit_declaration_attributes(n, |attr| touched |= touches_changed_lines(attr, lines));
+        touched
+    };
+    touches_changed_lines(node, lines)
+        || attrs_touched(node)
+        || std::iter::successors(node.parent(), |n| n.parent()).any(|scope| {
+            declaration_scope_name(scope, source)
+                .is_some_and(|name| touches_changed_lines(name, lines) || attrs_touched(scope))
+        })
+}
+
+fn rust_attributes(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    std::iter::successors(node.prev_named_sibling(), |n| n.prev_named_sibling())
+        .take_while(|n| {
+            matches!(
+                n.kind(),
+                "attribute_item" | "line_comment" | "block_comment"
+            )
+        })
+        .filter(|n| n.kind() == "attribute_item")
 }
 
 pub fn node_line(node: Node<'_>) -> usize {

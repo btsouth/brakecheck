@@ -2,6 +2,29 @@
 
 All notable changes to `brakecheck` are documented here.
 
+## [0.9.0] - Unreleased
+
+### Trustworthy mutation scores
+
+- A timeout earns no kill credit. One kill and one timeout now score 50%. JSON and MCP reports list timeouts in `timed_out_mutants`, and `killed_mutants` contains only kills. The mutation score and `--fail-under` use the new count.
+- With one worker, Brakecheck rechecks kills that follow a failed or timed-out run, including when it needs to rerun a custom `--cmd` in full. A timeout during a single-test recheck stays a timeout in the report.
+- A failed run preserves the existing `-o` file. Report writes replace a regular file only after the full write succeeds. Symlink destinations are refused. Scripts should check the exit code before reading it. The GitHub Action publishes reports only from commands that return 0 or 1.
+- JavaScript and TypeScript audit no longer treat application calls named `ok`, `equal`, or `fail` as assertions just because of their names.
+
+### Accept an audit finding with a reason
+Some tests the audit flags are fine, such as a Go helper process, a test that a call does not raise, or an exact interaction check. After reading one, you can now accept that finding in `.brakecheck-accept.toml` instead of living with the warning:
+
+```bash
+brakecheck accept --finding <key> --reason "..."
+```
+
+The key is shown next to each acceptable finding (`zero-assertions`, `weak-assertions-only`, `tautological-assertion`, `mock-call-only`, `self-mock`, `swallowed-error`). The command writes an `[[accept_finding]]` entry with the key, kind, file, test and reason. An unknown key fails with exit 2 and writes nothing. Tampering findings cannot be accepted.
+
+- Accepted findings leave `findings`, the counts, the health score and the gates. `brakecheck audit` prints how many were accepted (`--all` lists them) and its JSON has the new fields `accepted_count`, `accepted_findings` and `unused_accepts` (entries that matched nothing).
+- Findings that can be accepted carry a new `key` field in JSON, terminal and Markdown reports. The key is tied to the reviewed declaration. Editing the test leaves the old exception unused, and indistinguishable findings have no acceptance key.
+- A diff run flags a newly added `[[accept_finding]]` entry as `suppression-added`, including when an accept file is moved to the repository root and becomes active. Staged and committed audits read tests and exceptions from the same Git snapshot. Diff reports list accepted findings for touched tests in `accepted_findings` and in the terminal and Markdown reports. `accepted_count` still counts mutants only.
+- `brakecheck accept <key>` for mutants and `[[accept]]` entries work as before. brakecheck 0.8.0 and older ignore the new table.
+
 ## [0.8.0] - 2026-12-04
 
 ### Breaking: the JSON report only says what happened

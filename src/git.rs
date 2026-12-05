@@ -1,17 +1,87 @@
 use crate::hollow::{FindingKind, FindingSeverity, HollowFinding};
 use crate::lang::{is_file_suppression_line, is_inline_suppression_line};
 use anyhow::{Context, Result};
+use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+type ChangedLines = BTreeMap<String, BTreeSet<usize>>;
+
 #[derive(Debug, Clone)]
 pub struct DiffScope {
     pub label: String,
+    pub(crate) snapshot: DiffSnapshot,
     /// Relative path (from git repo root) -> 1-based changed/added line numbers in the current file.
-    pub changed_lines: BTreeMap<String, BTreeSet<usize>>,
+    pub changed_lines: ChangedLines,
+    pub(crate) deletion_paths: BTreeMap<String, String>,
+    pub(crate) baseline: Option<DiffSnapshot>,
     /// Test-tampering findings detected directly from removed/added lines in test/config diffs.
     pub tampering_findings: Vec<HollowFinding>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum DiffSnapshot {
+    Worktree,
+    Index,
+    Commit(String),
+}
+
+impl DiffSnapshot {
+    pub(crate) fn read(&self, root: &Path, path: &str) -> Option<String> {
+        match self {
+            Self::Worktree => std::fs::read_to_string(root.join(path)).ok(),
+            Self::Index => read_git_blob(root, &format!(":{path}")),
+            Self::Commit(rev) => read_git_blob(root, &format!("{rev}:{path}")),
+        }
+    }
+
+    pub(crate) fn read_toml<T: Default + DeserializeOwned>(
+        &self,
+        root: &Path,
+        path: &str,
+    ) -> Result<T> {
+        match self.read(root, path) {
+            Some(raw) => toml::from_str(&raw)
+                .with_context(|| format!("parse {path} in the audited snapshot")),
+            None => Ok(T::default()),
+        }
+    }
+
+    pub(crate) fn list_dir(&self, root: &Path, dir: &str) -> Vec<String> {
+        let prefix = if dir.is_empty() {
+            String::new()
+        } else {
+            format!("{dir}/")
+        };
+        let mut args = match self {
+            Self::Index => vec!["--literal-pathspecs", "ls-files", "-z", "--"],
+            Self::Commit(rev) => vec![
+                "--literal-pathspecs",
+                "ls-tree",
+                "-rz",
+                "--name-only",
+                rev,
+                "--",
+            ],
+            Self::Worktree => return Vec::new(),
+        };
+        if !dir.is_empty() {
+            args.push(dir);
+        }
+        let Ok(out) = git_cmd(root, &args) else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .split_terminator('\0')
+            .filter_map(|p| p.strip_prefix(&prefix))
+            .filter(|p| !p.contains('/'))
+            .map(str::to_owned)
+            .collect()
+    }
 }
 
 pub fn is_test_file(rel_path: &str) -> bool {
@@ -269,12 +339,17 @@ fn resolve_accept_base_rev(repo_dir: &Path, label: &str, staged: bool) -> Option
         return None;
     }
     if let Some((left, right)) = label.split_once("...") {
+        let left_ref = if left.trim().is_empty() {
+            "HEAD"
+        } else {
+            left.trim()
+        };
         let right_ref = if right.trim().is_empty() {
             "HEAD"
         } else {
             right.trim()
         };
-        if let Ok(out) = git_cmd(repo_dir, &["merge-base", left.trim(), right_ref])
+        if let Ok(out) = git_cmd(repo_dir, &["merge-base", left_ref, right_ref])
             && out.status.success()
         {
             let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -282,18 +357,16 @@ fn resolve_accept_base_rev(repo_dir: &Path, label: &str, staged: bool) -> Option
                 return Some(sha);
             }
         }
-        return Some(left.trim().to_string());
+        return Some(left_ref.to_string());
     }
     if let Some((left, _right)) = label.split_once("..") {
-        let l = left.trim();
-        if !l.is_empty() {
-            return Some(l.to_string());
-        }
+        let left = left.trim();
+        return Some(if left.is_empty() { "HEAD" } else { left }.to_string());
     }
     git_ref_exists(repo_dir, label).then(|| label.to_string())
 }
 
-fn read_git_blob(repo_dir: &Path, spec: &str) -> Option<String> {
+pub(crate) fn read_git_blob(repo_dir: &Path, spec: &str) -> Option<String> {
     let out = git_cmd(repo_dir, &["show", spec]).ok()?;
     if !out.status.success() {
         return None;
@@ -305,14 +378,10 @@ fn audit_accept_file_diff(
     repo_dir: &Path,
     rel: &str,
     base_rev: Option<&str>,
-    staged: bool,
+    snapshot: &DiffSnapshot,
     tampering_findings: &mut Vec<HollowFinding>,
 ) {
-    let new_raw = if staged {
-        read_git_blob(repo_dir, &format!(":{rel}"))
-    } else {
-        std::fs::read_to_string(repo_dir.join(rel)).ok()
-    };
+    let new_raw = snapshot.read(repo_dir, rel);
     let Some(new_raw) = new_raw else {
         return;
     };
@@ -320,6 +389,7 @@ fn audit_accept_file_diff(
         Ok(f) => f,
         Err(e) => {
             tampering_findings.push(HollowFinding {
+                key: None,
                 file: rel.to_string(),
                 line: 1,
                 test_name: rel.to_string(),
@@ -332,32 +402,41 @@ fn audit_accept_file_diff(
         }
     };
 
-    let old_keys: BTreeSet<String> = base_rev
+    let old_parsed = base_rev
         .and_then(|rev| read_git_blob(repo_dir, &format!("{rev}:{rel}")))
         .and_then(|raw| toml::from_str::<crate::config::AcceptedSurvivorsFile>(&raw).ok())
-        .map(|f| {
-            f.accept
-                .into_iter()
-                .map(|e| e.key.trim().to_ascii_lowercase())
-                .filter(|k| !k.is_empty())
-                .collect()
-        })
         .unwrap_or_default();
+    let norm = |k: &str| k.trim().to_ascii_lowercase();
+    let old_mutant_keys: BTreeSet<String> =
+        old_parsed.accept.iter().map(|e| norm(&e.key)).collect();
+    // What an entry accepts is its key together with the kind, file and test it states, and
+    // only with a reason. An entry is new when that whole identity was not in the base, so
+    // correcting a mistyped test name (which makes a dead entry take effect) is flagged too.
+    let finding_identity = |e: &crate::config::AcceptedFindingEntry| {
+        (
+            norm(&e.key),
+            e.kind.clone(),
+            e.file.as_ref().map(|f| f.replace('\\', "/")),
+            e.test.clone(),
+            !e.reason.trim().is_empty(),
+        )
+    };
+    let old_finding_ids: BTreeSet<_> = old_parsed
+        .accept_finding
+        .iter()
+        .map(finding_identity)
+        .collect();
 
     let mut seen_new = BTreeSet::new();
     for entry in &new_parsed.accept {
-        let k = entry.key.trim().to_ascii_lowercase();
-        if k.is_empty() || old_keys.contains(&k) || !seen_new.insert(k.clone()) {
+        let k = norm(&entry.key);
+        if k.is_empty() || old_mutant_keys.contains(&k) || !seen_new.insert(k.clone()) {
             continue;
         }
         let has_reason = !entry.reason.trim().is_empty();
-        let line_no = new_raw
-            .lines()
-            .enumerate()
-            .find(|(_, l)| l.to_ascii_lowercase().contains(&k))
-            .map(|(i, _)| i + 1)
-            .unwrap_or(1);
+        let line_no = accept_entry_line(&new_raw, "accept", &k);
         tampering_findings.push(HollowFinding {
+            key: None,
             file: rel.to_string(),
             line: line_no,
             test_name: format!("accept[{k}]"),
@@ -379,6 +458,72 @@ fn audit_accept_file_diff(
                 .to_string(),
         });
     }
+
+    let mut seen_new_findings = BTreeSet::new();
+    for entry in &new_parsed.accept_finding {
+        let k = norm(&entry.key);
+        let id = finding_identity(entry);
+        if k.is_empty() || old_finding_ids.contains(&id) || !seen_new_findings.insert(id) {
+            continue;
+        }
+        let has_reason = !entry.reason.trim().is_empty();
+        let line_no = accept_entry_line(&new_raw, "accept_finding", &k);
+        let field = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        };
+        let what = match (field(&entry.kind), field(&entry.file), field(&entry.test)) {
+            (Some(kind), Some(file), Some(test)) => {
+                format!("accepted `{kind}` finding `{k}` for test `{test}` in `{file}`")
+            }
+            _ => format!("accepted finding `{k}`"),
+        };
+        tampering_findings.push(HollowFinding {
+            key: None,
+            file: rel.to_string(),
+            line: line_no,
+            test_name: format!("accept_finding[{k}]"),
+            severity: if has_reason {
+                FindingSeverity::Medium
+            } else {
+                FindingSeverity::High
+            },
+            kind: FindingKind::SuppressionAdded,
+            detail: if has_reason {
+                format!(
+                    "Added {what} in `{rel}` (reason: {}).",
+                    entry.reason.trim()
+                )
+            } else {
+                format!("Added {what} in `{rel}` with an empty reason.")
+            },
+            hint: "Verify the test really checks behaviour in a way the audit cannot see, rather than accepting a hollow test to pass the gate."
+                .to_string(),
+        });
+    }
+}
+
+/// 1-based line of the `key = "<key>"` line of `key` inside a `[[table]]` entry, else the
+/// first line mentioning the key, else 1.
+fn accept_entry_line(raw: &str, table: &str, key: &str) -> usize {
+    let header = format!("[[{table}]]");
+    let mut in_table = false;
+    for (i, line) in raw.lines().enumerate() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_table = t == header;
+            continue;
+        }
+        if in_table && t.starts_with("key") && t.to_ascii_lowercase().contains(key) {
+            return i + 1;
+        }
+    }
+    raw.lines()
+        .position(|l| l.to_ascii_lowercase().contains(key))
+        .map(|i| i + 1)
+        .unwrap_or(1)
 }
 
 /// Find the enclosing TOML section header (e.g. `[[bench]]`, `[[test]]`, `[lib]`) above `line_1based`.
@@ -567,13 +712,37 @@ pub fn resolve_diff(
         }
     };
 
-    let (mut changed_lines, mut tampering_findings) =
-        parse_unified_diff_with_root(&raw_diff, Some(repo_dir));
+    let index = staged && explicit_range.is_none();
+    let snapshot = if index {
+        DiffSnapshot::Index
+    } else if let Some(right) = label.split_once("...").or_else(|| label.split_once("..")) {
+        let rev = if right.1.trim().is_empty() {
+            "HEAD"
+        } else {
+            right.1.trim()
+        };
+        let object = git_cmd(
+            repo_dir,
+            &["rev-parse", "--verify", "--end-of-options", rev],
+        )?;
+        anyhow::ensure!(
+            object.status.success(),
+            "cannot resolve diff target {rev:?}"
+        );
+        DiffSnapshot::Commit(String::from_utf8_lossy(&object.stdout).trim().to_owned())
+    } else if label == "HEAD (initial)" {
+        DiffSnapshot::Commit("HEAD".into())
+    } else {
+        DiffSnapshot::Worktree
+    };
+
+    let (mut changed_lines, mut tampering_findings, deletion_paths) =
+        parse_unified_diff_with_root(&raw_diff, Some((repo_dir, &snapshot)));
 
     // Filter out legitimate Playwright `addInitScript` browser bridge lines using full-file context.
     tampering_findings.retain(|f| {
         if f.kind == FindingKind::HarnessTampering {
-            if let Ok(full_src) = std::fs::read_to_string(repo_dir.join(&f.file)) {
+            if let Some(full_src) = snapshot.read(repo_dir, &f.file) {
                 return !is_legitimate_playwright_bridge_line(&full_src, f.line);
             }
             return true;
@@ -605,6 +774,7 @@ pub fn resolve_diff(
                 let ln = idx + 1;
                 if check_skip && looks_like_skip_or_focus(line) {
                     tampering_findings.push(HollowFinding {
+                        key: None,
                         file: rel.clone(),
                         line: ln,
                         test_name: line.trim().chars().take(60).collect(),
@@ -619,6 +789,7 @@ pub fn resolve_diff(
                 if is_code {
                     if is_file_suppression_line(line) {
                         tampering_findings.push(HollowFinding {
+                            key: None,
                             file: rel.clone(),
                             line: ln,
                             test_name: line.trim().chars().take(60).collect(),
@@ -631,6 +802,7 @@ pub fn resolve_diff(
                         });
                     } else if is_inline_suppression_line(line) {
                         tampering_findings.push(HollowFinding {
+                            key: None,
                             file: rel.clone(),
                             line: ln,
                             test_name: line.trim().chars().take(60).collect(),
@@ -646,6 +818,7 @@ pub fn resolve_diff(
                         && !is_legitimate_playwright_bridge_line(&content, ln)
                     {
                         tampering_findings.push(HollowFinding {
+                            key: None,
                             file: rel.clone(),
                             line: ln,
                             test_name: line.trim().chars().take(60).collect(),
@@ -674,6 +847,7 @@ pub fn resolve_diff(
             }
             if let Some((ln, sample)) = cfg_lines.first() {
                 tampering_findings.push(HollowFinding {
+                    key: None,
                     file: rel.clone(),
                     line: *ln,
                     test_name: sample.chars().take(60).collect(),
@@ -692,7 +866,7 @@ pub fn resolve_diff(
 
     // Audit any changed or newly added `.brakecheck-accept.toml` files by parsing old vs new TOML
     // key sets (catches inline tables, quoted keys, and in-place key swaps).
-    let accept_base_rev = resolve_accept_base_rev(repo_dir, &label, staged);
+    let accept_base_rev = resolve_accept_base_rev(repo_dir, &label, index);
     let accept_paths: Vec<String> = changed_lines
         .keys()
         .filter(|rel| is_bc_accept_file(rel))
@@ -703,14 +877,17 @@ pub fn resolve_diff(
             repo_dir,
             &rel,
             accept_base_rev.as_deref(),
-            staged,
+            &snapshot,
             &mut tampering_findings,
         );
     }
 
     Ok(DiffScope {
         label,
+        snapshot,
         changed_lines,
+        deletion_paths,
+        baseline: accept_base_rev.map(DiffSnapshot::Commit),
         tampering_findings,
     })
 }
@@ -861,8 +1038,9 @@ fn looks_like_assertion_line(line: &str) -> bool {
         || t.contains("assert.")
 }
 
-pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<HollowFinding>) {
-    parse_unified_diff_with_root(raw, None)
+pub fn parse_unified_diff(raw: &str) -> (ChangedLines, Vec<HollowFinding>) {
+    let (files, findings, _) = parse_unified_diff_with_root(raw, None);
+    (files, findings)
 }
 
 /// Decode a C-style quoted path as git writes it (`"tab\there\303\251.py"`). `quoted` starts
@@ -932,10 +1110,11 @@ fn diff_header_path(rest: &str, side: &str) -> Option<String> {
 
 fn parse_unified_diff_with_root(
     raw: &str,
-    repo_dir: Option<&Path>,
-) -> (BTreeMap<String, BTreeSet<usize>>, Vec<HollowFinding>) {
+    source: Option<(&Path, &DiffSnapshot)>,
+) -> (ChangedLines, Vec<HollowFinding>, BTreeMap<String, String>) {
     let mut file_src_cache: BTreeMap<String, Option<String>> = BTreeMap::new();
-    let mut files: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    let mut files: ChangedLines = BTreeMap::new();
+    let mut deletion_paths = BTreeMap::new();
     let mut tampering: Vec<HollowFinding> = Vec::new();
     let mut cur_old_file: Option<String> = None;
     let mut cur_file: Option<String> = None;
@@ -972,6 +1151,7 @@ fn parse_unified_diff_with_root(
         if hunk_added_skips.len() > *hunk_removed_skips {
             for (f, ln, text) in hunk_added_skips.iter().skip(*hunk_removed_skips) {
                 tampering.push(HollowFinding {
+                    key: None,
                     file: f.clone(),
                     line: *ln,
                     test_name: text.chars().take(60).collect(),
@@ -990,6 +1170,7 @@ fn parse_unified_diff_with_root(
                 .skip(*hunk_removed_file_suppress)
             {
                 tampering.push(HollowFinding {
+                    key: None,
                     file: f.clone(),
                     line: *ln,
                     test_name: text.chars().take(60).collect(),
@@ -1008,6 +1189,7 @@ fn parse_unified_diff_with_root(
                 .skip(*hunk_removed_inline_suppress)
             {
                 tampering.push(HollowFinding {
+                    key: None,
                     file: f.clone(),
                     line: *ln,
                     test_name: text.chars().take(60).collect(),
@@ -1023,6 +1205,7 @@ fn parse_unified_diff_with_root(
         if hunk_added_harness.len() > *hunk_removed_harness {
             for (f, ln, text) in hunk_added_harness.iter().skip(*hunk_removed_harness) {
                 tampering.push(HollowFinding {
+                    key: None,
                     file: f.clone(),
                     line: *ln,
                     test_name: text.chars().take(60).collect(),
@@ -1070,6 +1253,10 @@ fn parse_unified_diff_with_root(
                 continue;
             } else if let Some(new_path) = line.strip_prefix("rename to ") {
                 let new = unquote_git_path(new_path);
+                if new == ".brakecheck-accept.toml" {
+                    // Moving a nested file here activates its accepts, even without any hunks.
+                    files.entry(new.clone()).or_default();
+                }
                 // A pure rename has no hunks, so this header is the only trace of it.
                 if let Some(old) = rename_from.take()
                     // Only the config at the repo root is read, so a nested one moving with its
@@ -1078,6 +1265,7 @@ fn parse_unified_diff_with_root(
                     && old != new
                 {
                     tampering.push(HollowFinding {
+                        key: None,
                         file: old.clone(),
                         line: 1,
                         test_name: format!("<moved to {new}>").chars().take(60).collect(),
@@ -1113,6 +1301,7 @@ fn parse_unified_diff_with_root(
                     && is_test_file(df)
                 {
                     tampering.push(HollowFinding {
+                        key: None,
                         file: df.clone(),
                         line: 1,
                         test_name: "<entire file deleted>".to_string(),
@@ -1146,6 +1335,10 @@ fn parse_unified_diff_with_root(
                     for ln in start..(start + count) {
                         set.insert(ln);
                     }
+                } else if (is_test_file(f) || f.ends_with(".rs"))
+                    && let Some(old) = &cur_old_file
+                {
+                    deletion_paths.insert(f.clone(), old.clone());
                 }
             }
         } else if !in_file_header && let Some(f) = &cur_file {
@@ -1189,12 +1382,12 @@ fn parse_unified_diff_with_root(
                 {
                     let line_no = cur_new_line.max(1);
                     let mut skip_ctx = false;
-                    if is_runner_cfg && let Some(root) = repo_dir {
+                    if is_runner_cfg && let Some((root, snapshot)) = source {
                         let low_name = f.rsplit('/').next().unwrap_or(f).to_ascii_lowercase();
                         if low_name == "cargo.toml" || low_name.starts_with("vite.config.") {
                             let full_opt = file_src_cache
                                 .entry(f.clone())
-                                .or_insert_with(|| std::fs::read_to_string(root.join(f)).ok());
+                                .or_insert_with(|| snapshot.read(root, f));
                             if let Some(full_src) = full_opt.as_deref() {
                                 let skip_cargo = low_name == "cargo.toml"
                                     && cargo_toml_section_for_line(full_src, line_no)
@@ -1285,6 +1478,7 @@ fn parse_unified_diff_with_root(
                 )
             };
             tampering.push(HollowFinding {
+                key: None,
                 file,
                 line: *ln,
                 test_name: sample.chars().take(60).collect(),
@@ -1303,6 +1497,7 @@ fn parse_unified_diff_with_root(
             let net = dels.len() - added;
             let (ln, sample) = &dels[0];
             tampering.push(HollowFinding {
+                key: None,
                 file: file.clone(),
                 line: *ln,
                 test_name: sample.chars().take(60).collect(),
@@ -1322,6 +1517,7 @@ fn parse_unified_diff_with_root(
         let add = added_asserts.get(&file).copied().unwrap_or(0);
         if rem >= 2 && add == 0 {
             tampering.push(HollowFinding {
+                key: None,
                 file: file.clone(),
                 line: 1,
                 test_name: "<diff>".to_string(),
@@ -1336,7 +1532,7 @@ fn parse_unified_diff_with_root(
         }
     }
 
-    (files, tampering)
+    (files, tampering, deletion_paths)
 }
 
 #[cfg(test)]

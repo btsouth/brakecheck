@@ -1,7 +1,7 @@
 use crate::hollow::{FileAuditResult, FindingKind, FindingSeverity, HollowFinding};
 use crate::lang::{
     AuditContext, call_node_delete_impact, context, has_ancestor_kind, node_col, node_line,
-    node_text, starts_on_changed_line, touches_changed_lines,
+    node_text, starts_on_changed_line,
 };
 use crate::mutant::{Impact, LanguageId, Mutant, MutantKind, WrapMode, clean_snippet};
 use anyhow::{Context, Result};
@@ -1266,35 +1266,30 @@ pub fn audit_hollow_tests_with_ctx(
         inline_test_lines: &mut usize,
         findings: &mut Vec<HollowFinding>,
     ) {
-        if node.kind() == "function_item" && touches_changed_lines(node, changed_lines) {
+        if node.kind() == "function_item"
+            && super::test_declaration_touched(node, source, changed_lines)
+        {
             let mut is_test = false;
             let mut is_should_panic = false;
             let mut ignore_sev: Option<FindingSeverity> = None;
-            let mut prev = node.prev_sibling();
-            while let Some(sib) = prev {
-                if sib.kind() == "attribute_item" {
-                    let attr = node_text(sib, source);
-                    if is_rust_test_attr(attr) {
-                        is_test = true;
-                    }
-                    if attr.contains("should_panic") {
-                        is_should_panic = true;
-                    }
-                    if let Some(sev) = classify_rust_ignore_attr(sib, source) {
-                        ignore_sev = Some(match ignore_sev {
-                            Some(prev) => prev.min(sev),
-                            None => sev,
-                        });
-                    }
-                    prev = sib.prev_sibling();
-                } else if matches!(sib.kind(), "line_comment" | "block_comment") {
-                    prev = sib.prev_sibling();
-                } else {
-                    break;
+            for sib in super::rust_attributes(node) {
+                let attr = node_text(sib, source);
+                if is_rust_test_attr(attr) {
+                    is_test = true;
+                }
+                if attr.contains("should_panic") {
+                    is_should_panic = true;
+                }
+                if let Some(sev) = classify_rust_ignore_attr(sib, source) {
+                    ignore_sev = Some(match ignore_sev {
+                        Some(prev) => prev.min(sev),
+                        None => sev,
+                    });
                 }
             }
 
             if is_test {
+                let first_finding = findings.len();
                 *tests_scanned += 1;
                 *inline_test_lines += node
                     .end_position()
@@ -1307,6 +1302,7 @@ pub fn audit_hollow_tests_with_ctx(
                     .unwrap_or("<test>");
                 if audit_skips && let Some(sev) = ignore_sev {
                     findings.push(HollowFinding {
+                        key: None,
                         file: rel_path.to_string(),
                         line: node_line(node),
                         test_name: name.to_string(),
@@ -1342,6 +1338,7 @@ pub fn audit_hollow_tests_with_ctx(
                         )
                     {
                         findings.push(HollowFinding {
+                            key: None,
                             file: rel_path.to_string(),
                             line: node_line(node),
                             test_name: name.to_string(),
@@ -1356,6 +1353,7 @@ pub fn audit_hollow_tests_with_ctx(
                         });
                     }
                 }
+                super::key_test_findings(&mut findings[first_finding..], node, source);
             }
         }
         let mut cursor = node.walk();

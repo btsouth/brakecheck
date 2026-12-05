@@ -10,6 +10,7 @@
 //! On disk, nothing outside the root is reached: every path read or listed is resolved with
 //! symlinks followed, and refused unless its real path is under the root's real path.
 
+use crate::git::DiffSnapshot;
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -22,6 +23,8 @@ enum Tree {
     /// Files under this root, addressed by `/`-separated paths relative to it. The second path is
     /// the root's real path (`None` when it cannot be resolved: nothing is visible).
     Disk(PathBuf, Option<PathBuf>),
+    /// The same Git index or commit that supplied the diff's changed lines.
+    Git(PathBuf, DiffSnapshot),
     /// In-memory files keyed by relative path (tests).
     Memory(BTreeMap<String, String>),
 }
@@ -45,6 +48,13 @@ impl AuditContext {
         let root = root.into();
         let real = std::fs::canonicalize(&root).ok();
         Self::with_tree(Tree::Disk(root, real))
+    }
+
+    pub(crate) fn for_diff(root: &Path, snapshot: &DiffSnapshot) -> Self {
+        match snapshot {
+            DiffSnapshot::Worktree => Self::on_disk(root),
+            _ => Self::with_tree(Tree::Git(root.to_path_buf(), snapshot.clone())),
+        }
     }
 
     /// A context over in-memory files, keyed by relative path.
@@ -77,6 +87,7 @@ impl AuditContext {
             Tree::Disk(root, real) => {
                 within(&root.join(rel), real).and_then(|p| std::fs::read_to_string(p).ok())
             }
+            Tree::Git(root, snapshot) => snapshot.read(root, rel),
             Tree::Memory(files) => files.get(rel).cloned(),
         };
         if text.is_some() {
@@ -93,6 +104,7 @@ impl AuditContext {
         match &self.tree {
             Tree::None => false,
             Tree::Disk(root, real) => within(&root.join(rel), real).is_some_and(|p| p.is_file()),
+            Tree::Git(root, snapshot) => snapshot.read(root, rel).is_some(),
             Tree::Memory(files) => files.contains_key(rel),
         }
     }
@@ -114,6 +126,7 @@ impl AuditContext {
                         .collect()
                 })
                 .unwrap_or_default(),
+            Tree::Git(root, snapshot) => snapshot.list_dir(root, rel_dir),
             Tree::Memory(files) => {
                 let prefix = if rel_dir.is_empty() {
                     String::new()
