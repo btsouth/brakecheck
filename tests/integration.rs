@@ -124,6 +124,10 @@ fn demo_runs_end_to_end_and_catches_survivors_and_hollow_tests() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("10 scored (1 uncovered)"),
+        "stdout:\n{stdout}"
+    );
     assert!(stdout.contains("SURVIVED"), "stdout:\n{stdout}");
     assert!(stdout.contains("TEST INTEGRITY"), "stdout:\n{stdout}");
     assert!(stdout.contains("zero-assertions"), "stdout:\n{stdout}");

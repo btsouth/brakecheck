@@ -1,5 +1,8 @@
 name: "brakecheck"
-description: "Fast polyglot diff-only mutation tester and hollow-test gate for pull requests"
+description: "Find logic changes your tests miss and weak assertions in pull requests"
+branding:
+  icon: "shield"
+  color: "blue"
 inputs:
   range:
     description: "Git diff range to check (defaults to origin/$GITHUB_BASE_REF...HEAD on PRs)"
