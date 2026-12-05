@@ -237,7 +237,7 @@ fn scope_from_explicit_files(repo_dir: &Path, files: &[String]) -> Result<DiffSc
         label,
         snapshot: git::DiffSnapshot::Worktree,
         changed_lines,
-        deletion_files: BTreeSet::new(),
+        deletion_paths: BTreeMap::new(),
         baseline: None,
         tampering_findings: Vec::new(),
     })
@@ -706,33 +706,34 @@ fn audit_changed_file(
     source: &str,
     added: &BTreeSet<usize>,
     audit_ctx: &lang::AuditContext,
-    deletion_baseline: Option<&lang::AuditContext>,
+    deletion_baseline: Option<(&lang::AuditContext, &str)>,
 ) -> Result<hollow::FileAuditResult> {
     let mut result =
         lang::audit_hollow_tests_detailed(rel, lang_id, source, added, false, audit_ctx)?;
-    let Some(baseline) = deletion_baseline else {
+    let Some((baseline, old_rel)) = deletion_baseline else {
         return Ok(result);
     };
-    let Some(old_source) = baseline.read(rel) else {
+    let Some(old_source) = baseline.read(old_rel) else {
         return Ok(result);
     };
-    let old = lang::audit_file_full(rel, lang_id, &old_source, false, baseline)?;
+    let old = lang::audit_file_full(old_rel, lang_id, &old_source, false, baseline)?;
     let new = lang::audit_file_full(rel, lang_id, source, false, audit_ctx)?;
-    let old_keys: BTreeSet<&str> = old
-        .findings
-        .iter()
-        .filter_map(|f| f.key.as_deref())
-        .collect();
+    let mut remaining: BTreeMap<&str, usize> = BTreeMap::new();
+    for key in old.findings.iter().filter_map(|f| f.key.as_deref()) {
+        *remaining.entry(key).or_default() += 1;
+    }
     let mut emitted: BTreeSet<(String, usize)> = result
         .findings
         .iter()
         .filter_map(|f| f.key.as_ref().map(|key| (key.clone(), f.line)))
         .collect();
     for f in new.findings {
-        if let Some(key) = &f.key
-            && !old_keys.contains(key.as_str())
-            && emitted.insert((key.clone(), f.line))
+        let Some(key) = &f.key else { continue };
+        if let Some(count) = remaining.get_mut(key.as_str())
+            && *count > 0
         {
+            *count -= 1;
+        } else if emitted.insert((key.clone(), f.line)) {
             result.findings.push(f);
         }
     }
@@ -762,7 +763,7 @@ pub fn run_static_audit_only(repo_dir: &Path, range: Option<&str>) -> Result<Sta
     for (rel_path, lines) in &scope.changed_lines {
         let deletion_baseline = baseline
             .as_ref()
-            .filter(|_| scope.deletion_files.contains(rel_path));
+            .zip(scope.deletion_paths.get(rel_path).map(String::as_str));
         if (lines.is_empty() && deletion_baseline.is_none()) || is_ignored(rel_path, &fc.ignore) {
             continue;
         }
@@ -2043,7 +2044,7 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
     for (rel_path, lines) in &scope.changed_lines {
         let deletion_baseline = baseline
             .as_ref()
-            .filter(|_| scope.deletion_files.contains(rel_path));
+            .zip(scope.deletion_paths.get(rel_path).map(String::as_str));
         let audit_path = !opts.no_hollow && !is_ignored(rel_path, audit_ignore);
         let ignored_for_mutation = is_ignored(rel_path, &opts.ignore_globs);
         if (lines.is_empty() && (!audit_path || deletion_baseline.is_none()))

@@ -7371,6 +7371,19 @@ fn keys_for(report: &serde_json::Value, field: &str, test: &str) -> Vec<String> 
         .collect()
 }
 
+fn diff_audit_json(root: &Path, scope: &str) -> (i32, serde_json::Value) {
+    let out = brakecheck_cmd()
+        .unwrap()
+        .arg("-C")
+        .arg(root)
+        .args([scope, "--dry-run", "--fail-on-hollow", "--format", "json"])
+        .output()
+        .unwrap();
+    let report = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+    (out.status.code().unwrap(), report)
+}
+
 fn accept_finding_cmd(root: &Path, key: &str, reason: &str) -> std::process::Output {
     brakecheck_cmd()
         .unwrap()
@@ -8320,4 +8333,80 @@ fn deleting_a_comment_does_not_report_an_unchanged_hollow_test() {
     );
     let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(r["hollow_findings"], serde_json::json!([]));
+}
+
+#[test]
+fn staged_rename_audits_a_decorator_removed_from_the_original_file() {
+    let tmp = accept_finding_repo();
+    let root = tmp.path();
+    let old = "tests/test_old.py";
+    let new = "tests/test_new.py";
+    let body = "def test_demo():\n    # Fixture intentionally depends on the surrounding pytest configuration.\n    run()\n";
+    std::fs::write(
+        root.join(old),
+        format!("@pytest.mark.usefixtures('data')\n{body}"),
+    )
+    .unwrap();
+    git(root, &["add", old]);
+    git(root, &["commit", "-q", "-m", "original test"]);
+    git(root, &["mv", old, new]);
+    std::fs::write(root.join(new), body).unwrap();
+    git(root, &["add", new]);
+    let rename = StdCmd::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["diff", "--cached", "--name-status", "--find-renames"])
+        .output()
+        .unwrap();
+    assert!(rename.status.success());
+    assert!(String::from_utf8_lossy(&rename.stdout).starts_with('R'));
+    let (code, report) = diff_audit_json(root, "--staged");
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(report["hollow_findings"][0]["file"], new);
+}
+
+#[test]
+fn deletion_only_ranges_use_head_when_the_left_endpoint_is_omitted() {
+    let tmp = accept_finding_repo();
+    let root = tmp.path();
+    let rel = "tests/panic.rs";
+    std::fs::write(root.join(rel), "#[test]\n#[should_panic]\nfn sample() {}\n").unwrap();
+    git(root, &["add", rel]);
+    git(root, &["commit", "-q", "-m", "original test"]);
+    git(root, &["checkout", "-qb", "feature"]);
+    std::fs::write(root.join(rel), "#[test]\nfn sample() {}\n").unwrap();
+    git(root, &["commit", "-qam", "delete panic expectation"]);
+    git(root, &["checkout", "-q", "--detach", "HEAD~1"]);
+    let (explicit_code, explicit) = diff_audit_json(root, "HEAD..feature");
+    let (implicit_code, implicit) = diff_audit_json(root, "..feature");
+    assert_eq!((explicit_code, implicit_code), (1, 1), "{implicit}");
+    assert_eq!(implicit["hollow_findings"], explicit["hollow_findings"]);
+}
+
+#[test]
+fn a_deletion_that_adds_a_duplicate_finding_does_not_inherit_an_accept() {
+    let tmp = accept_finding_repo();
+    let root = tmp.path();
+    let rel = "tests/test_dupe.py";
+    let before = "if first:\n    @pytest.mark.usefixtures('data')\n    def test_sample():\n        run()\nelse:\n    def test_sample():\n        run()\n";
+    std::fs::write(root.join(rel), before).unwrap();
+    let keys = keys_for(&audit_json(root, &[]).1, "findings", "test_sample");
+    assert_eq!(keys.len(), 2);
+    assert!(
+        accept_finding_cmd(root, &keys[1], "original alternate branch")
+            .status
+            .success()
+    );
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "accept original finding"]);
+    std::fs::write(
+        root.join(rel),
+        before.replace("    @pytest.mark.usefixtures('data')\n", ""),
+    )
+    .unwrap();
+    let (code, report) = diff_audit_json(root, "--uncommitted");
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(report["hollow_findings"][0]["test_name"], "test_sample");
+    assert!(report["hollow_findings"][0]["key"].is_null(), "{report}");
+    assert_eq!(report["accepted_findings"], serde_json::json!([]));
 }

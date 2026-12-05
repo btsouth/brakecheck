@@ -14,7 +14,7 @@ pub struct DiffScope {
     pub(crate) snapshot: DiffSnapshot,
     /// Relative path (from git repo root) -> 1-based changed/added line numbers in the current file.
     pub changed_lines: ChangedLines,
-    pub(crate) deletion_files: BTreeSet<String>,
+    pub(crate) deletion_paths: BTreeMap<String, String>,
     pub(crate) baseline: Option<DiffSnapshot>,
     /// Test-tampering findings detected directly from removed/added lines in test/config diffs.
     pub tampering_findings: Vec<HollowFinding>,
@@ -339,12 +339,17 @@ fn resolve_accept_base_rev(repo_dir: &Path, label: &str, staged: bool) -> Option
         return None;
     }
     if let Some((left, right)) = label.split_once("...") {
+        let left_ref = if left.trim().is_empty() {
+            "HEAD"
+        } else {
+            left.trim()
+        };
         let right_ref = if right.trim().is_empty() {
             "HEAD"
         } else {
             right.trim()
         };
-        if let Ok(out) = git_cmd(repo_dir, &["merge-base", left.trim(), right_ref])
+        if let Ok(out) = git_cmd(repo_dir, &["merge-base", left_ref, right_ref])
             && out.status.success()
         {
             let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -352,13 +357,11 @@ fn resolve_accept_base_rev(repo_dir: &Path, label: &str, staged: bool) -> Option
                 return Some(sha);
             }
         }
-        return Some(left.trim().to_string());
+        return Some(left_ref.to_string());
     }
     if let Some((left, _right)) = label.split_once("..") {
-        let l = left.trim();
-        if !l.is_empty() {
-            return Some(l.to_string());
-        }
+        let left = left.trim();
+        return Some(if left.is_empty() { "HEAD" } else { left }.to_string());
     }
     git_ref_exists(repo_dir, label).then(|| label.to_string())
 }
@@ -733,7 +736,7 @@ pub fn resolve_diff(
         DiffSnapshot::Worktree
     };
 
-    let (mut changed_lines, mut tampering_findings, deletion_files) =
+    let (mut changed_lines, mut tampering_findings, deletion_paths) =
         parse_unified_diff_with_root(&raw_diff, Some((repo_dir, &snapshot)));
 
     // Filter out legitimate Playwright `addInitScript` browser bridge lines using full-file context.
@@ -883,7 +886,7 @@ pub fn resolve_diff(
         label,
         snapshot,
         changed_lines,
-        deletion_files,
+        deletion_paths,
         baseline: accept_base_rev.map(DiffSnapshot::Commit),
         tampering_findings,
     })
@@ -1108,10 +1111,10 @@ fn diff_header_path(rest: &str, side: &str) -> Option<String> {
 fn parse_unified_diff_with_root(
     raw: &str,
     source: Option<(&Path, &DiffSnapshot)>,
-) -> (ChangedLines, Vec<HollowFinding>, BTreeSet<String>) {
+) -> (ChangedLines, Vec<HollowFinding>, BTreeMap<String, String>) {
     let mut file_src_cache: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut files: ChangedLines = BTreeMap::new();
-    let mut deletion_files = BTreeSet::new();
+    let mut deletion_paths = BTreeMap::new();
     let mut tampering: Vec<HollowFinding> = Vec::new();
     let mut cur_old_file: Option<String> = None;
     let mut cur_file: Option<String> = None;
@@ -1332,8 +1335,10 @@ fn parse_unified_diff_with_root(
                     for ln in start..(start + count) {
                         set.insert(ln);
                     }
-                } else if is_test_file(f) || f.ends_with(".rs") {
-                    deletion_files.insert(f.clone());
+                } else if (is_test_file(f) || f.ends_with(".rs"))
+                    && let Some(old) = &cur_old_file
+                {
+                    deletion_paths.insert(f.clone(), old.clone());
                 }
             }
         } else if !in_file_header && let Some(f) = &cur_file {
@@ -1527,7 +1532,7 @@ fn parse_unified_diff_with_root(
         }
     }
 
-    (files, tampering, deletion_files)
+    (files, tampering, deletion_paths)
 }
 
 #[cfg(test)]
