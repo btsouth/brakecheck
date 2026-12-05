@@ -5,7 +5,7 @@ use crate::lang::{
 };
 use crate::mutant::{Impact, LanguageId, Mutant, MutantKind, WrapMode, clean_snippet};
 use anyhow::{Context, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use tree_sitter::{Node, Parser};
 
 const LOG_RECEIVERS: &[&str] = &["console", "logger", "log", "debug", "tracing", "telemetry"];
@@ -678,7 +678,7 @@ pub fn collect_mutants(
     Ok(out)
 }
 
-const DIRECT_ASSERT_FNS: &[&str] = &[
+const DENO_ASSERT_FNS: &[&str] = &[
     "assert",
     "assertEquals",
     "assertNotEquals",
@@ -694,6 +694,9 @@ const DIRECT_ASSERT_FNS: &[&str] = &[
     "assertObjectMatch",
     "assertInstanceOf",
     "assertStringIncludes",
+];
+
+const NODE_ASSERT_FNS: &[&str] = &[
     "strictEqual",
     "notStrictEqual",
     "deepStrictEqual",
@@ -710,83 +713,323 @@ const DIRECT_ASSERT_FNS: &[&str] = &[
     "fail",
 ];
 
-/// Collect identifiers bound via `import` statements or `require(...)` destructuring/assignments.
-fn collect_imported_bindings(root: Node<'_>, source: &str) -> BTreeSet<String> {
-    let mut imported = BTreeSet::new();
-    fn visit(node: Node<'_>, source: &str, imported: &mut BTreeSet<String>) {
+#[derive(Clone, Copy)]
+struct ImportBinding<'tree, 'src> {
+    module: &'src str,
+    export: &'src str,
+    require: Option<Node<'tree>>,
+}
+
+#[derive(Clone, Copy)]
+enum Binding<'tree, 'src> {
+    Local(usize),
+    Import(ImportBinding<'tree, 'src>),
+}
+
+type Bindings<'tree, 'src> = HashMap<(usize, &'src str), Binding<'tree, 'src>>;
+
+fn is_function_scope(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "arrow_function"
+            | "function"
+            | "function_expression"
+            | "function_declaration"
+            | "generator_function"
+            | "generator_function_declaration"
+            | "method_definition"
+    )
+}
+
+fn js_scope(node: Node<'_>, function_scoped: bool) -> Node<'_> {
+    std::iter::successors(Some(node), |n| n.parent())
+        .find(|n| {
+            n.parent().is_none()
+                || is_function_scope(*n)
+                || n.kind() == "class_static_block"
+                || (!function_scoped
+                    && matches!(
+                        n.kind(),
+                        "statement_block" | "for_statement" | "for_in_statement" | "switch_body"
+                    ))
+        })
+        .expect("declaration belongs to the parsed program")
+}
+
+fn module_specifier<'src>(node: Node<'_>, source: &'src str) -> Option<&'src str> {
+    (node.kind() == "string").then(|| node_text(node, source).trim_matches(['\'', '"']))
+}
+
+fn collect_bindings<'tree, 'src>(root: Node<'tree>, source: &'src str) -> Bindings<'tree, 'src> {
+    fn visit<'tree, 'src>(
+        node: Node<'tree>,
+        source: &'src str,
+        bindings: &mut Bindings<'tree, 'src>,
+    ) {
+        let mut bind = |scope: Node<'tree>, name: Node<'tree>, binding| {
+            bindings.insert((scope.id(), node_text(name, source)), binding);
+        };
+        let local = Binding::Local(node.id());
         match node.kind() {
-            "import_clause" => {
-                let mut c = node.walk();
-                for ch in node.named_children(&mut c) {
-                    if ch.kind() == "identifier" {
-                        imported.insert(node_text(ch, source).to_string());
-                    }
+            "import_statement" => {
+                if node.child(1).is_some_and(|n| n.kind() == "type") {
+                    return;
                 }
-            }
-            "import_specifier" => {
-                // `import { foo as bar }` binds `bar`; `import { foo }` binds `foo`.
-                if let Some(alias) = node.child_by_field_name("alias") {
-                    imported.insert(node_text(alias, source).to_string());
-                } else if let Some(name) = node.child_by_field_name("name") {
-                    imported.insert(node_text(name, source).to_string());
-                }
-            }
-            "namespace_import" => {
-                let mut c = node.walk();
-                for ch in node.named_children(&mut c) {
-                    if ch.kind() == "identifier" {
-                        imported.insert(node_text(ch, source).to_string());
-                    }
-                }
-            }
-            "variable_declarator" => {
-                if let Some(val) = node.child_by_field_name("value")
-                    && val.kind() == "call_expression"
-                    && val
-                        .child_by_field_name("function")
-                        .is_some_and(|f| node_text(f, source) == "require")
-                    && let Some(lhs) = node.child_by_field_name("name")
-                {
-                    fn collect_lhs(n: Node<'_>, source: &str, out: &mut BTreeSet<String>) {
-                        match n.kind() {
-                            "identifier" | "shorthand_property_identifier_pattern" => {
-                                out.insert(node_text(n, source).to_string());
-                            }
-                            "pair_pattern" => {
-                                if let Some(v) = n.child_by_field_name("value") {
-                                    collect_lhs(v, source, out);
-                                }
-                            }
-                            _ => {
-                                let mut c = n.walk();
-                                for ch in n.named_children(&mut c) {
-                                    collect_lhs(ch, source, out);
-                                }
-                            }
+                let Some(module) = node
+                    .child_by_field_name("source")
+                    .and_then(|n| module_specifier(n, source))
+                else {
+                    return;
+                };
+
+                fn imports<'tree, 'src>(
+                    node: Node<'tree>,
+                    module: &'src str,
+                    source: &'src str,
+                    bind: &mut impl FnMut(Node<'tree>, Binding<'tree, 'src>),
+                ) {
+                    let entry = match node.kind() {
+                        "identifier" => Some((node, "default")),
+                        "namespace_import" => node.named_child(0).map(|name| (name, "*")),
+                        "import_specifier" if node.child(0).is_none_or(|n| n.kind() != "type") => {
+                            node.child_by_field_name("name").map(|name| {
+                                (
+                                    node.child_by_field_name("alias").unwrap_or(name),
+                                    node_text(name, source).trim_matches(['\'', '"']),
+                                )
+                            })
                         }
+                        "import_statement" | "import_clause" | "named_imports" => {
+                            let mut cursor = node.walk();
+                            for child in node.named_children(&mut cursor) {
+                                imports(child, module, source, bind);
+                            }
+                            None
+                        }
+                        _ => None,
+                    };
+                    if let Some((name, export)) = entry {
+                        bind(
+                            name,
+                            Binding::Import(ImportBinding {
+                                module,
+                                export,
+                                require: None,
+                            }),
+                        );
                     }
-                    collect_lhs(lhs, source, imported);
                 }
+
+                let scope = js_scope(node, false);
+                imports(node, module, source, &mut |name, binding| {
+                    bind(scope, name, binding)
+                });
+                return;
+            }
+            "variable_declarator" if let Some(pattern) = node.child_by_field_name("name") => {
+                let is_var = node
+                    .parent()
+                    .is_some_and(|p| p.kind() == "variable_declaration");
+                let scope = js_scope(node, is_var);
+                let require = node.child_by_field_name("value").filter(|n| {
+                    n.kind() == "call_expression"
+                        && n.child_by_field_name("function").is_some_and(|f| {
+                            f.kind() == "identifier" && node_text(f, source) == "require"
+                        })
+                });
+                let module = require
+                    .and_then(|call| call.child_by_field_name("arguments"))
+                    .and_then(|args| args.named_child(0))
+                    .and_then(|arg| module_specifier(arg, source))
+                    .unwrap_or("");
+                bind_pattern(pattern, &mut |name| {
+                    let binding = if require.is_some() {
+                        let export = if name == pattern {
+                            "*"
+                        } else {
+                            require_property(pattern, name, source).unwrap_or("")
+                        };
+                        Binding::Import(ImportBinding {
+                            module,
+                            export,
+                            require,
+                        })
+                    } else {
+                        local
+                    };
+                    bind(scope, name, binding);
+                });
+            }
+            "function_declaration"
+            | "generator_function_declaration"
+            | "class_declaration"
+            | "abstract_class_declaration"
+            | "enum_declaration" => {
+                if let Some(parent) = node.parent()
+                    && let Some(name) = node.child_by_field_name("name")
+                {
+                    bind(js_scope(parent, false), name, local);
+                }
+            }
+            "function_expression" | "function" | "generator_function" | "class" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    bind(node, name, local);
+                }
+            }
+            "catch_clause" if let Some(param) = node.child_by_field_name("parameter") => {
+                bind_pattern(param, &mut |name| bind(node, name, local));
+            }
+            "for_in_statement"
+                if let Some(kind) = node.child_by_field_name("kind")
+                    && let Some(left) = node.child_by_field_name("left") =>
+            {
+                bind_pattern(left, &mut |name| {
+                    bind(js_scope(node, kind.kind() == "var"), name, local)
+                });
             }
             _ => {}
         }
-        let mut c = node.walk();
-        for ch in node.children(&mut c) {
-            visit(ch, source, imported);
+        if is_function_scope(node)
+            && let Some(params) = node
+                .child_by_field_name("parameters")
+                .or_else(|| node.child_by_field_name("parameter"))
+        {
+            bind_pattern(params, &mut |name| bind(node, name, local));
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            visit(child, source, bindings);
         }
     }
-    visit(root, source, &mut imported);
-    imported
+
+    let mut bindings = HashMap::new();
+    visit(root, source, &mut bindings);
+    bindings
 }
 
-fn is_imported_assertion_helper_name(fn_txt: &str, imported_bindings: &BTreeSet<String>) -> bool {
+fn bind_pattern<'tree>(node: Node<'tree>, bind: &mut impl FnMut(Node<'tree>)) {
+    let field = match node.kind() {
+        "identifier" | "type_identifier" | "shorthand_property_identifier_pattern" => {
+            bind(node);
+            return;
+        }
+        "required_parameter" | "optional_parameter" => {
+            if let Some(pattern) = node
+                .child_by_field_name("pattern")
+                .or_else(|| node.child_by_field_name("name"))
+            {
+                bind_pattern(pattern, bind);
+            }
+            return;
+        }
+        "assignment_pattern" | "object_assignment_pattern" => "left",
+        "pair_pattern" => "value",
+        "array_pattern" | "object_pattern" | "rest_pattern" | "formal_parameters" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                bind_pattern(child, bind);
+            }
+            return;
+        }
+        _ => return,
+    };
+    if let Some(pattern) = node.child_by_field_name(field) {
+        bind_pattern(pattern, bind);
+    }
+}
+
+// Track the original export for simple CommonJS destructuring, including renamed properties.
+fn require_property<'src>(
+    pattern: Node<'_>,
+    name: Node<'_>,
+    source: &'src str,
+) -> Option<&'src str> {
+    if pattern.kind() != "object_pattern" {
+        return None;
+    }
+    let parent = name.parent()?;
+    if parent == pattern && name.kind() == "shorthand_property_identifier_pattern" {
+        return Some(node_text(name, source));
+    }
+    if parent.kind() == "pair_pattern" && parent.parent() == Some(pattern) {
+        let key = parent.child_by_field_name("key")?;
+        return match key.kind() {
+            "property_identifier" => Some(node_text(key, source)),
+            "string" => module_specifier(key, source),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn resolve_binding<'tree, 'src>(
+    bindings: &Bindings<'tree, 'src>,
+    node: Node<'tree>,
+    name: &'src str,
+) -> Option<Binding<'tree, 'src>> {
+    // Bindings live on their declaring scope. A closer local declaration hides the import.
+    std::iter::successors(node.parent(), |n| n.parent())
+        .find_map(|scope| bindings.get(&(scope.id(), name)).copied())
+}
+
+fn is_deno_assert_module(module: &str) -> bool {
+    let is_assert_path = |path: &str| path == "assert" || path.starts_with("assert/");
+    module == "@std/assert"
+        || module.starts_with("@std/assert/")
+        || module.strip_prefix("jsr:@std/").is_some_and(|path| {
+            is_assert_path(path)
+                || path
+                    .strip_prefix("assert@")
+                    .is_some_and(|version| !version.is_empty())
+        })
+        || module
+            .strip_prefix("https://deno.land/")
+            .is_some_and(|path| {
+                path.strip_prefix("std/").is_some_and(is_assert_path)
+                    || path
+                        .strip_prefix("std@")
+                        .and_then(|versioned| versioned.split_once('/'))
+                        .is_some_and(|(_, path)| is_assert_path(path))
+            })
+}
+
+fn is_assert_import_call(import: ImportBinding<'_, '_>, members: &[&str]) -> bool {
+    let ImportBinding { module, export, .. } = import;
+    if matches!(
+        module,
+        "node:assert" | "node:assert/strict" | "assert" | "assert/strict"
+    ) {
+        match (export, members) {
+            ("default" | "strict", []) => true,
+            ("*", []) => import.require.is_some(),
+            ("*", ["default"]) => true,
+            (name, []) => NODE_ASSERT_FNS.contains(&name),
+            ("*" | "default" | "strict", [name] | ["strict" | "default", name]) => {
+                *name == "strict" || NODE_ASSERT_FNS.contains(name)
+            }
+            _ => false,
+        }
+    } else if is_deno_assert_module(module) {
+        match (export, members) {
+            (name, []) | ("*", [name]) => DENO_ASSERT_FNS.contains(&name),
+            _ => false,
+        }
+    } else {
+        matches!(module, "chai" | "vitest")
+            && matches!(
+                (export, members),
+                ("assert", [] | [_]) | ("*", ["assert"] | ["assert", _])
+            )
+    }
+}
+
+fn is_imported_assertion_helper_name(fn_txt: &str) -> bool {
     // Only bare identifiers explicitly bound by `import` or `require(...)`
     // (e.g. `import { expectNoAccessibilityViolations } from './a11y'`).
     // Same-file definitions (functions, generators, arrows, aliases, mocks, params) NEVER qualify by name.
-    if fn_txt.contains('.') || !imported_bindings.contains(fn_txt) {
-        return false;
-    }
-    if matches!(fn_txt, "expectTypeOf" | "expectType" | "assertType") {
+    if matches!(fn_txt, "expectTypeOf" | "expectType" | "assertType")
+        || DENO_ASSERT_FNS.contains(&fn_txt)
+    {
         return false;
     }
     let starts_expect_helper = fn_txt
@@ -800,15 +1043,51 @@ fn is_imported_assertion_helper_name(fn_txt: &str, imported_bindings: &BTreeSet<
     starts_expect_helper || starts_assert_helper
 }
 
-fn is_direct_assert_call(fn_txt: &str, imported_bindings: &BTreeSet<String>) -> bool {
-    DIRECT_ASSERT_FNS.contains(&fn_txt)
-        || is_imported_assertion_helper_name(fn_txt, imported_bindings)
-        || fn_txt.starts_with("assert.")
-        || fn_txt.starts_with("sinon.assert.")
+fn is_direct_assert_call<'tree, 'src>(
+    func: Node<'tree>,
+    source: &'src str,
+    bindings: &Bindings<'tree, 'src>,
+    helpers: &BTreeSet<usize>,
+) -> bool {
+    let fn_txt = node_text(func, source);
+    if fn_txt.starts_with("sinon.assert.")
         || fn_txt == "fc.assert"
         || fn_txt == "chai.expect"
         || fn_txt.ends_with(".expect")
         || fn_txt.contains(".should")
+    {
+        return true;
+    }
+
+    let mut base = func;
+    let mut members = Vec::new();
+    while base.kind() == "member_expression" {
+        let (Some(object), Some(property)) = (
+            base.child_by_field_name("object"),
+            base.child_by_field_name("property"),
+        ) else {
+            return false;
+        };
+        members.push(node_text(property, source));
+        base = object;
+    }
+    if base.kind() != "identifier" {
+        return false;
+    }
+    let name = node_text(base, source);
+    match resolve_binding(bindings, base, name) {
+        Some(Binding::Import(import))
+            if import
+                .require
+                .is_none_or(|require| resolve_binding(bindings, require, "require").is_none()) =>
+        {
+            members.reverse();
+            is_assert_import_call(import, &members)
+                || (members.is_empty() && is_imported_assertion_helper_name(name))
+        }
+        Some(Binding::Local(id)) => members.is_empty() && helpers.contains(&id),
+        _ => false,
+    }
 }
 
 /// A Jest/Vitest matcher or modifier name: `not`, `resolves`, `rejects`, or `to` followed by an
@@ -859,8 +1138,8 @@ fn find_test_body_arg(args: Node<'_>) -> Option<Node<'_>> {
 fn node_contains_any_assertion_or_helper(
     node: Node<'_>,
     source: &str,
-    helpers: &BTreeSet<String>,
-    local_defs: &BTreeSet<String>,
+    helpers: &BTreeSet<usize>,
+    bindings: &Bindings<'_, '_>,
 ) -> bool {
     if node.kind() == "call_expression"
         && let Some(func) = node.child_by_field_name("function")
@@ -869,71 +1148,67 @@ fn node_contains_any_assertion_or_helper(
         if matches!(
             fn_txt,
             "expect" | "expect.soft" | "expect.poll" | "expect.element"
-        ) || is_direct_assert_call(fn_txt, local_defs)
-            || helpers.contains(fn_txt)
+        ) || is_direct_assert_call(func, source, bindings, helpers)
         {
             return true;
         }
     }
     let mut cursor = node.walk();
     for ch in node.children(&mut cursor) {
-        if node_contains_any_assertion_or_helper(ch, source, helpers, local_defs) {
+        if node_contains_any_assertion_or_helper(ch, source, helpers, bindings) {
             return true;
         }
     }
     false
 }
 
-/// Collect `(assertion_helpers, imported_bindings)` in this file using a true fixed point.
-fn collect_assertion_helpers(root: Node<'_>, source: &str) -> (BTreeSet<String>, BTreeSet<String>) {
-    let imported_bindings = collect_imported_bindings(root, source);
-    let mut defs: Vec<(String, Node<'_>)> = Vec::new();
-    fn visit<'a>(node: Node<'a>, source: &str, defs: &mut Vec<(String, Node<'a>)>) {
-        if matches!(
-            node.kind(),
-            "function_declaration" | "generator_function_declaration"
-        ) && let Some(name) = node.child_by_field_name("name")
-            && let Some(body) = node.child_by_field_name("body")
-        {
-            defs.push((node_text(name, source).to_string(), body));
-        } else if node.kind() == "variable_declarator"
-            && let Some(name) = node.child_by_field_name("name")
-            && let Some(val) = node.child_by_field_name("value")
-            && matches!(
-                val.kind(),
-                "arrow_function" | "function_expression" | "function" | "generator_function"
-            )
-        {
-            defs.push((node_text(name, source).to_string(), val));
+/// Collect assertion helper declarations to a fixed point, including helpers that call helpers.
+fn collect_assertion_helpers<'tree>(
+    root: Node<'tree>,
+    source: &str,
+    bindings: &Bindings<'tree, '_>,
+) -> BTreeSet<usize> {
+    fn visit<'tree>(node: Node<'tree>, defs: &mut Vec<(usize, Node<'tree>)>) {
+        let body = match node.kind() {
+            "function_declaration" | "generator_function_declaration" => {
+                node.child_by_field_name("body")
+            }
+            "variable_declarator"
+                if node
+                    .child_by_field_name("name")
+                    .is_some_and(|n| n.kind() == "identifier") =>
+            {
+                node.child_by_field_name("value")
+                    .filter(|n| is_function_scope(*n))
+            }
+            _ => None,
+        };
+        if let Some(body) = body {
+            defs.push((node.id(), body));
         }
         let mut cursor = node.walk();
-        for ch in node.children(&mut cursor) {
-            visit(ch, source, defs);
+        for child in node.named_children(&mut cursor) {
+            visit(child, defs);
         }
     }
-    visit(root, source, &mut defs);
 
+    let mut defs = Vec::new();
+    visit(root, &mut defs);
     let mut helpers = BTreeSet::new();
     loop {
         let mut added = false;
-        for (name, body) in &defs {
-            if !helpers.contains(name)
-                && node_contains_any_assertion_or_helper(
-                    *body,
-                    source,
-                    &helpers,
-                    &imported_bindings,
-                )
+        for (id, body) in &defs {
+            if !helpers.contains(id)
+                && node_contains_any_assertion_or_helper(*body, source, &helpers, bindings)
             {
-                helpers.insert(name.clone());
+                helpers.insert(*id);
                 added = true;
             }
         }
         if !added {
-            break;
+            return helpers;
         }
     }
-    (helpers, imported_bindings)
 }
 
 fn test_subject_stem(rel_path: &str) -> Option<String> {
@@ -1580,7 +1855,8 @@ pub fn audit_hollow_tests_detailed(
     let tree = parser
         .parse(source, None)
         .context("failed to parse TS/JS test file")?;
-    let (assertion_helpers, local_defs) = collect_assertion_helpers(tree.root_node(), source);
+    let bindings = collect_bindings(tree.root_node(), source);
+    let assertion_helpers = collect_assertion_helpers(tree.root_node(), source, &bindings);
     let subject_stem = test_subject_stem(rel_path);
     let facts = TsFileFacts {
         testing_library: collect_testing_library(tree.root_node(), source),
@@ -1592,8 +1868,8 @@ pub fn audit_hollow_tests_detailed(
     fn inspect_body(
         node: Node<'_>,
         source: &str,
-        assertion_helpers: &BTreeSet<String>,
-        local_defs: &BTreeSet<String>,
+        assertion_helpers: &BTreeSet<usize>,
+        bindings: &Bindings<'_, '_>,
         jest_expect: bool,
         facts: &TsFileFacts,
         expect_count: &mut usize,
@@ -1630,7 +1906,7 @@ pub fn audit_hollow_tests_detailed(
                             try_body,
                             source,
                             assertion_helpers,
-                            local_defs,
+                            bindings,
                         )
                     });
                 if has_comment && !try_swallows_assertion {
@@ -1758,9 +2034,7 @@ pub fn audit_hollow_tests_detailed(
                 {
                     *strong_count += 1;
                 }
-            } else if is_direct_assert_call(fn_txt, local_defs)
-                || assertion_helpers.contains(fn_txt)
-            {
+            } else if is_direct_assert_call(func, source, bindings, assertion_helpers) {
                 *expect_count += 1;
                 *strong_count += 1;
             }
@@ -1771,7 +2045,7 @@ pub fn audit_hollow_tests_detailed(
                 ch,
                 source,
                 assertion_helpers,
-                local_defs,
+                bindings,
                 jest_expect,
                 facts,
                 expect_count,
@@ -1790,8 +2064,8 @@ pub fn audit_hollow_tests_detailed(
         rel_path: &str,
         source: &str,
         changed_lines: &BTreeSet<usize>,
-        assertion_helpers: &BTreeSet<String>,
-        local_defs: &BTreeSet<String>,
+        assertion_helpers: &BTreeSet<usize>,
+        bindings: &Bindings<'_, '_>,
         jest_expect: bool,
         facts: &TsFileFacts,
         subject_stem: Option<&str>,
@@ -1975,7 +2249,7 @@ pub fn audit_hollow_tests_detailed(
                     body_arg,
                     source,
                     assertion_helpers,
-                    local_defs,
+                    bindings,
                     jest_expect,
                     facts,
                     &mut expect_count,
@@ -2076,7 +2350,7 @@ pub fn audit_hollow_tests_detailed(
                 source,
                 changed_lines,
                 assertion_helpers,
-                local_defs,
+                bindings,
                 jest_expect,
                 facts,
                 subject_stem,
@@ -2093,7 +2367,7 @@ pub fn audit_hollow_tests_detailed(
         source,
         changed_lines,
         &assertion_helpers,
-        &local_defs,
+        &bindings,
         file_uses_jest_style_expect(tree.root_node(), source),
         &facts,
         subject_stem.as_deref(),
@@ -2156,6 +2430,8 @@ test('type only', () => {
     #[test]
     fn deno_node_helpers_and_to_throw_with_error_pass_while_tautology_and_resolves_weak_fail() {
         let src = r#"
+import { assertEquals } from "jsr:@std/assert";
+import { strictEqual } from "node:assert/strict";
 function verifyResult(val: number) {
   expect(val).toBe(42);
 }
@@ -2375,6 +2651,143 @@ test('negated jest matcher never called', () => {
     fn ts_findings(src: &str) -> Vec<HollowFinding> {
         let lines: BTreeSet<usize> = (1..=src.lines().count() + 1).collect();
         audit_hollow_tests("ui.test.ts", LanguageId::TypeScript, src, &lines).unwrap()
+    }
+
+    #[test]
+    fn application_calls_do_not_count_as_assertions() {
+        let src = r#"
+import { ok, equal, assertEquals } from "./application";
+function fail(value: unknown) { return value; }
+const assert = makeApplicationApi();
+function verifyResult(value: unknown) { equal(value, 42); }
+test("weak nested call", () => { expect(ok(load())).toBeTruthy(); });
+test("pure application calls", () => { equal(a, b); fail(a); assert.ok(a); assertEquals(a, b); });
+test("application wrapper", () => { verifyResult(load()); });
+test("application catch", () => {
+  try { fail(load()); } catch { /* fallback */ }
+  expect(load()).toBe(42);
+});
+"#;
+        let findings = ts_findings(src);
+        let actual: Vec<_> = findings
+            .iter()
+            .map(|f| (f.test_name.as_str(), f.kind))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ("weak nested call", FindingKind::WeakAssertionsOnly),
+                ("pure application calls", FindingKind::ZeroAssertions),
+                ("application wrapper", FindingKind::ZeroAssertions),
+            ],
+            "{findings:?}"
+        );
+        let findings =
+            ts_findings("test('bare names', () => { assert(a); strictEqual(a, b); fail(); });");
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].kind, FindingKind::ZeroAssertions);
+    }
+
+    #[test]
+    fn recognized_assertion_imports_and_requires_count() {
+        let src = r#"
+import { ok, equal as same } from "node:assert";
+import check from "node:assert/strict";
+import * as nodeAssert from "assert";
+import { assert as truth, assertEquals as denoEqual } from "jsr:@std/assert@1";
+import * as deno from "https://deno.land/std@0.224.0/assert/mod.ts";
+import { assert } from "chai";
+import { assert as vitestAssert } from "vitest";
+const { fail, deepStrictEqual: deep } = require("assert/strict");
+const cjsAssert = require("node:assert");
+function verify(value: unknown) { same(value, 42); }
+function verifyTwice(value: unknown) { verify(value); }
+test("named", () => { ok(load()); });
+test("ES alias", () => { same(load(), 42); });
+test("default call", () => { check(load()); });
+test("default member", () => { check.equal(load(), 42); });
+test("namespace member", () => { nodeAssert.strict.equal(load(), 42); });
+test("Deno assert alias", () => { truth(load()); });
+test("Deno equality alias", () => { denoEqual(load(), 42); });
+test("Deno namespace", () => { deno.assertEquals(load(), 42); });
+test("CJS shorthand", () => { if (!load()) fail(); });
+test("CJS alias", () => { deep(load(), { ready: true }); });
+test("CJS call", () => { cjsAssert(load()); });
+test("CJS member", () => { cjsAssert.ok(load()); });
+test("transitive helper", () => { verifyTwice(load()); });
+test("Chai assert", () => { assert.isOk(load()); });
+test("Vitest assert", () => { vitestAssert.isTrue(load()); });
+"#;
+        let findings = ts_findings(src);
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn assertion_bindings_respect_shadowing_and_scope() {
+        let src = r#"
+import { ok as check } from "node:assert";
+import * as assertions from "node:assert/strict";
+const { equal } = require("./application");
+function setup() { const { fail } = require("node:assert"); }
+function verify(value: unknown) { check(value); }
+test("import visible", () => { check(load()); });
+test("local require visible", () => {
+  const { ok: localCheck } = require("node:assert");
+  localCheck(load());
+});
+test("parameter shadows import", (check: (value: unknown) => void) => { check(load()); });
+test("destructured parameter shadows namespace", ({ assertions }) => { assertions.ok(load()); });
+test("block shadows import", () => {
+  { let check = loadChecker(); check(load()); }
+});
+test("helper name shadowed", (verify) => { verify(load()); });
+test("foreign require", () => { equal(load(), 42); });
+test("unrelated scoped require", () => { fail(load()); });
+test("shadowed require", (require) => {
+  const { ok } = require("node:assert");
+  ok(load());
+});
+test("real assertion caught", () => {
+  try { check(load()); } catch { /* fallback */ }
+});
+"#;
+        let findings = ts_findings(src);
+        let actual: Vec<_> = findings
+            .iter()
+            .map(|f| (f.test_name.as_str(), f.kind))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ("parameter shadows import", FindingKind::ZeroAssertions),
+                (
+                    "destructured parameter shadows namespace",
+                    FindingKind::ZeroAssertions
+                ),
+                ("block shadows import", FindingKind::ZeroAssertions),
+                ("helper name shadowed", FindingKind::ZeroAssertions),
+                ("foreign require", FindingKind::ZeroAssertions),
+                ("unrelated scoped require", FindingKind::ZeroAssertions),
+                ("shadowed require", FindingKind::ZeroAssertions),
+                ("real assertion caught", FindingKind::SwallowedError),
+            ],
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn javascript_requires_and_arrow_parameter_shadowing() {
+        let src = r#"
+const { equal: check } = require("node:assert/strict");
+test("require visible", () => { check(load(), 42); });
+test("parameter shadows require", check => { check(load(), 42); });
+"#;
+        let lines = (1..=5).collect();
+        let findings =
+            audit_hollow_tests("app.test.js", LanguageId::JavaScript, src, &lines).unwrap();
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].test_name, "parameter shadows require");
+        assert_eq!(findings[0].kind, FindingKind::ZeroAssertions);
     }
 
     #[test]
