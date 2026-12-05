@@ -7,13 +7,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+type ChangedLines = BTreeMap<String, BTreeSet<usize>>;
+
 #[derive(Debug, Clone)]
 pub struct DiffScope {
     pub label: String,
     pub(crate) snapshot: DiffSnapshot,
     /// Relative path (from git repo root) -> 1-based changed/added line numbers in the current file.
-    pub changed_lines: BTreeMap<String, BTreeSet<usize>>,
-    pub(crate) deletion_neighbors: BTreeMap<String, BTreeSet<usize>>,
+    pub changed_lines: ChangedLines,
+    pub(crate) deletion_neighbors: ChangedLines,
     /// Test-tampering findings detected directly from removed/added lines in test/config diffs.
     pub tampering_findings: Vec<HollowFinding>,
 }
@@ -1046,7 +1048,7 @@ fn looks_like_assertion_line(line: &str) -> bool {
         || t.contains("assert.")
 }
 
-pub fn parse_unified_diff(raw: &str) -> (BTreeMap<String, BTreeSet<usize>>, Vec<HollowFinding>) {
+pub fn parse_unified_diff(raw: &str) -> (ChangedLines, Vec<HollowFinding>) {
     let (files, findings, _) = parse_unified_diff_with_root(raw, None);
     (files, findings)
 }
@@ -1119,14 +1121,10 @@ fn diff_header_path(rest: &str, side: &str) -> Option<String> {
 fn parse_unified_diff_with_root(
     raw: &str,
     source: Option<(&Path, &DiffSnapshot)>,
-) -> (
-    BTreeMap<String, BTreeSet<usize>>,
-    Vec<HollowFinding>,
-    BTreeMap<String, BTreeSet<usize>>,
-) {
+) -> (ChangedLines, Vec<HollowFinding>, ChangedLines) {
     let mut file_src_cache: BTreeMap<String, Option<String>> = BTreeMap::new();
-    let mut files: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
-    let mut deletion_neighbors: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    let mut files: ChangedLines = BTreeMap::new();
+    let mut deletion_neighbors: ChangedLines = BTreeMap::new();
     let mut tampering: Vec<HollowFinding> = Vec::new();
     let mut cur_old_file: Option<String> = None;
     let mut cur_file: Option<String> = None;

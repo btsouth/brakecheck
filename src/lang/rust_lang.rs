@@ -1,7 +1,7 @@
 use crate::hollow::{FileAuditResult, FindingKind, FindingSeverity, HollowFinding};
 use crate::lang::{
     AuditContext, call_node_delete_impact, context, has_ancestor_kind, node_col, node_line,
-    node_text, starts_on_changed_line, touches_changed_lines,
+    node_text, starts_on_changed_line,
 };
 use crate::mutant::{Impact, LanguageId, Mutant, MutantKind, WrapMode, clean_snippet};
 use anyhow::{Context, Result};
