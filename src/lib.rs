@@ -14,7 +14,7 @@ use crate::config::{AcceptedSurvivorsFile, FileConfig, RunOptions};
 use crate::git::{DiffScope, is_test_file, resolve_diff};
 use crate::hollow::{
     AcceptedHollowFinding, AuditReport, FindingSeverity, HollowFinding, apply_finding_accepts,
-    assign_finding_keys,
+    clear_ambiguous_finding_keys,
 };
 use crate::mutant::{LanguageId, Mutant, MutantOutcome, MutantStatus, select_mutants_with_summary};
 use crate::report::{ReportInput, RunReport};
@@ -235,6 +235,7 @@ fn scope_from_explicit_files(repo_dir: &Path, files: &[String]) -> Result<DiffSc
     };
     Ok(DiffScope {
         label,
+        snapshot: git::DiffSnapshot::Worktree,
         changed_lines,
         tampering_findings: Vec::new(),
     })
@@ -635,7 +636,7 @@ fn collect_whole_repo_findings(
             .then(a.file.cmp(&b.file))
             .then(a.line.cmp(&b.line))
     });
-    assign_finding_keys(&mut findings);
+    clear_ambiguous_finding_keys(&mut findings);
 
     Ok(CollectedAudit {
         files_scanned,
@@ -647,10 +648,8 @@ fn collect_whole_repo_findings(
 }
 
 /// Key diff-audit findings as a whole-repo audit keys them. The diff audit only sees tests on
-/// changed lines, so its own occurrence indices could give an edited, unaccepted same-named
-/// test the key of an accepted one. A finding with no match in the whole-file audit gets no key.
-fn assign_diff_finding_keys(findings: &mut [HollowFinding], repo_root: &Path) {
-    let ctx = lang::AuditContext::on_disk(repo_root);
+/// changed lines. Check the whole file in the same snapshot for duplicates before accepting a key.
+fn assign_diff_finding_keys(findings: &mut [HollowFinding], ctx: &lang::AuditContext) {
     let files: std::collections::BTreeSet<String> = findings
         .iter()
         .filter(|f| f.kind.is_acceptable())
@@ -661,14 +660,14 @@ fn assign_diff_finding_keys(findings: &mut [HollowFinding], repo_root: &Path) {
         let Some(lang_id) = LanguageId::from_path(&rel) else {
             continue;
         };
-        let Ok(src) = std::fs::read_to_string(repo_root.join(&rel)) else {
+        let Some(src) = ctx.read(&rel) else {
             continue;
         };
-        let Ok(res) = lang::audit_file_full(&rel, lang_id, &src, false, &ctx) else {
+        let Ok(res) = lang::audit_file_full(&rel, lang_id, &src, false, ctx) else {
             continue;
         };
         let mut full = res.findings;
-        assign_finding_keys(&mut full);
+        clear_ambiguous_finding_keys(&mut full);
         by_file.insert(rel, full);
     }
     for f in findings.iter_mut() {
@@ -683,6 +682,7 @@ fn assign_diff_finding_keys(findings: &mut [HollowFinding], repo_root: &Path) {
                             && g.test_name == f.test_name
                             && g.line == f.line
                             && g.detail == f.detail
+                            && f.key.as_ref().is_none_or(|key| g.key.as_ref() == Some(key))
                     });
                     match (same.next(), same.next()) {
                         (Some(g), None) => Some(g),
@@ -706,10 +706,10 @@ pub struct StaticAuditResult {
 pub fn run_static_audit_only(repo_dir: &Path, range: Option<&str>) -> Result<StaticAuditResult> {
     let repo_root = git::find_repo_root(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
     schemata::recover_before_run(&repo_root)?;
-    let fc = FileConfig::load(&repo_root).unwrap_or_default();
     let scope = resolve_diff(&repo_root, range, false, false)?;
+    let fc: FileConfig = scope.snapshot.read_toml(&repo_root, ".brakecheck.toml")?;
     let mut findings = scope.tampering_findings;
-    let audit_ctx = lang::AuditContext::on_disk(&repo_root);
+    let audit_ctx = lang::AuditContext::for_diff(&repo_root, &scope.snapshot);
 
     for (rel_path, lines) in &scope.changed_lines {
         if lines.is_empty() || is_ignored(rel_path, &fc.ignore) {
@@ -721,8 +721,7 @@ pub fn run_static_audit_only(repo_dir: &Path, range: Option<&str>) -> Result<Sta
         if !is_test_file(rel_path) && lang_id != LanguageId::Rust {
             continue;
         }
-        let full = repo_root.join(rel_path);
-        if let Ok(src) = std::fs::read_to_string(&full)
+        if let Some(src) = audit_ctx.read(rel_path)
             && let Ok(mut file_findings) =
                 lang::audit_hollow_tests(rel_path, lang_id, &src, lines, &audit_ctx)
         {
@@ -736,8 +735,10 @@ pub fn run_static_audit_only(repo_dir: &Path, range: Option<&str>) -> Result<Sta
             .then(a.file.cmp(&b.file))
             .then(a.line.cmp(&b.line))
     });
-    assign_diff_finding_keys(&mut findings, &repo_root);
-    let accept_file = AcceptedSurvivorsFile::load(&repo_root)?;
+    assign_diff_finding_keys(&mut findings, &audit_ctx);
+    let accept_file: AcceptedSurvivorsFile = scope
+        .snapshot
+        .read_toml(&repo_root, AcceptedSurvivorsFile::FILENAME)?;
     let split = apply_finding_accepts(findings, &accept_file.accept_finding);
     Ok(StaticAuditResult {
         findings: split.kept,
@@ -1959,16 +1960,32 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
 
     let mut path_filtered = 0usize;
     let mut path_kept_sources = 0usize;
-    let audit_ctx = lang::AuditContext::on_disk(&opts.repo_dir);
+    let audit_ctx = lang::AuditContext::for_diff(&opts.repo_dir, &scope.snapshot);
+    let snapshot_config: Option<FileConfig> =
+        if opts.no_hollow || matches!(scope.snapshot, git::DiffSnapshot::Worktree) {
+            None
+        } else {
+            Some(
+                scope
+                    .snapshot
+                    .read_toml(&opts.repo_dir, ".brakecheck.toml")?,
+            )
+        };
+    let audit_ignore = snapshot_config
+        .as_ref()
+        .map_or(opts.ignore_globs.as_slice(), |c| c.ignore.as_slice());
     for (rel_path, lines) in &scope.changed_lines {
-        if lines.is_empty() || is_ignored(rel_path, &opts.ignore_globs) {
+        let audit_path = !opts.no_hollow && !is_ignored(rel_path, audit_ignore);
+        let ignored_for_mutation = is_ignored(rel_path, &opts.ignore_globs);
+        if lines.is_empty() || (ignored_for_mutation && !audit_path) {
             continue;
         }
         // The filters decide what is mutated. Changed tests are audited wherever they are:
         // scoping a run to `src/` must not switch off the hollow-test check for `tests/`.
-        let in_scope = passes_path_filter(rel_path, &opts.include_paths, &opts.exclude_paths);
+        let in_scope = !ignored_for_mutation
+            && passes_path_filter(rel_path, &opts.include_paths, &opts.exclude_paths);
         let is_test = is_test_file(rel_path);
-        if !in_scope && !is_test {
+        if !in_scope && !is_test && !ignored_for_mutation {
             path_filtered += 1;
         }
         let Some(lang_id) = LanguageId::from_path(rel_path) else {
@@ -1981,14 +1998,12 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
         if in_scope {
             path_kept_sources += 1;
         }
-        let full = opts.repo_dir.join(rel_path);
-        let Ok(src) = std::fs::read_to_string(&full) else {
-            continue;
-        };
-
         if is_test {
+            let Some(src) = scope.snapshot.read(&opts.repo_dir, rel_path) else {
+                continue;
+            };
             test_files += 1;
-            if !opts.no_hollow
+            if audit_path
                 && let Ok(mut audit_res) = lang::audit_hollow_tests_detailed(
                     rel_path, lang_id, &src, lines, false, &audit_ctx,
                 )
@@ -2007,8 +2022,9 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                     // A file that only the benchmark patterns skip is not mutated, but its inline
                     // Rust tests are still audited, as they were before those patterns existed.
                     if lang_id == LanguageId::Rust
-                        && !opts.no_hollow
+                        && audit_path
                         && !is_on_default_ignore_list(rel_path)
+                        && let Some(src) = scope.snapshot.read(&opts.repo_dir, rel_path)
                         && let Ok(mut inline_res) = lang::audit_hollow_tests_detailed(
                             rel_path, lang_id, &src, lines, false, &audit_ctx,
                         )
@@ -2019,11 +2035,9 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
                 }
                 continue;
             }
-            if in_scope {
-                source_files += 1;
-            }
             if lang_id == LanguageId::Rust
-                && !opts.no_hollow
+                && audit_path
+                && let Some(src) = scope.snapshot.read(&opts.repo_dir, rel_path)
                 && let Ok(mut inline_res) = lang::audit_hollow_tests_detailed(
                     rel_path, lang_id, &src, lines, false, &audit_ctx,
                 )
@@ -2034,6 +2048,12 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             if !in_scope {
                 continue;
             }
+            // Mutation execution still runs against the working tree. Audit findings and their
+            // accepts above use the selected snapshot, including for Rust inline tests.
+            let Ok(src) = std::fs::read_to_string(opts.repo_dir.join(rel_path)) else {
+                continue;
+            };
+            source_files += 1;
             let mut file_mutants = lang::collect_mutants(rel_path, lang_id, &src, lines)?;
             if !file_mutants.is_empty() {
                 // Compute occurrence indices across the ENTIRE file (not only changed lines)
@@ -2111,21 +2131,16 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
             .then(a.file.cmp(&b.file))
             .then(a.line.cmp(&b.line))
     });
-    assign_diff_finding_keys(&mut hollow_findings, &opts.repo_dir);
+    assign_diff_finding_keys(&mut hollow_findings, &audit_ctx);
 
     let accepted_file = AcceptedSurvivorsFile::load(&opts.repo_dir)?;
-    // A staged run judges the index. An accept that is not staged is not part of it, and the
-    // diff audit of the accept file (which reads the index) would not flag it either.
-    let finding_accepts = if opts.staged {
-        git::read_git_blob(
-            &opts.repo_dir,
-            &format!(":{}", AcceptedSurvivorsFile::FILENAME),
-        )
-        .and_then(|raw| toml::from_str::<AcceptedSurvivorsFile>(&raw).ok())
-        .map(|f| f.accept_finding)
-        .unwrap_or_default()
-    } else {
+    let finding_accepts = if matches!(scope.snapshot, git::DiffSnapshot::Worktree) {
         accepted_file.accept_finding.clone()
+    } else {
+        scope
+            .snapshot
+            .read_toml::<AcceptedSurvivorsFile>(&opts.repo_dir, AcceptedSurvivorsFile::FILENAME)?
+            .accept_finding
     };
     let split = apply_finding_accepts(hollow_findings, &finding_accepts);
     let hollow_findings = split.kept;
@@ -3223,7 +3238,7 @@ mod tests {
             for f in &mut found {
                 f.key = None;
             }
-            assign_diff_finding_keys(&mut found, root);
+            assign_diff_finding_keys(&mut found, &ctx);
             found.into_iter().map(|f| f.key).collect::<Vec<_>>()
         };
         // Two same-named hollow tests on one line cannot be told apart by line, so neither

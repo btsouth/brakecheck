@@ -2125,6 +2125,7 @@ pub fn audit_hollow_tests_detailed(
                         &mut skip_sev,
                     );
                 }
+                let first_finding = findings.len();
                 let line = node_line(node);
                 if audit_skips && let Some(sev) = skip_sev {
                     findings.push(HollowFinding {
@@ -2234,6 +2235,7 @@ pub fn audit_hollow_tests_detailed(
                         });
                     }
                 }
+                super::key_test_findings(&mut findings[first_finding..], node, source);
             }
         }
         let mut cursor = node.walk();

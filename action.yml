@@ -157,15 +157,15 @@ runs:
         brakecheck "${MD_ARGS[@]}" || EXIT_CODE=$?
         # Exit 1 is a valid report that failed a gate; a fatal error produced no result.
         if [ "$EXIT_CODE" -le 1 ]; then
-          if [ -f "$REPORT_DIR/brakecheck-report.md" ]; then
-            cp "$REPORT_DIR/brakecheck-report.md" brakecheck-report.md
-          fi
           if [ "$BC_REVIEW_COMMENTS" = "true" ]; then
             JSON_EXIT=0
             brakecheck "${COMMON_ARGS[@]}" --format json -o "$REPORT_DIR/brakecheck-report.json" >/dev/null 2>&1 || JSON_EXIT=$?
             if [ "$JSON_EXIT" -le 1 ] && [ -f "$REPORT_DIR/brakecheck-report.json" ]; then
               cp "$REPORT_DIR/brakecheck-report.json" brakecheck-report.json
             fi
+          fi
+          if [ -f "$REPORT_DIR/brakecheck-report.md" ]; then
+            cp "$REPORT_DIR/brakecheck-report.md" brakecheck-report.md
           fi
         fi
         rm -rf "$REPORT_DIR"

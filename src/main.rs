@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use brakecheck::WholeRepoAuditOptions;
 use brakecheck::config::{AcceptedSurvivorsFile, Cli, Commands, OutputFormat, RunOptions};
 use brakecheck::report::{
@@ -7,6 +7,9 @@ use brakecheck::report::{
     render_markdown, render_sarif, render_terminal,
 };
 use clap::Parser;
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -83,12 +86,7 @@ fn run() -> Result<ExitCode> {
                     OutputFormat::Github => render_audit_github_annotations(&report),
                 };
                 if let Some(out_path) = eff_output {
-                    if let Some(parent) = out_path.parent()
-                        && !parent.as_os_str().is_empty()
-                    {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    std::fs::write(out_path, &rendered)?;
+                    write_report(out_path, &rendered)?;
                 } else {
                     print!("{rendered}");
                 }
@@ -232,12 +230,7 @@ fn run() -> Result<ExitCode> {
     };
 
     if let Some(ref out_path) = opts.output_path {
-        if let Some(parent) = out_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(out_path, &rendered)?;
+        write_report(out_path, &rendered)?;
         if report.cache_hit {
             eprintln!(
                 "brakecheck: wrote {} from cached results; no tests ran (pass --no-cache to run them)",
@@ -264,6 +257,61 @@ fn run() -> Result<ExitCode> {
     }
 }
 
+fn write_report(path: &Path, rendered: &str) -> Result<()> {
+    let report_context = || format!("write report to {}", path.display());
+    let existing_permissions = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {
+            // Check write access to the existing report without truncating it.
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .with_context(report_context)?;
+            Some(metadata.permissions())
+        }
+        Ok(_) => anyhow::bail!(
+            "report destination is not a regular file: {}",
+            path.display()
+        ),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => return Err(err).with_context(report_context),
+    };
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).with_context(report_context)?;
+
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".brakecheck-report-");
+    #[cfg(unix)]
+    if existing_permissions.is_none() {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+    let mut temporary = builder.tempfile_in(parent).with_context(report_context)?;
+    temporary
+        .write_all(rendered.as_bytes())
+        .with_context(report_context)?;
+    if let Some(permissions) = existing_permissions {
+        #[cfg(unix)]
+        let permissions = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::Permissions::from_mode(permissions.mode() & 0o777)
+        };
+        temporary
+            .as_file()
+            .set_permissions(permissions)
+            .with_context(report_context)?;
+    }
+    temporary
+        .as_file()
+        .sync_all()
+        .with_context(report_context)?;
+    temporary.persist(path).with_context(report_context)?;
+    Ok(())
+}
+
 fn warn_existing_report(path: Option<&std::path::Path>) {
     if let Some(path) = path
         && std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir())
@@ -272,5 +320,55 @@ fn warn_existing_report(path: Option<&std::path::Path>) {
             "brakecheck: {} was left unchanged; this run wrote no report",
             path.display()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_creates_parent_and_replaces_previous_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/report.json");
+        write_report(&path, "longer report").unwrap();
+        write_report(&path, "short").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"short");
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn report_preserves_regular_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.md");
+        fs::write(&path, "old report").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+
+        write_report(&path, "new report").unwrap();
+
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"new report");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn report_refuses_symlink_destination_and_preserves_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("original.md");
+        let path = dir.path().join("report.md");
+        fs::write(&target, "old report").unwrap();
+        symlink(&target, &path).unwrap();
+
+        assert!(write_report(&path, "new report").is_err());
+        assert_eq!(fs::read_link(&path).unwrap(), target);
+        assert_eq!(fs::read(&target).unwrap(), b"old report");
     }
 }

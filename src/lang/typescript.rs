@@ -706,6 +706,9 @@ const NODE_ASSERT_FNS: &[&str] = &[
     "equal",
     "notEqual",
     "ok",
+    "match",
+    "doesNotMatch",
+    "ifError",
     "throws",
     "doesNotThrow",
     "rejects",
@@ -772,7 +775,38 @@ fn collect_bindings<'tree, 'src>(root: Node<'tree>, source: &'src str) -> Bindin
         let local = Binding::Local(node.id());
         match node.kind() {
             "import_statement" => {
-                if node.child(1).is_some_and(|n| n.kind() == "type") {
+                let mut cursor = node.walk();
+                if node
+                    .children(&mut cursor)
+                    .filter(|n| !n.is_extra())
+                    .nth(1)
+                    .is_some_and(|n| n.kind() == "type")
+                {
+                    return;
+                }
+                let scope = js_scope(node, false);
+                if let Some(clause) = node
+                    .named_children(&mut cursor)
+                    .find(|n| n.kind() == "import_require_clause")
+                {
+                    let mut clause_cursor = clause.walk();
+                    if let Some(name) = clause
+                        .named_children(&mut clause_cursor)
+                        .find(|n| n.kind() == "identifier")
+                        && let Some(module) = clause
+                            .child_by_field_name("source")
+                            .and_then(|n| module_specifier(n, source))
+                    {
+                        bind(
+                            scope,
+                            name,
+                            Binding::Import(ImportBinding {
+                                module,
+                                export: "*",
+                                require: Some(clause),
+                            }),
+                        );
+                    }
                     return;
                 }
                 let Some(module) = node
@@ -820,7 +854,6 @@ fn collect_bindings<'tree, 'src>(root: Node<'tree>, source: &'src str) -> Bindin
                     }
                 }
 
-                let scope = js_scope(node, false);
                 imports(node, module, source, &mut |name, binding| {
                     bind(scope, name, binding)
                 });
@@ -1078,9 +1111,11 @@ fn is_direct_assert_call<'tree, 'src>(
     let name = node_text(base, source);
     match resolve_binding(bindings, base, name) {
         Some(Binding::Import(import))
-            if import
-                .require
-                .is_none_or(|require| resolve_binding(bindings, require, "require").is_none()) =>
+            if import.require.is_none_or(|require| {
+                // A TypeScript import-equals clause refers to a module directly.
+                require.kind() == "import_require_clause"
+                    || resolve_binding(bindings, require, "require").is_none()
+            }) =>
         {
             members.reverse();
             is_assert_import_call(import, &members)
@@ -2080,6 +2115,7 @@ pub fn audit_hollow_tests_detailed(
         {
             let fname = node_text(func, source);
 
+            let first_finding = findings.len();
             // Detect self-mocking: `vi.mock('../auth')` / `jest.mock('./auth')` inside `auth.test.ts`
             // (exempting partial mocks that call `importOriginal` or `requireActual`).
             if matches!(
@@ -2342,6 +2378,7 @@ pub fn audit_hollow_tests_detailed(
                     });
                 }
             }
+            super::key_test_findings(&mut findings[first_finding..], node, source);
         }
         let mut cursor = node.walk();
         for ch in node.children(&mut cursor) {
@@ -2721,6 +2758,37 @@ test("Vitest assert", () => { vitestAssert.isTrue(load()); });
 "#;
         let findings = ts_findings(src);
         assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn typescript_import_equals_resolves_node_assertions() {
+        let src = r#"
+import assert = require('node:assert/strict');
+import foreignAssert = require('./application');
+import /* comment */ type typeAssert = require('node:assert/strict');
+test("match", () => { assert.match(load(), /ready/); });
+test("doesNotMatch", () => { assert.doesNotMatch(load(), /error/); });
+test("ifError", () => { assert.ifError(loadError()); });
+test("strictEqual", () => { assert.strictEqual(load(), 42); });
+test("callable import", () => { assert(load()); });
+test("unsupported module", () => { foreignAssert.match(load(), /ready/); });
+test("shadowed binding", (assert) => { assert.strictEqual(load(), 42); });
+test("type-only binding", () => { typeAssert.match(load(), /ready/); });
+"#;
+        let findings = ts_findings(src);
+        let actual: Vec<_> = findings
+            .iter()
+            .map(|f| (f.test_name.as_str(), f.kind))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ("unsupported module", FindingKind::ZeroAssertions),
+                ("shadowed binding", FindingKind::ZeroAssertions),
+                ("type-only binding", FindingKind::ZeroAssertions),
+            ],
+            "{findings:?}"
+        );
     }
 
     #[test]

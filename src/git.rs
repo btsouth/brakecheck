@@ -1,6 +1,7 @@
 use crate::hollow::{FindingKind, FindingSeverity, HollowFinding};
 use crate::lang::{is_file_suppression_line, is_inline_suppression_line};
 use anyhow::{Context, Result};
+use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -8,10 +9,75 @@ use std::process::Command;
 #[derive(Debug, Clone)]
 pub struct DiffScope {
     pub label: String,
+    pub(crate) snapshot: DiffSnapshot,
     /// Relative path (from git repo root) -> 1-based changed/added line numbers in the current file.
     pub changed_lines: BTreeMap<String, BTreeSet<usize>>,
     /// Test-tampering findings detected directly from removed/added lines in test/config diffs.
     pub tampering_findings: Vec<HollowFinding>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum DiffSnapshot {
+    Worktree,
+    Index,
+    Commit(String),
+}
+
+impl DiffSnapshot {
+    pub(crate) fn read(&self, root: &Path, path: &str) -> Option<String> {
+        match self {
+            Self::Worktree => std::fs::read_to_string(root.join(path)).ok(),
+            Self::Index => read_git_blob(root, &format!(":{path}")),
+            Self::Commit(rev) => read_git_blob(root, &format!("{rev}:{path}")),
+        }
+    }
+
+    pub(crate) fn read_toml<T: Default + DeserializeOwned>(
+        &self,
+        root: &Path,
+        path: &str,
+    ) -> Result<T> {
+        match self.read(root, path) {
+            Some(raw) => toml::from_str(&raw)
+                .with_context(|| format!("parse {path} in the audited snapshot")),
+            None => Ok(T::default()),
+        }
+    }
+
+    pub(crate) fn list_dir(&self, root: &Path, dir: &str) -> Vec<String> {
+        let prefix = if dir.is_empty() {
+            String::new()
+        } else {
+            format!("{dir}/")
+        };
+        let mut args = match self {
+            Self::Index => vec!["--literal-pathspecs", "ls-files", "-z", "--"],
+            Self::Commit(rev) => vec![
+                "--literal-pathspecs",
+                "ls-tree",
+                "-rz",
+                "--name-only",
+                rev,
+                "--",
+            ],
+            Self::Worktree => return Vec::new(),
+        };
+        if !dir.is_empty() {
+            args.push(dir);
+        }
+        let Ok(out) = git_cmd(root, &args) else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .split_terminator('\0')
+            .filter_map(|p| p.strip_prefix(&prefix))
+            .filter(|p| !p.contains('/'))
+            .map(str::to_owned)
+            .collect()
+    }
 }
 
 pub fn is_test_file(rel_path: &str) -> bool {
@@ -305,14 +371,10 @@ fn audit_accept_file_diff(
     repo_dir: &Path,
     rel: &str,
     base_rev: Option<&str>,
-    staged: bool,
+    snapshot: &DiffSnapshot,
     tampering_findings: &mut Vec<HollowFinding>,
 ) {
-    let new_raw = if staged {
-        read_git_blob(repo_dir, &format!(":{rel}"))
-    } else {
-        std::fs::read_to_string(repo_dir.join(rel)).ok()
-    };
+    let new_raw = snapshot.read(repo_dir, rel);
     let Some(new_raw) = new_raw else {
         return;
     };
@@ -643,13 +705,37 @@ pub fn resolve_diff(
         }
     };
 
+    let index = staged && explicit_range.is_none();
+    let snapshot = if index {
+        DiffSnapshot::Index
+    } else if let Some(right) = label.split_once("...").or_else(|| label.split_once("..")) {
+        let rev = if right.1.trim().is_empty() {
+            "HEAD"
+        } else {
+            right.1.trim()
+        };
+        let object = git_cmd(
+            repo_dir,
+            &["rev-parse", "--verify", "--end-of-options", rev],
+        )?;
+        anyhow::ensure!(
+            object.status.success(),
+            "cannot resolve diff target {rev:?}"
+        );
+        DiffSnapshot::Commit(String::from_utf8_lossy(&object.stdout).trim().to_owned())
+    } else if label == "HEAD (initial)" {
+        DiffSnapshot::Commit("HEAD".into())
+    } else {
+        DiffSnapshot::Worktree
+    };
+
     let (mut changed_lines, mut tampering_findings) =
-        parse_unified_diff_with_root(&raw_diff, Some(repo_dir));
+        parse_unified_diff_with_root(&raw_diff, Some((repo_dir, &snapshot)));
 
     // Filter out legitimate Playwright `addInitScript` browser bridge lines using full-file context.
     tampering_findings.retain(|f| {
         if f.kind == FindingKind::HarnessTampering {
-            if let Ok(full_src) = std::fs::read_to_string(repo_dir.join(&f.file)) {
+            if let Some(full_src) = snapshot.read(repo_dir, &f.file) {
                 return !is_legitimate_playwright_bridge_line(&full_src, f.line);
             }
             return true;
@@ -773,7 +859,7 @@ pub fn resolve_diff(
 
     // Audit any changed or newly added `.brakecheck-accept.toml` files by parsing old vs new TOML
     // key sets (catches inline tables, quoted keys, and in-place key swaps).
-    let accept_base_rev = resolve_accept_base_rev(repo_dir, &label, staged);
+    let accept_base_rev = resolve_accept_base_rev(repo_dir, &label, index);
     let accept_paths: Vec<String> = changed_lines
         .keys()
         .filter(|rel| is_bc_accept_file(rel))
@@ -784,13 +870,14 @@ pub fn resolve_diff(
             repo_dir,
             &rel,
             accept_base_rev.as_deref(),
-            staged,
+            &snapshot,
             &mut tampering_findings,
         );
     }
 
     Ok(DiffScope {
         label,
+        snapshot,
         changed_lines,
         tampering_findings,
     })
@@ -1013,7 +1100,7 @@ fn diff_header_path(rest: &str, side: &str) -> Option<String> {
 
 fn parse_unified_diff_with_root(
     raw: &str,
-    repo_dir: Option<&Path>,
+    source: Option<(&Path, &DiffSnapshot)>,
 ) -> (BTreeMap<String, BTreeSet<usize>>, Vec<HollowFinding>) {
     let mut file_src_cache: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut files: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
@@ -1280,12 +1367,12 @@ fn parse_unified_diff_with_root(
                 {
                     let line_no = cur_new_line.max(1);
                     let mut skip_ctx = false;
-                    if is_runner_cfg && let Some(root) = repo_dir {
+                    if is_runner_cfg && let Some((root, snapshot)) = source {
                         let low_name = f.rsplit('/').next().unwrap_or(f).to_ascii_lowercase();
                         if low_name == "cargo.toml" || low_name.starts_with("vite.config.") {
                             let full_opt = file_src_cache
                                 .entry(f.clone())
-                                .or_insert_with(|| std::fs::read_to_string(root.join(f)).ok());
+                                .or_insert_with(|| snapshot.read(root, f));
                             if let Some(full_src) = full_opt.as_deref() {
                                 let skip_cargo = low_name == "cargo.toml"
                                     && cargo_toml_section_for_line(full_src, line_no)

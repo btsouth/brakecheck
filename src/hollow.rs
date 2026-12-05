@@ -95,42 +95,36 @@ pub struct AcceptedHollowFinding {
     pub reason: String,
 }
 
-fn finding_key(kind: &str, file: &str, test: &str, occurrence: usize) -> String {
+pub(crate) fn finding_key(finding: &HollowFinding, declaration: &[&str]) -> String {
     let mut h = Sha256::new();
-    h.update(kind.as_bytes());
-    h.update([0u8]);
-    h.update(file.replace('\\', "/").as_bytes());
-    h.update([0u8]);
-    h.update(test.as_bytes());
-    h.update([0u8]);
-    h.update(occurrence.to_string().as_bytes());
+    for field in [
+        finding.kind.as_str(),
+        &finding.file.replace('\\', "/"),
+        &finding.test_name,
+        &finding.detail,
+    ]
+    .into_iter()
+    .chain(declaration.iter().copied())
+    {
+        for line in field.lines() {
+            h.update(line.as_bytes());
+            h.update(b"\n");
+        }
+        h.update([0u8]);
+    }
     let digest = h.finalize();
     digest[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Give every acceptable finding its key: kind, file, test name and the occurrence index among
-/// same-named findings of that kind in that file, ordered by line. Other kinds get no key.
-pub fn assign_finding_keys(findings: &mut [HollowFinding]) {
-    let mut groups: BTreeMap<(&'static str, String, String), Vec<usize>> = BTreeMap::new();
-    for (idx, f) in findings.iter_mut().enumerate() {
-        f.key = None;
-        if f.kind.is_acceptable() {
-            groups
-                .entry((
-                    f.kind.as_str(),
-                    f.file.replace('\\', "/"),
-                    f.test_name.clone(),
-                ))
-                .or_default()
-                .push(idx);
-        }
+/// When two declarations cannot be distinguished, neither can be accepted by key.
+pub(crate) fn clear_ambiguous_finding_keys(findings: &mut [HollowFinding]) {
+    let mut counts = BTreeMap::new();
+    for key in findings.iter().filter_map(|f| f.key.as_deref()) {
+        *counts.entry(key.to_owned()).or_insert(0usize) += 1;
     }
-    for ((kind, file, test), mut indices) in groups {
-        indices.sort_by(|&a, &b| {
-            (findings[a].line, &findings[a].detail).cmp(&(findings[b].line, &findings[b].detail))
-        });
-        for (occ, idx) in indices.into_iter().enumerate() {
-            findings[idx].key = Some(finding_key(kind, &file, &test, occ));
+    for f in findings {
+        if f.key.as_deref().is_some_and(|key| counts[key] > 1) {
+            f.key = None;
         }
     }
 }
@@ -274,7 +268,7 @@ mod tests {
     fn a_stated_field_must_equal_the_finding_exactly() {
         // A title with spaces around it is stored as it is, so it must match as it is.
         let mut f = finding(FindingKind::ZeroAssertions, "t/a.test.ts", " smoke ", 3);
-        f.key = Some(finding_key(f.kind.as_str(), &f.file, &f.test_name, 0));
+        f.key = Some(finding_key(&f, &["test body"]));
         let key = f.key.clone().unwrap();
         let with_test = |test: &str| {
             let mut e = entry(&key, "smoke test of the runner");
@@ -333,7 +327,12 @@ mod tests {
             .iter()
             .map(|&k| finding(k, "t.py", "test_a", 1))
             .collect();
-        assign_finding_keys(&mut fs);
+        for f in &mut fs {
+            f.key = f
+                .kind
+                .is_acceptable()
+                .then(|| finding_key(f, &["test body"]));
+        }
         for f in &fs {
             assert_eq!(f.key.is_some(), f.kind.is_acceptable(), "{:?}", f.kind);
         }
@@ -354,51 +353,32 @@ mod tests {
     }
 
     #[test]
-    fn keys_follow_kind_file_test_and_occurrence_but_not_line() {
-        let mut fs = vec![
-            finding(FindingKind::ZeroAssertions, "pkg\\t.py", "test_a", 30),
-            finding(FindingKind::ZeroAssertions, "pkg/t.py", "test_a", 10),
-        ];
-        assign_finding_keys(&mut fs);
-        // The earlier line is occurrence 0, the backslash path keys like the slash one.
-        assert_eq!(
-            fs[1].key.as_deref(),
-            Some(finding_key("zero-assertions", "pkg/t.py", "test_a", 0).as_str())
-        );
-        assert_eq!(
-            fs[0].key.as_deref(),
-            Some(finding_key("zero-assertions", "pkg/t.py", "test_a", 1).as_str())
-        );
-        let mut moved = vec![finding(
-            FindingKind::ZeroAssertions,
-            "pkg/t.py",
-            "test_a",
-            99,
-        )];
-        assign_finding_keys(&mut moved);
-        assert_eq!(moved[0].key, fs[1].key);
-        assert_eq!(moved[0].key.as_ref().unwrap().len(), 8);
-        let other = [
-            finding_key("self-mock", "pkg/t.py", "test_a", 0),
-            finding_key("zero-assertions", "pkg/u.py", "test_a", 0),
-            finding_key("zero-assertions", "pkg/t.py", "test_b", 0),
-        ];
-        for k in other {
-            assert_ne!(Some(k.as_str()), fs[1].key.as_deref());
-        }
-        // Field boundaries are separated, so moving a character between fields changes the key.
+    fn finding_keys_follow_declarations_across_line_and_line_ending_changes() {
+        let original = finding(FindingKind::ZeroAssertions, "pkg\\t.py", "test_a", 30);
+        let moved = finding(FindingKind::ZeroAssertions, "pkg/t.py", "test_a", 99);
+        let key = finding_key(&original, &["ClassA", "body\r\n"]);
+        assert_eq!(key, finding_key(&moved, &["ClassA", "body\n"]));
+        assert_ne!(key, finding_key(&moved, &["ClassB", "body\n"]));
+        assert_ne!(key, finding_key(&moved, &["ClassA", "edited body\n"]));
         assert_ne!(
-            finding_key("zero-assertions", "a", "bc", 0),
-            finding_key("zero-assertions", "ab", "c", 0)
+            finding_key(&moved, &["ClassA", "BC"]),
+            finding_key(&moved, &["ClassAB", "C"])
         );
-        assert_ne!(
-            finding_key("zero-assertionsa", "b", "c", 0),
-            finding_key("zero-assertions", "ab", "c", 0)
-        );
-        assert_ne!(
-            finding_key("zero-assertions", "a", "t", 11),
-            finding_key("zero-assertions", "a", "t1", 1)
-        );
+    }
+
+    #[test]
+    fn indistinguishable_findings_cannot_be_accepted() {
+        let mut a = finding(FindingKind::ZeroAssertions, "t.py", "test_a", 5);
+        let key = finding_key(&a, &["same body"]);
+        a.key = Some(key.clone());
+        let mut b = a.clone();
+        b.line = 9;
+        let mut fs = vec![a, b];
+        clear_ambiguous_finding_keys(&mut fs);
+        let result = apply_finding_accepts(fs, &[entry(&key, "fine")]);
+        assert_eq!(result.kept.len(), 2);
+        assert!(result.accepted.is_empty());
+        assert_eq!(result.unused.len(), 1);
     }
 
     #[test]
@@ -407,7 +387,9 @@ mod tests {
             finding(FindingKind::ZeroAssertions, "t.py", "test_a", 5),
             finding(FindingKind::ZeroAssertions, "t.py", "test_a", 9),
         ];
-        assign_finding_keys(&mut fs);
+        fs[0].key = Some(finding_key(&fs[0], &["ClassA"]));
+        fs[1].key = Some(finding_key(&fs[1], &["ClassB"]));
+        clear_ambiguous_finding_keys(&mut fs);
         let k0 = fs[0].key.clone().unwrap();
         let r = apply_finding_accepts(fs, &[entry(&k0, "fine")]);
         assert_eq!(r.kept.len(), 1);
@@ -419,9 +401,9 @@ mod tests {
 
     #[test]
     fn an_entry_applies_only_with_a_reason_and_agreeing_fields() {
-        let mut fs = vec![finding(FindingKind::MockCallOnly, "a/t.ts", "calls", 3)];
-        assign_finding_keys(&mut fs);
-        let f = &fs[0];
+        let mut finding = finding(FindingKind::MockCallOnly, "a/t.ts", "calls", 3);
+        finding.key = Some(finding_key(&finding, &["test body"]));
+        let f = &finding;
         let k = f.key.clone().unwrap();
         let full = |kind: &str, file: &str, test: &str| AcceptedFindingEntry {
             key: k.to_uppercase(),

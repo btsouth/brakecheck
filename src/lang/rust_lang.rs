@@ -1295,6 +1295,7 @@ pub fn audit_hollow_tests_with_ctx(
             }
 
             if is_test {
+                let first_finding = findings.len();
                 *tests_scanned += 1;
                 *inline_test_lines += node
                     .end_position()
@@ -1358,6 +1359,7 @@ pub fn audit_hollow_tests_with_ctx(
                         });
                     }
                 }
+                super::key_test_findings(&mut findings[first_finding..], node, source);
             }
         }
         let mut cursor = node.walk();

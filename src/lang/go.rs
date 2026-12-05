@@ -929,6 +929,7 @@ pub fn audit_hollow_tests_with_ctx(
                     None
                 };
 
+                let first_finding = findings.len();
                 let mut saw_return = false;
                 if audit_skips
                     && has_unconditional_go_skip(body, source, &t_names, false, &mut saw_return)
@@ -961,6 +962,7 @@ pub fn audit_hollow_tests_with_ctx(
                             .to_string(),
                     });
                 }
+                super::key_test_findings(&mut findings[first_finding..], node, source);
             }
         }
         let mut cursor = node.walk();

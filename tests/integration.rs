@@ -1480,16 +1480,25 @@ if (!ok || !focused) process.exit(1);
     );
     assert!(report["runner"].as_str().unwrap().contains("->"));
 
-    let e2e_runs: Vec<String> = std::fs::read_to_string(root.join("e2e-runs.log"))
+    let e2e_log = std::fs::read_to_string(root.join("e2e-runs.log")).unwrap();
+    let e2e_mutants: Vec<&str> = e2e_log.lines().filter(|line| *line != "baseline").collect();
+    let focus = report["killed_mutants"]
+        .as_array()
         .unwrap()
-        .lines()
-        .map(String::from)
-        .collect();
-    let total_tested = report["tested"].as_u64().unwrap() as usize;
-    // Baseline + only the mutants that survived `unit.mjs` (strictly fewer than 1 + total_tested)!
+        .iter()
+        .find(|m| {
+            m["kind"] == "call-delete"
+                && m["original"]
+                    .as_str()
+                    .is_some_and(|s| s.trim_end_matches(';') == "heading.focus()")
+        })
+        .expect("the browser check catches losing heading.focus()");
+    let focus_id = focus["id"].as_u64().unwrap().to_string();
+    assert!(report["tested"].as_u64().unwrap() > 1);
+    assert!(!e2e_mutants.is_empty(), "{report}");
     assert!(
-        e2e_runs.len() < 1 + total_tested,
-        "step 2 (e2e) should have skipped mutants killed by step 1! runs={e2e_runs:?}, tested={total_tested}"
+        e2e_mutants.iter().all(|id| *id == focus_id),
+        "step 2 should only run the mutant that step 1 missed: runs={e2e_log}, report={report}"
     );
 }
 
@@ -7669,14 +7678,14 @@ fn diff_run_flags_new_finding_entries_per_table_and_lists_accepted_findings() {
     );
     assert_eq!(r["accepted_findings"], serde_json::json!([]));
 
-    // Commit the entry, then edit the accepted test: the diff run lists it with its reason.
+    // Commit the entry, then touch a test line without changing its declaration.
     git(root, &["add", "."]);
     git(root, &["commit", "-q", "-m", "accept finding"]);
     std::fs::write(
         root.join("tests/test_jobs.py"),
         SAME_NAMED_HOLLOW_PY.replace(
             "def test_other():\n    run()",
-            "def test_other():\n    run(1)",
+            "def test_other():\n    run() ",
         ),
     )
     .unwrap();
@@ -7740,7 +7749,7 @@ fn a_staged_run_only_applies_staged_finding_accepts() {
         root.join("tests/test_jobs.py"),
         SAME_NAMED_HOLLOW_PY.replace(
             "def test_other():\n    run()",
-            "def test_other():\n    run(1)",
+            "def test_other():\n    run() ",
         ),
     )
     .unwrap();
@@ -7779,6 +7788,82 @@ fn a_staged_run_only_applies_staged_finding_accepts() {
 }
 
 #[test]
+fn a_staged_audit_ignores_unstaged_test_content() {
+    let tmp = accept_finding_repo();
+    let root = tmp.path();
+    let path = "tests/test_jobs.py";
+    let old = "def test_other():\n    run()";
+    let staged = SAME_NAMED_HOLLOW_PY.replace(old, "def test_other():\n    run(2)");
+    std::fs::write(root.join(path), &staged).unwrap();
+    git(root, &["add", path]);
+    let staged_key = keys_for(&audit_json(root, &[]).1, "findings", "test_other");
+    assert_eq!(staged_key.len(), 1);
+    // A stronger version is present only on disk. A staged run must see the indexed test.
+    std::fs::write(
+        root.join(path),
+        staged.replace("run(2)", "assert run(2) == 2"),
+    )
+    .unwrap();
+    std::fs::write(root.join(".brakecheck.toml"), "ignore = [\"tests/**\"]\n").unwrap();
+    let out = brakecheck_cmd()
+        .unwrap()
+        .arg("-C")
+        .arg(root)
+        .args([
+            "--staged",
+            "--dry-run",
+            "--fail-on-hollow",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(keys_for(&r, "hollow_findings", "test_other"), staged_key);
+}
+
+#[test]
+fn a_committed_range_ignores_an_accept_present_only_in_the_worktree() {
+    let tmp = accept_finding_repo();
+    let root = tmp.path();
+    let path = "tests/test_jobs.py";
+    std::fs::write(
+        root.join(path),
+        SAME_NAMED_HOLLOW_PY.replace(
+            "def test_other():\n    run()",
+            "def test_other():\n    run(2)",
+        ),
+    )
+    .unwrap();
+    git(root, &["add", path]);
+    git(root, &["commit", "-q", "-m", "edit test"]);
+    let key = keys_for(&audit_json(root, &[]).1, "findings", "test_other")[0].clone();
+    assert!(
+        accept_finding_cmd(root, &key, "local accept")
+            .status
+            .success()
+    );
+    let out = brakecheck_cmd()
+        .unwrap()
+        .arg("-C")
+        .arg(root)
+        .args([
+            "HEAD~1..HEAD",
+            "--dry-run",
+            "--fail-on-hollow",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(keys_for(&r, "hollow_findings", "test_other"), [key]);
+    assert_eq!(r["accepted_findings"], serde_json::json!([]));
+}
+
+#[test]
 fn moving_an_accept_file_to_the_root_is_flagged_in_staged_and_committed_diffs() {
     let tmp = accept_finding_repo();
     let root = tmp.path();
@@ -7803,7 +7888,7 @@ fn moving_an_accept_file_to_the_root_is_flagged_in_staged_and_committed_diffs() 
         root.join("tests/test_jobs.py"),
         SAME_NAMED_HOLLOW_PY.replace(
             "def test_other():\n    run()",
-            "def test_other():\n    run(1)",
+            "def test_other():\n    run() ",
         ),
     )
     .unwrap();
@@ -7955,8 +8040,52 @@ fn diff_run_keys_an_edited_same_named_test_like_the_whole_repo_audit() {
     let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(
         keys_for(&r, "hollow_findings", "test_runs"),
-        vec![keys[1].clone()],
+        keys_for(&audit_json(root, &[]).1, "findings", "test_runs"),
         "{r}"
     );
     assert_eq!(r["accepted_findings"], serde_json::json!([]));
+}
+
+#[test]
+fn fixing_an_accepted_test_cannot_transfer_its_exception_to_another_declaration() {
+    let tmp = accept_finding_repo();
+    let root = tmp.path();
+    let (_, before) = audit_json(root, &[]);
+    let keys = keys_for(&before, "findings", "test_runs");
+    assert!(
+        accept_finding_cmd(root, &keys[0], "runner smoke test")
+            .status
+            .success()
+    );
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "accept original finding"]);
+    let edited = SAME_NAMED_HOLLOW_PY.replacen("run()", "assert run() == 1", 1);
+    // Include the other test in the diff without changing its declaration.
+    let edited = edited.replace(
+        "class TestB:\n    def test_runs(self):\n        run()",
+        "class TestB:\n    def test_runs(self):\n        run() ",
+    );
+    std::fs::write(root.join("tests/test_jobs.py"), edited).unwrap();
+    let out = brakecheck_cmd()
+        .unwrap()
+        .arg("-C")
+        .arg(root)
+        .args([
+            "--uncommitted",
+            "--dry-run",
+            "--fail-on-hollow",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        keys_for(&r, "hollow_findings", "test_runs"),
+        [keys[1].clone()]
+    );
+    assert_eq!(r["accepted_findings"], serde_json::json!([]));
+    let (_, audit) = audit_json(root, &[]);
+    assert_eq!(audit["unused_accepts"][0]["key"], keys[0]);
 }

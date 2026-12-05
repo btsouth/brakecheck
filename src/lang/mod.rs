@@ -265,6 +265,40 @@ pub fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
     source.get(node.start_byte()..node.end_byte()).unwrap_or("")
 }
 
+/// Bind an exception to the declaration that was reviewed, independent of its line number.
+fn key_test_findings(findings: &mut [HollowFinding], node: Node<'_>, source: &str) {
+    if !findings.iter().any(|f| f.kind.is_acceptable()) {
+        return;
+    }
+    let mut identity = Vec::new();
+    for parent in std::iter::successors(node.parent(), |n| n.parent()) {
+        let name = match parent.kind() {
+            "class_declaration" | "class_definition" | "mod_item" | "function_definition" => {
+                parent.child_by_field_name("name")
+            }
+            "call_expression"
+                if parent.child_by_field_name("function").is_some_and(|f| {
+                    let name = node_text(f, source);
+                    matches!(name, "describe" | "suite") || name.starts_with("describe.")
+                }) =>
+            {
+                parent
+                    .child_by_field_name("arguments")
+                    .and_then(|a| a.named_child(0))
+            }
+            _ => None,
+        };
+        if let Some(name) = name {
+            identity.push(parent.kind());
+            identity.push(node_text(name, source));
+        }
+    }
+    identity.push(node_text(node, source));
+    for finding in findings.iter_mut().filter(|f| f.kind.is_acceptable()) {
+        finding.key = Some(crate::hollow::finding_key(finding, &identity));
+    }
+}
+
 pub fn node_line(node: Node<'_>) -> usize {
     node.start_position().row + 1
 }
