@@ -2,7 +2,7 @@
 
 All notable changes to `brakecheck` are documented here.
 
-## [0.9.0] - Unreleased
+## [0.9.0] - 2026-12-05
 
 ### Trustworthy mutation scores
 
