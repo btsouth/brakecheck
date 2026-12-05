@@ -8336,33 +8336,38 @@ fn deleting_a_comment_does_not_report_an_unchanged_hollow_test() {
 }
 
 #[test]
-fn staged_rename_audits_a_decorator_removed_from_the_original_file() {
-    let tmp = accept_finding_repo();
-    let root = tmp.path();
-    let old = "tests/test_old.py";
-    let new = "tests/test_new.py";
-    let body = "def test_demo():\n    # Fixture intentionally depends on the surrounding pytest configuration.\n    run()\n";
-    std::fs::write(
-        root.join(old),
-        format!("@pytest.mark.usefixtures('data')\n{body}"),
-    )
-    .unwrap();
-    git(root, &["add", old]);
-    git(root, &["commit", "-q", "-m", "original test"]);
-    git(root, &["mv", old, new]);
-    std::fs::write(root.join(new), body).unwrap();
-    git(root, &["add", new]);
-    let rename = StdCmd::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["diff", "--cached", "--name-status", "--find-renames"])
-        .output()
-        .unwrap();
-    assert!(rename.status.success());
-    assert!(String::from_utf8_lossy(&rename.stdout).starts_with('R'));
-    let (code, report) = diff_audit_json(root, "--staged");
-    assert_eq!(code, 1, "{report}");
-    assert_eq!(report["hollow_findings"][0]["file"], new);
+fn staged_rename_compares_findings_under_the_destination_path() {
+    for (removed, expected_code) in [
+        ("@pytest.mark.usefixtures('data')\n", 1),
+        ("# spare comment\n", 0),
+    ] {
+        let tmp = accept_finding_repo();
+        let root = tmp.path();
+        let old = "tests/test_old.py";
+        let new = "tests/test_new.py";
+        let body = "def test_demo():\n    # Fixture intentionally depends on the surrounding pytest configuration.\n    run()\n";
+        std::fs::write(root.join(old), format!("{removed}{body}")).unwrap();
+        git(root, &["add", old]);
+        git(root, &["commit", "-q", "-m", "original test"]);
+        git(root, &["mv", old, new]);
+        std::fs::write(root.join(new), body).unwrap();
+        git(root, &["add", new]);
+        let rename = StdCmd::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["diff", "--cached", "--name-status", "--find-renames"])
+            .output()
+            .unwrap();
+        assert!(rename.status.success());
+        assert!(String::from_utf8_lossy(&rename.stdout).starts_with('R'));
+        let (code, report) = diff_audit_json(root, "--staged");
+        assert_eq!(code, expected_code, "{report}");
+        if expected_code == 1 {
+            assert_eq!(report["hollow_findings"][0]["file"], new);
+        } else {
+            assert_eq!(report["hollow_findings"], serde_json::json!([]), "{report}");
+        }
+    }
 }
 
 #[test]
@@ -8406,7 +8411,21 @@ fn a_deletion_that_adds_a_duplicate_finding_does_not_inherit_an_accept() {
     .unwrap();
     let (code, report) = diff_audit_json(root, "--uncommitted");
     assert_eq!(code, 1, "{report}");
-    assert_eq!(report["hollow_findings"][0]["test_name"], "test_sample");
-    assert!(report["hollow_findings"][0]["key"].is_null(), "{report}");
+    let findings = report["hollow_findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 2, "{report}");
+    assert_eq!(
+        findings
+            .iter()
+            .map(|f| f["line"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [2, 5],
+        "{report}"
+    );
+    assert!(
+        findings
+            .iter()
+            .all(|f| f["test_name"] == "test_sample" && f["key"].is_null()),
+        "{report}"
+    );
     assert_eq!(report["accepted_findings"], serde_json::json!([]));
 }

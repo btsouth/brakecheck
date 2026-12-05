@@ -14,7 +14,7 @@ use crate::config::{AcceptedSurvivorsFile, FileConfig, RunOptions};
 use crate::git::{DiffScope, is_test_file, resolve_diff};
 use crate::hollow::{
     AcceptedHollowFinding, AuditReport, FindingSeverity, HollowFinding, apply_finding_accepts,
-    clear_ambiguous_finding_keys,
+    clear_ambiguous_finding_keys, scope_finding_keys,
 };
 use crate::mutant::{LanguageId, Mutant, MutantOutcome, MutantStatus, select_mutants_with_summary};
 use crate::report::{ReportInput, RunReport};
@@ -638,7 +638,7 @@ fn collect_whole_repo_findings(
             .then(a.file.cmp(&b.file))
             .then(a.line.cmp(&b.line))
     });
-    clear_ambiguous_finding_keys(&mut findings);
+    scope_finding_keys(&mut findings);
 
     Ok(CollectedAudit {
         files_scanned,
@@ -696,6 +696,7 @@ fn assign_diff_finding_keys(findings: &mut [HollowFinding], ctx: &lang::AuditCon
             None
         };
     }
+    scope_finding_keys(findings);
 }
 
 /// A deletion-only hunk has no new line to audit. Compare full-file findings in both
@@ -718,22 +719,31 @@ fn audit_changed_file(
     };
     let old = lang::audit_file_full(old_rel, lang_id, &old_source, false, baseline)?;
     let new = lang::audit_file_full(rel, lang_id, source, false, audit_ctx)?;
-    let mut remaining: BTreeMap<&str, usize> = BTreeMap::new();
-    for key in old.findings.iter().filter_map(|f| f.key.as_deref()) {
-        *remaining.entry(key).or_default() += 1;
+    fn counts(findings: &[HollowFinding]) -> BTreeMap<&str, usize> {
+        let mut result = BTreeMap::new();
+        for key in findings.iter().filter_map(|f| f.key.as_deref()) {
+            *result.entry(key).or_default() += 1;
+        }
+        result
     }
+    let old_counts = counts(&old.findings);
+    let increased: BTreeSet<String> = counts(&new.findings)
+        .into_iter()
+        .filter(|(key, count)| *count > old_counts.get(key).copied().unwrap_or_default())
+        .map(|(key, _)| key.to_string())
+        .collect();
     let mut emitted: BTreeSet<(String, usize)> = result
         .findings
         .iter()
         .filter_map(|f| f.key.as_ref().map(|key| (key.clone(), f.line)))
         .collect();
+    // If identical declarations gained an occurrence, show all their locations. The full-file
+    // check above the report boundary clears their keys so none can inherit an acceptance.
     for f in new.findings {
-        let Some(key) = &f.key else { continue };
-        if let Some(count) = remaining.get_mut(key.as_str())
-            && *count > 0
+        if let Some(key) = &f.key
+            && increased.contains(key)
+            && emitted.insert((key.clone(), f.line))
         {
-            *count -= 1;
-        } else if emitted.insert((key.clone(), f.line)) {
             result.findings.push(f);
         }
     }

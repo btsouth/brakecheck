@@ -97,14 +97,9 @@ pub struct AcceptedHollowFinding {
 
 pub(crate) fn finding_key(finding: &HollowFinding, declaration: &[&str]) -> String {
     let mut h = Sha256::new();
-    for field in [
-        finding.kind.as_str(),
-        &finding.file.replace('\\', "/"),
-        &finding.test_name,
-        &finding.detail,
-    ]
-    .into_iter()
-    .chain(declaration.iter().copied())
+    for field in [finding.kind.as_str(), &finding.test_name, &finding.detail]
+        .into_iter()
+        .chain(declaration.iter().copied())
     {
         for line in field.lines() {
             h.update(line.as_bytes());
@@ -114,6 +109,24 @@ pub(crate) fn finding_key(finding: &HollowFinding, declaration: &[&str]) -> Stri
     }
     let digest = h.finalize();
     digest[..4].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Incorporate the file only at the report boundary. Diff audits can then compare a renamed
+/// test using its declaration identity while an acceptance stays scoped to its reviewed path.
+pub(crate) fn scope_finding_keys(findings: &mut [HollowFinding]) {
+    for finding in findings.iter_mut() {
+        if let Some(key) = &mut finding.key {
+            let mut hash = Sha256::new();
+            hash.update(finding.file.replace('\\', "/").as_bytes());
+            hash.update([0u8]);
+            hash.update(key.as_bytes());
+            *key = hash.finalize()[..4]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+        }
+    }
+    clear_ambiguous_finding_keys(findings);
 }
 
 /// When two declarations cannot be distinguished, neither can be accepted by key.
@@ -364,6 +377,17 @@ mod tests {
             finding_key(&moved, &["ClassA", "BC"]),
             finding_key(&moved, &["ClassAB", "C"])
         );
+        let mut original = original;
+        let mut moved = moved;
+        original.key = Some(key.clone());
+        moved.key = Some(key.clone());
+        scope_finding_keys(std::slice::from_mut(&mut original));
+        scope_finding_keys(std::slice::from_mut(&mut moved));
+        assert_eq!(original.key, moved.key);
+        moved.file = "pkg/renamed.py".into();
+        moved.key = Some(key);
+        scope_finding_keys(std::slice::from_mut(&mut moved));
+        assert_ne!(original.key, moved.key);
     }
 
     #[test]
