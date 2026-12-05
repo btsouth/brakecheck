@@ -1846,6 +1846,8 @@ mod tests {
         assert!(md.contains("Sample: picked 2 of 7"), "{md}");
         assert!(md.contains("`PASS` · **50.0%** (`main...HEAD`)"), "{md}");
         assert!(md.contains("Mutation score threshold **50%**."), "{md}");
+        assert!(md.contains("**0.00s**"), "{md}");
+        assert!(!md.contains("cached result"), "{md}");
         assert!(!md.contains("DRY-RUN"), "{md}");
 
         let mut cached = r;
