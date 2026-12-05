@@ -14,7 +14,7 @@ use crate::config::{AcceptedSurvivorsFile, FileConfig, RunOptions};
 use crate::git::{DiffScope, is_test_file, resolve_diff};
 use crate::hollow::{
     AcceptedHollowFinding, AuditReport, FindingSeverity, HollowFinding, apply_finding_accepts,
-    clear_ambiguous_finding_keys, scope_finding_keys,
+    scope_finding_keys,
 };
 use crate::mutant::{LanguageId, Mutant, MutantOutcome, MutantStatus, select_mutants_with_summary};
 use crate::report::{ReportInput, RunReport};
@@ -669,7 +669,13 @@ fn assign_diff_finding_keys(findings: &mut [HollowFinding], ctx: &lang::AuditCon
             continue;
         };
         let mut full = res.findings;
-        clear_ambiguous_finding_keys(&mut full);
+        let mut scoped = full.clone();
+        scope_finding_keys(&mut scoped);
+        for (original, public) in full.iter_mut().zip(scoped) {
+            if public.key.is_none() {
+                original.key = None;
+            }
+        }
         by_file.insert(rel, full);
     }
     for f in findings.iter_mut() {
@@ -3329,6 +3335,30 @@ mod tests {
         let own_lines = audit("it('same', () => smoke());\nit('same', () => run());\n");
         assert!(own_lines.iter().all(Option::is_some), "{own_lines:?}");
         assert_ne!(own_lines[0], own_lines[1]);
+    }
+
+    #[test]
+    fn a_public_key_collision_with_an_unchanged_test_cannot_be_accepted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let rel = "tests/test_dupe.py";
+        std::fs::create_dir(root.join("tests")).unwrap();
+        let source = "if first:\n    def test_sample():\n        run(12427)\nelse:\n    def test_sample():\n        run(18811)\n";
+        std::fs::write(root.join(rel), source).unwrap();
+        let ctx = lang::AuditContext::on_disk(root);
+        let mut findings = lang::audit_file_full(rel, LanguageId::Python, source, false, &ctx)
+            .unwrap()
+            .findings;
+        assert_eq!(findings.len(), 2);
+        assert_ne!(findings[0].key, findings[1].key);
+        for f in &findings {
+            let mut one = f.clone();
+            scope_finding_keys(std::slice::from_mut(&mut one));
+            assert_eq!(one.key.as_deref(), Some("36c76657"));
+        }
+        findings.truncate(1);
+        assign_diff_finding_keys(&mut findings, &ctx);
+        assert!(findings[0].key.is_none(), "{findings:?}");
     }
 
     #[test]
