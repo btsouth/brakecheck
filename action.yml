@@ -1,4 +1,4 @@
-name: "brakecheck"
+name: "Brakecheck Test Quality"
 description: "Find logic changes your tests miss and weak assertions in pull requests"
 branding:
   icon: "shield"
