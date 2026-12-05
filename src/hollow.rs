@@ -135,9 +135,11 @@ pub fn assign_finding_keys(findings: &mut [HollowFinding]) {
     }
 }
 
+/// A field the entry leaves out agrees with anything. One it states must equal the finding's
+/// exactly: a test title can begin or end with a space, and the writer stores it as it is.
 fn entry_field_agrees(field: &Option<String>, actual: &str) -> bool {
-    match field.as_deref().map(str::trim) {
-        None | Some("") => true,
+    match field.as_deref() {
+        None => true,
         Some(v) => v == actual,
     }
 }
@@ -156,7 +158,7 @@ pub fn entry_accepts(entry: &AcceptedFindingEntry, finding: &HollowFinding) -> b
         return false;
     }
     let file = finding.file.replace('\\', "/");
-    let entry_file = entry.file.as_ref().map(|f| f.trim().replace('\\', "/"));
+    let entry_file = entry.file.as_ref().map(|f| f.replace('\\', "/"));
     entry_field_agrees(&entry.kind, finding.kind.as_str())
         && entry_field_agrees(&entry_file, &file)
         && entry_field_agrees(&entry.test, &finding.test_name)
@@ -266,6 +268,31 @@ mod tests {
             test: None,
             reason: reason.to_string(),
         }
+    }
+
+    #[test]
+    fn a_stated_field_must_equal_the_finding_exactly() {
+        // A title with spaces around it is stored as it is, so it must match as it is.
+        let mut f = finding(FindingKind::ZeroAssertions, "t/a.test.ts", " smoke ", 3);
+        f.key = Some(finding_key(f.kind.as_str(), &f.file, &f.test_name, 0));
+        let key = f.key.clone().unwrap();
+        let with_test = |test: &str| {
+            let mut e = entry(&key, "smoke test of the runner");
+            e.test = Some(test.to_string());
+            e
+        };
+        assert!(entry_accepts(&with_test(" smoke "), &f));
+        assert!(!entry_accepts(&with_test("smoke"), &f));
+        // A field that is there but blank states a test with no name, which this is not.
+        assert!(!entry_accepts(&with_test(""), &f));
+        let mut e = entry(&key, "smoke test of the runner");
+        e.file = Some("t\\a.test.ts".to_string());
+        assert!(
+            entry_accepts(&e, &f),
+            "only the path separator is normalized"
+        );
+        e.file = Some(" t/a.test.ts".to_string());
+        assert!(!entry_accepts(&e, &f));
     }
 
     const ALL_KINDS: [FindingKind; 13] = [

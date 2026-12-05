@@ -293,7 +293,7 @@ fn resolve_accept_base_rev(repo_dir: &Path, label: &str, staged: bool) -> Option
     git_ref_exists(repo_dir, label).then(|| label.to_string())
 }
 
-fn read_git_blob(repo_dir: &Path, spec: &str) -> Option<String> {
+pub(crate) fn read_git_blob(repo_dir: &Path, spec: &str) -> Option<String> {
     let out = git_cmd(repo_dir, &["show", spec]).ok()?;
     if !out.status.success() {
         return None;
@@ -340,10 +340,22 @@ fn audit_accept_file_diff(
     let norm = |k: &str| k.trim().to_ascii_lowercase();
     let old_mutant_keys: BTreeSet<String> =
         old_parsed.accept.iter().map(|e| norm(&e.key)).collect();
-    let old_finding_keys: BTreeSet<String> = old_parsed
+    // What an entry accepts is its key together with the kind, file and test it states, and
+    // only with a reason. An entry is new when that whole identity was not in the base, so
+    // correcting a mistyped test name (which makes a dead entry take effect) is flagged too.
+    let finding_identity = |e: &crate::config::AcceptedFindingEntry| {
+        (
+            norm(&e.key),
+            e.kind.clone(),
+            e.file.as_ref().map(|f| f.replace('\\', "/")),
+            e.test.clone(),
+            !e.reason.trim().is_empty(),
+        )
+    };
+    let old_finding_ids: BTreeSet<_> = old_parsed
         .accept_finding
         .iter()
-        .map(|e| norm(&e.key))
+        .map(finding_identity)
         .collect();
 
     let mut seen_new = BTreeSet::new();
@@ -381,7 +393,8 @@ fn audit_accept_file_diff(
     let mut seen_new_findings = BTreeSet::new();
     for entry in &new_parsed.accept_finding {
         let k = norm(&entry.key);
-        if k.is_empty() || old_finding_keys.contains(&k) || !seen_new_findings.insert(k.clone()) {
+        let id = finding_identity(entry);
+        if k.is_empty() || old_finding_ids.contains(&id) || !seen_new_findings.insert(id) {
             continue;
         }
         let has_reason = !entry.reason.trim().is_empty();

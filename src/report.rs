@@ -628,6 +628,7 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
             && report.unviable == 0
             && not_run == 0
             && report.hollow_findings.is_empty()
+            && report.accepted_findings.is_empty()
         {
             out.push_str(&format!(
                 "\n  {} No executable logic changes found in diff.\n",
@@ -2108,6 +2109,33 @@ mod tests {
         assert_eq!(sarif["runs"][0]["results"].as_array().unwrap().len(), 1);
         assert_eq!(render_github_annotations(&r).lines().count(), 1);
         assert!(render_github_annotations(&r).contains("calc.py,line=5"));
+    }
+
+    #[test]
+    fn accepted_findings_are_listed_when_nothing_else_is_reported() {
+        // A change that only edits an accepted test: no mutants, no findings left. The
+        // accepted test must still show, with its reason.
+        let mut r = build(Vec::new(), false, None, None);
+        r.accepted_findings
+            .push(crate::hollow::AcceptedHollowFinding {
+                finding: HollowFinding {
+                    key: Some("1a2b3c4d".into()),
+                    file: "tests/test_jobs.py".into(),
+                    line: 9,
+                    test_name: "test_other".into(),
+                    severity: FindingSeverity::High,
+                    kind: crate::hollow::FindingKind::ZeroAssertions,
+                    detail: "Test executes code with 0 assertions.".into(),
+                    hint: String::new(),
+                },
+                reason: "smoke test of the runner".into(),
+            });
+        let text = render_terminal(&r, false, false);
+        assert!(text.contains("ACCEPTED FINDINGS (1)"), "{text}");
+        assert!(text.contains("smoke test of the runner"), "{text}");
+        assert!(text.contains("test_other"), "{text}");
+        let md = render_markdown(&r);
+        assert!(md.contains("smoke test of the runner"), "{md}");
     }
 
     #[test]

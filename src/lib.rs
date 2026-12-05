@@ -676,12 +676,18 @@ fn assign_diff_finding_keys(findings: &mut [HollowFinding], repo_root: &Path) {
             by_file
                 .get(&f.file)
                 .and_then(|full| {
-                    full.iter().find(|g| {
+                    // Exactly one row may match. Two same-named tests on one line look alike
+                    // here, and guessing could hand an unaccepted test the accepted one's key.
+                    let mut same = full.iter().filter(|g| {
                         g.kind == f.kind
                             && g.test_name == f.test_name
                             && g.line == f.line
                             && g.detail == f.detail
-                    })
+                    });
+                    match (same.next(), same.next()) {
+                        (Some(g), None) => Some(g),
+                        _ => None,
+                    }
                 })
                 .and_then(|g| g.key.clone())
         } else {
@@ -2108,7 +2114,20 @@ pub fn run_pipeline(opts: &RunOptions) -> Result<RunReport> {
     assign_diff_finding_keys(&mut hollow_findings, &opts.repo_dir);
 
     let accepted_file = AcceptedSurvivorsFile::load(&opts.repo_dir)?;
-    let split = apply_finding_accepts(hollow_findings, &accepted_file.accept_finding);
+    // A staged run judges the index. An accept that is not staged is not part of it, and the
+    // diff audit of the accept file (which reads the index) would not flag it either.
+    let finding_accepts = if opts.staged {
+        git::read_git_blob(
+            &opts.repo_dir,
+            &format!(":{}", AcceptedSurvivorsFile::FILENAME),
+        )
+        .and_then(|raw| toml::from_str::<AcceptedSurvivorsFile>(&raw).ok())
+        .map(|f| f.accept_finding)
+        .unwrap_or_default()
+    } else {
+        accepted_file.accept_finding.clone()
+    };
+    let split = apply_finding_accepts(hollow_findings, &finding_accepts);
     let hollow_findings = split.kept;
     let accepted_findings = split.accepted;
 
@@ -3182,6 +3201,39 @@ mod tests {
         let name = root.file_name().unwrap().to_string_lossy().to_string();
         assert!(name.starts_with("brakecheck-"), "{name}");
         drop(ws);
+    }
+
+    #[test]
+    fn a_diff_finding_that_matches_two_rows_of_the_file_gets_no_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("t")).unwrap();
+        let audit = |src: &str| {
+            std::fs::write(root.join("t/a.test.js"), src).unwrap();
+            let ctx = lang::AuditContext::on_disk(root);
+            let mut found = lang::audit_file_full(
+                "t/a.test.js",
+                LanguageId::from_path("t/a.test.js").unwrap(),
+                src,
+                false,
+                &ctx,
+            )
+            .unwrap()
+            .findings;
+            for f in &mut found {
+                f.key = None;
+            }
+            assign_diff_finding_keys(&mut found, root);
+            found.into_iter().map(|f| f.key).collect::<Vec<_>>()
+        };
+        // Two same-named hollow tests on one line cannot be told apart by line, so neither
+        // gets a key and neither can be accepted.
+        let same_line = audit("it('same', () => smoke()); it('same', () => run());\n");
+        assert_eq!(same_line, [None, None]);
+        // On their own lines each gets its own key.
+        let own_lines = audit("it('same', () => smoke());\nit('same', () => run());\n");
+        assert!(own_lines.iter().all(Option::is_some), "{own_lines:?}");
+        assert_ne!(own_lines[0], own_lines[1]);
     }
 
     #[test]

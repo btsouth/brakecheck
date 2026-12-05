@@ -7669,6 +7669,114 @@ fn diff_run_flags_new_finding_entries_per_table_and_lists_accepted_findings() {
     assert!(!res.findings.iter().any(|f| f.test_name == "test_other"));
 }
 
+/// A staged run judges the index: an accept that is not staged does not apply, and one that is
+/// staged applies and is flagged.
+#[test]
+fn a_staged_run_only_applies_staged_finding_accepts() {
+    let tmp = accept_finding_repo();
+    let root = tmp.path();
+    let (_, before) = audit_json(root, &[]);
+    let key = keys_for(&before, "findings", "test_other")[0].clone();
+    let ok = accept_finding_cmd(root, &key, "smoke test of the runner");
+    assert!(ok.status.success());
+    // Stage an edit to the accepted test, but not the accept file.
+    std::fs::write(
+        root.join("tests/test_jobs.py"),
+        SAME_NAMED_HOLLOW_PY.replace(
+            "def test_other():\n    run()",
+            "def test_other():\n    run(1)",
+        ),
+    )
+    .unwrap();
+    git(root, &["add", "tests/test_jobs.py"]);
+    let staged = || {
+        let out = brakecheck_cmd()
+            .unwrap()
+            .args(["-C", root.to_str().unwrap(), "--staged", "--dry-run"])
+            .args(["--format", "json", "--no-color"])
+            .output()
+            .unwrap();
+        let r: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+        r
+    };
+    let r = staged();
+    assert_eq!(r["accepted_findings"], serde_json::json!([]), "{r}");
+    assert_eq!(keys_for(&r, "hollow_findings", "test_other"), [key.clone()]);
+
+    git(root, &["add", ".brakecheck-accept.toml"]);
+    let r = staged();
+    assert_eq!(
+        keys_for(&r, "accepted_findings", "test_other"),
+        [key.clone()]
+    );
+    let kinds: Vec<&str> = r["hollow_findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["suppression-added"], "{r}");
+}
+
+/// An entry that could not apply (its `test` names another test) and is then corrected starts
+/// to accept a finding. The key was already in the base, so the change must still be flagged.
+#[test]
+fn a_dead_entry_that_is_made_to_apply_is_flagged() {
+    let tmp = accept_finding_repo();
+    let root = tmp.path();
+    let (_, before) = audit_json(root, &[]);
+    let key = keys_for(&before, "findings", "test_other")[0].clone();
+    let entry = |test: &str, reason: &str| {
+        format!(
+            "[[accept_finding]]\nkey = \"{key}\"\nkind = \"zero-assertions\"\nfile = \"tests/test_jobs.py\"\ntest = \"{test}\"\nreason = \"{reason}\"\n"
+        )
+    };
+    std::fs::write(
+        root.join(".brakecheck-accept.toml"),
+        entry("test_othr", "smoke test"),
+    )
+    .unwrap();
+    let (_, dead) = audit_json(root, &[]);
+    assert_eq!(dead["accepted_count"], 0, "{dead}");
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "dead entry"]);
+
+    let flagged = |root: &Path| -> usize {
+        let out = brakecheck_cmd()
+            .unwrap()
+            .args(["-C", root.to_str().unwrap(), "--uncommitted", "--dry-run"])
+            .args(["--format", "json", "--no-color"])
+            .output()
+            .unwrap();
+        let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        r["hollow_findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["kind"] == "suppression-added")
+            .count()
+    };
+    std::fs::write(
+        root.join(".brakecheck-accept.toml"),
+        entry("test_other", "smoke test"),
+    )
+    .unwrap();
+    let (_, live) = audit_json(root, &[]);
+    assert_eq!(live["accepted_count"], 1, "{live}");
+    assert_eq!(flagged(root), 1);
+
+    // Once that is committed, rewording the reason is not a new accept.
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "corrected"]);
+    std::fs::write(
+        root.join(".brakecheck-accept.toml"),
+        entry("test_other", "smoke test of the runner"),
+    )
+    .unwrap();
+    assert_eq!(flagged(root), 0);
+}
+
 #[test]
 fn accept_finding_lookup_leaves_a_running_mutation_alone() {
     let tmp = killed_run_repo();
