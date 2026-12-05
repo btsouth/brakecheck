@@ -2,7 +2,7 @@
 
 All notable changes to `brakecheck` are documented here.
 
-## [0.9.1] - Unreleased
+## [0.9.1] - 2026-12-05
 
 - PR reports show the configured mutation threshold and reflect the score gate result, including a score exactly at the threshold. Cached reports identify themselves.
 - The terminal summary distinguishes uncovered mutants from executed tests when explaining the score. `accept --help` covers audit findings and surviving mutants.
