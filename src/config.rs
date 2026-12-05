@@ -167,7 +167,7 @@ pub enum Commands {
         #[arg(long)]
         include_suppressions: bool,
     },
-    /// Accept an equivalent or intentional surviving mutant in .brakecheck-accept.toml with a documented reason
+    /// Accept a surviving mutant or audit finding with a reason in .brakecheck-accept.toml
     Accept {
         /// 8-character stable mutant key shown in brakecheck output (e.g. 439733fc)
         #[arg(required_unless_present = "finding")]
@@ -175,7 +175,7 @@ pub enum Commands {
         /// Accept an audit finding by the key `brakecheck audit` shows next to it, instead of a mutant
         #[arg(long, value_name = "KEY", conflicts_with_all = ["key", "file"])]
         finding: Option<String>,
-        /// Required reason explaining why this surviving mutant is equivalent or intentionally accepted
+        /// Explain why the surviving mutant or audit finding is acceptable
         #[arg(short = 'r', long)]
         reason: String,
         /// Optional relative file path for clarity in .brakecheck-accept.toml

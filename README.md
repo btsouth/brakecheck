@@ -38,13 +38,13 @@ curl -fsSL https://raw.githubusercontent.com/btsouth/brakecheck/main/scripts/ins
 irm https://raw.githubusercontent.com/btsouth/brakecheck/main/scripts/install.ps1 | iex
 ```
 
-## Try it in 3 seconds
+## Try it from any folder
 
 ```bash
-brakecheck --demo
+npx --yes brakecheck --demo
 ```
 
-Spins up a temporary repository with a simulated refund-approval diff and weak tests, breaks the changed guards one by one, and prints the live report.
+With Node.js, Git, and Python 3 available, this creates a temporary refund example and runs its tests against small changes. Look for the duplicate-refund guard in the report. The tests still pass when Brakecheck removes it.
 
 ## Quick start
 
@@ -248,11 +248,13 @@ Skip detection in the test audit treats a skip under a condition as intentional 
 
 ## GitHub Actions
 
+Add Brakecheck to a repository with a working test command. Run this from the repository you want to check.
+
 ```bash
 brakecheck init --github-action
 ```
 
-Posts a Markdown PR summary comment, emits inline `::error` / `::warning` annotations directly on the changed lines in the PR diff, and optionally posts inline PR review comments on surviving diff lines (`review-comments: "true"`).
+The generated workflow posts a Markdown PR summary, annotates relevant lines, and sets an 80% mutation score gate. Remove `fail-under` for a report-only trial. To gate on high-severity test findings, enable `fail-on-hollow`. If the workflow has a read-only pull-request token, set `comment: "false"` and use the Actions job summary.
 
 ## Configuration (`.brakecheck.toml`)
 

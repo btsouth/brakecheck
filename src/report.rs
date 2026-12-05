@@ -507,11 +507,18 @@ pub fn render_terminal(report: &RunReport, show_all: bool, color: bool) -> Strin
         } else {
             String::new()
         };
+        let tested = if report.uncovered_count > 0 {
+            format!(
+                "{} scored ({} uncovered)",
+                report.tested, report.uncovered_count
+            )
+        } else {
+            format!("{} tested", report.tested)
+        };
         out.push_str(&format!(
-            "  {}    {} -> {} tested{not_run_note} ({})\n",
+            "  {}    {} -> {tested}{not_run_note} ({})\n",
             c_dim("ast", color),
             candidates_label(report.total_candidates),
-            report.tested,
             report.runner
         ));
         push_sample_line(&mut out, report, color);
@@ -974,6 +981,7 @@ pub fn render_markdown(report: &RunReport) -> String {
         match report.score_pct {
             None if report.unviable > 0 || not_run > 0 => "WARN",
             None if report.hollow_findings.is_empty() => "N/A",
+            Some(_) if report.fail_under.is_some() => "PASS",
             Some(score) if score >= 80.0 && report.hollow_findings.is_empty() => "PASS",
             _ => "WARN",
         }
@@ -983,6 +991,11 @@ pub fn render_markdown(report: &RunReport) -> String {
         "hollow/tampering issue",
         "hollow/tampering issues",
     );
+    let runtime = if report.cache_hit {
+        "cached result".to_string()
+    } else {
+        format!("{:.2}s", report.total_ms as f64 / 1000.0)
+    };
 
     let mut md = String::new();
     if report.dry_run {
@@ -1030,8 +1043,7 @@ pub fn render_markdown(report: &RunReport) -> String {
             report.diff_range
         ));
         md.push_str(&format!(
-            "No mutants were tested · **{not_run}** not run · **{issues}** · **{:.2}s** (`{}`)\n\n",
-            report.total_ms as f64 / 1000.0,
+            "No mutants were tested · **{not_run}** not run · **{issues}** · **{runtime}** (`{}`)\n\n",
             report.runner
         ));
     } else if let Some(score) = report.score_pct {
@@ -1067,17 +1079,27 @@ pub fn render_markdown(report: &RunReport) -> String {
             String::new()
         };
         md.push_str(&format!(
-            "`{bar}` **{}/{}** mutants killed · **{}** survived{uncov_str}{timeout_str}{not_run_str}{unviable_str}{accepted_str} · **{issues}** · **{:.2}s** (`{}`)\n\n",
+            "`{bar}` **{}/{}** mutants killed · **{}** survived{uncov_str}{timeout_str}{not_run_str}{unviable_str}{accepted_str} · **{issues}** · **{runtime}** (`{}`)\n\n",
             report.killed,
             report.tested,
             report.survived_count,
-            report.total_ms as f64 / 1000.0,
             report.runner
         ));
     } else {
         md.push_str(&format!(
             "## brakecheck · `{status_badge}` · No mutable logic in `{}`\n\n",
             report.diff_range
+        ));
+    }
+
+    if let Some(min) = report.fail_under {
+        let score_context = if report.score_pct.is_none() {
+            " (no mutation score)"
+        } else {
+            ""
+        };
+        md.push_str(&format!(
+            "Mutation score threshold **{min:.1}%**{score_context}.\n\n"
         ));
     }
 
@@ -1818,8 +1840,15 @@ mod tests {
             "{md}"
         );
         assert!(md.contains("Sample: picked 2 of 7"), "{md}");
-        assert!(md.contains("· **50.0%** (`main...HEAD`)"), "{md}");
+        assert!(md.contains("`PASS` · **50.0%** (`main...HEAD`)"), "{md}");
+        assert!(md.contains("Mutation score threshold **50.0%**."), "{md}");
         assert!(!md.contains("DRY-RUN"), "{md}");
+
+        let mut cached = r;
+        cached.cache_hit = true;
+        let md = render_markdown(&cached);
+        assert!(md.contains("**cached result**"), "{md}");
+        assert!(!md.contains("0.00s"), "{md}");
 
         // Nothing left out: no sample line.
         let mut all = capped().unwrap();
@@ -2042,6 +2071,11 @@ mod tests {
         assert!(terminal.contains("timed out after 4000 ms"), "{terminal}");
         assert!(!terminal.contains("covered, unasserted"), "{terminal}");
         let markdown = render_markdown(&r);
+        assert!(markdown.contains("`FAIL` · **50.0%**"), "{markdown}");
+        assert!(
+            markdown.contains("Mutation score threshold **60.0%**."),
+            "{markdown}"
+        );
         assert!(markdown.contains("**1** timed out"), "{markdown}");
         assert!(
             markdown.contains("### Timed-out mutations (no kill credit)"),
